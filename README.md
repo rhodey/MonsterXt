@@ -109,8 +109,8 @@ const proc = new MonsterProc('procA', id, nodeIds, localSend, opts)
 
 At `keepTrigger` applied log entries, retention prunes back to `keepTarget`.
 `repairPages` limits Raft log pages per RPC and sets the RAM RPC size in units
-of 4,096 bytes. The defaults equate to 128 KiB of RAM per RPC and a 3-second repair
-deadline. Size retention so the target can catch up after repair.
+of 4,096 bytes. The defaults equate to 128 KiB of RAM per repair RPC and a 3-second
+repair deadline. Size retention so the target can catch up after repair.
 
 ### Examples
 
