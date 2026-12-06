@@ -91,13 +91,13 @@ buffer and batchValues is an array of output buffers.
 ```js
 const nowNs = gate.now() // run-relative nanoseconds
 const tsNs = gate.sample(buffer) // auto stamp with now() and send to leader
-const [run, entries] = gate.samples() ?? [] // leader: [[from, tsNs, buffer], ...]
+const [run, entries] = gate.samples() ?? [] // leader: [run, [[from, tsNs, buffer], ...]]
 ```
 
 now(), sample(), and samples() provide a pattern for forwarding sensor readings
 as buffers onto the leader who can encode them and append or appendBatch as they
-please. A clock synchronization protocol is running in the background to auto
-stamp the samples/buffers.
+please. A clock sync protocol is running in the background to auto stamp the
+samples/buffers.
 
 Useful public state includes `.id`, `.state`, and `.isOpen`. Public events
 include `change`, `warn`, and `error`.
