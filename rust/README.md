@@ -24,23 +24,12 @@ python3 test/supervised_fault_smoke.py --no-build
 
 [bench/README.md](/rust/bench/README.md) (complete)
 
-#### Latency (p95)
-
-| Batch size | Clock off | Clock on |
+| Batch size | Latency (p95 ms) | Throughput (CMD/s) |
 | ---: | ---: | ---: |
-| 1 | 0.371ms | 0.373ms |
-| 256 | 0.939ms | 0.941ms |
-| 512 | 1.487ms | 1.476ms |
-| 1024 | 2.587ms | 2.572ms |
-
-#### Throughput
-
-| Batch size | Clock off | Clock on |
-| ---: | ---: | ---: |
-| 1 | 3,731/s | 3,708/s |
-| 256 | 302,955/s | 302,568/s |
-| 512 | 353,425/s | 356,181/s |
-| 1024 | 390,449/s | 393,901/s |
+| 1 | 0.373 | 3,708 |
+| 256 | 0.941 | 302,568 |
+| 512 | 1.476 | 356,181 |
+| 1024 | 2.572 | 393,901 |
 
 ## License
 

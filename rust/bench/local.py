@@ -41,7 +41,7 @@ async def request(process, **message):
 async def trial(binary, args, batch_size, window):
     members = {}
     env = dict(os.environ, MONSTERXT_BASE_PORT=str(args.base_port))
-    if args.clock == "off":
+    if args.no_clock:
         env["MONSTERXT_CLOCK"] = "0"
     else:
         env.pop("MONSTERXT_CLOCK", None)
@@ -73,7 +73,7 @@ async def trial(binary, args, batch_size, window):
         measured = await phase(seconds)
         if sys.platform == "linux":
             measured["ipc_poll_us"] = int(env["XT_IPC_POLL_US"])
-        return dict(batch_size=batch_size, window=window, clock=args.clock, leader=leader, run=ready[0]["run"],
+        return dict(batch_size=batch_size, window=window, clock=not args.no_clock, leader=leader, run=ready[0]["run"],
                     warmup_commands=warmup["commands"], seconds=seconds, **measured)
 
     try:
@@ -107,7 +107,7 @@ async def main():
     parser.add_argument("--warmup", type=int, default=5, help="warmup seconds per trial")
     parser.add_argument("--seconds", type=int, help="measurement seconds (default: 30 at window 1, else 20)")
     parser.add_argument("--base-port", type=int, default=31400, help="first of three loopback TCP ports")
-    parser.add_argument("--clock", choices=("on", "off"), default="on", help="enable or disable Gate run clock")
+    parser.add_argument("--no-clock", action="store_true", help="disable Gate run clock")
     parser.add_argument("--output", type=Path, help="write completed trial results as JSON")
     args = parser.parse_args()
     if (not 1 <= args.warmup <= 3600 or (args.seconds is not None and not 1 <= args.seconds <= 3600)
@@ -116,7 +116,7 @@ async def main():
         parser.error("check durations (1–3600), batch sizes (1–8192), windows (1–256), and base port")
     binary = build()
     report = dict(platform=platform.platform(), architecture=platform.machine(),
-                  clock=args.clock, warmup_seconds=args.warmup, trials=[])
+                  clock=not args.no_clock, warmup_seconds=args.warmup, trials=[])
     print(" batch  window    p50 ms    p95 ms    p99 ms       CMD/s", flush=True)
     for window in args.windows:
         for size in args.batch_sizes:
