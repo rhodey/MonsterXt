@@ -104,7 +104,9 @@ const opts = {
   repairPages: 32,
   repairTimeout: 3_000,
 }
-const proc = new MonsterProc('procA', id, nodeIds, localSend, opts)
+const proc = new MonsterProc(
+  'procA', id, nodeIds, localSend, opts
+)
 ```
 
 At `keepTrigger` applied log entries, retention prunes back to `keepTarget`.
