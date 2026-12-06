@@ -33,7 +33,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             protocol: engine::Options::default(),
-            local_timeout: Duration::from_millis(1000),
+            local_timeout: Duration::from_millis(250),
             iter_step: 1024,
         }
     }

@@ -267,7 +267,7 @@ fn gate_peer_wire_matches_node_vectors_byte_for_byte() {
 
 #[test]
 fn run_clock_min_rtt_filter_and_strict_monotonic_slew() {
-    let mut h = ClockHarness::new(0, 1024, Duration::from_millis(500));
+    let mut h = ClockHarness::new(0, 1024, Duration::from_millis(100));
     assert_eq!(
         h.leader
             .on_status(&status(State::Leader, Some("a"), Some(RUN1)))
@@ -319,12 +319,12 @@ fn run_clock_min_rtt_filter_and_strict_monotonic_slew() {
     assert_eq!(
         delays,
         vec![
-            Duration::from_millis(25),
-            Duration::from_millis(25),
-            Duration::from_millis(25),
-            Duration::from_millis(25),
-            Duration::from_millis(500),
-            Duration::from_millis(500),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
         ]
     );
     assert!(

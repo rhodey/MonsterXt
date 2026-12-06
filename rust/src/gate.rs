@@ -43,8 +43,8 @@ pub struct GateOptions {
 impl Default for GateOptions {
     fn default() -> Self {
         Self {
-            tick_interval: Duration::from_millis(10),
-            local_timeout: Duration::from_millis(1000),
+            tick_interval: Duration::from_millis(5),
+            local_timeout: Duration::from_millis(250),
             apply_timeout: None,
             mailbox_capacity: 1024,
             max_samples: DEFAULT_MAX_SAMPLES,
@@ -128,7 +128,6 @@ enum Command {
     Stop,
     Drain(Reply<()>),
     Append(Vec<Bytes>, Instant, Reply<(String, i64, Vec<Bytes>)>),
-    Listen(EventKind, Listener),
     Wait(EventKind, Condition, Reply<GateEvent>),
     Leader(Reply<()>),
     Warn(Error),
@@ -146,6 +145,8 @@ pub struct Gate {
     view: Rc<RefCell<View>>,
     clock: Rc<RefCell<RunClock>>,
     send: Rc<RefCell<SendFrame>>,
+    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    waiters: Rc<RefCell<Vec<EventWait>>>,
 }
 impl Gate {
     pub fn new(
@@ -195,6 +196,8 @@ impl Gate {
             error: None,
             notify: Rc::new(tokio::sync::Notify::new()),
         }));
+        let listeners = Rc::new(RefCell::new(Vec::new()));
+        let waiters = Rc::new(RefCell::new(Vec::new()));
         let gate = Self {
             id: id.clone(),
             nodes: nodes.clone(),
@@ -203,6 +206,8 @@ impl Gate {
             view: view.clone(),
             clock: clock.clone(),
             send: send.clone(),
+            listeners: listeners.clone(),
+            waiters: waiters.clone(),
         };
         let runner = GateRunner {
             id,
@@ -242,8 +247,8 @@ impl Gate {
             draining: false,
             drain_ready: false,
             shutdown_error: None,
-            listeners: Vec::new(),
-            waiters: Vec::new(),
+            listeners,
+            waiters,
             leader_waiters: Vec::new(),
         };
         Ok((gate, runner))
@@ -395,6 +400,14 @@ impl Gate {
     pub fn await_leader(&self) -> Operation<()> {
         self.operation(Command::Leader)
     }
+    fn clock_ready(&self) -> bool {
+        let view = self.view.borrow();
+        if view.stopped || !view.open || view.status.leader.is_none() || view.status.run.is_none() {
+            return false;
+        }
+        drop(view);
+        matches!(self.clock.borrow_mut().now(true), Ok(Some(_)))
+    }
     pub fn await_event(
         &self,
         kind: EventKind,
@@ -406,12 +419,32 @@ impl Gate {
                 "clock and sampling are disabled",
             ));
         }
-        self.operation(|reply| Command::Wait(kind, Box::new(matches), reply))
+        if kind == EventKind::Close {
+            return self.operation(|reply| Command::Wait(kind, Box::new(matches), reply));
+        }
+        if self.commands.is_closed() || !self.view.borrow().open {
+            let error = self.view.borrow().error.clone().unwrap_or_else(closed);
+            return Operation::failed(error);
+        }
+        if kind == EventKind::Clock && self.clock_ready() {
+            return self.operation(|reply| Command::Wait(kind, Box::new(matches), reply));
+        }
+        let (tx, rx) = oneshot::channel();
+        let mut waiters = self.waiters.borrow_mut();
+        waiters.retain(|wait| !wait.reply.is_closed());
+        waiters.push(EventWait {
+            kind,
+            condition: Box::new(matches),
+            reply: tx,
+        });
+        Operation(rx)
     }
     pub fn on(&self, kind: EventKind, listener: impl FnMut(&GateEvent) + 'static) -> Result<()> {
-        self.commands
-            .try_send(Command::Listen(kind, Box::new(listener)))
-            .map_err(|_| closed())
+        if self.commands.is_closed() {
+            return Err(closed());
+        }
+        self.listeners.borrow_mut().push((kind, Box::new(listener)));
+        Ok(())
     }
 }
 
@@ -506,8 +539,8 @@ pub struct GateRunner {
     draining: bool,
     drain_ready: bool,
     shutdown_error: Option<Error>,
-    listeners: Vec<(EventKind, Listener)>,
-    waiters: Vec<EventWait>,
+    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    waiters: Rc<RefCell<Vec<EventWait>>>,
     leader_waiters: Vec<Reply<()>>,
 }
 impl GateRunner {
@@ -585,14 +618,16 @@ impl GateRunner {
         for reply in self.leader_waiters.drain(..) {
             let _ = reply.send(Err(error.clone()));
         }
-        let waits = std::mem::take(&mut self.waiters);
+        let waits = std::mem::take(&mut *self.waiters.borrow_mut());
+        let mut close_waits = Vec::new();
         for wait in waits {
             if wait.kind == EventKind::Close {
-                self.waiters.push(wait);
+                close_waits.push(wait);
             } else {
                 let _ = wait.reply.send(Err(error.clone()));
             }
         }
+        self.waiters.borrow_mut().extend(close_waits);
     }
     fn fatal(&mut self, error: Error) {
         if self.stopped() {
@@ -711,13 +746,14 @@ impl GateRunner {
                 );
                 self.enqueue(Input::Append { client_id, items })?;
             }
-            Command::Listen(kind, listener) => self.listeners.push((kind, listener)),
             Command::Wait(kind, condition, reply) => {
                 if kind != EventKind::Close && !self.view.borrow().open {
                     let _ = reply.send(Err(self.error()));
                     return Ok(());
                 }
-                self.waiters.retain(|wait| !wait.reply.is_closed());
+                self.waiters
+                    .borrow_mut()
+                    .retain(|wait| !wait.reply.is_closed());
                 let wait = EventWait {
                     kind,
                     condition,
@@ -727,7 +763,7 @@ impl GateRunner {
                     // This registration observes the completed close; it is not
                     // another close event for earlier unsatisfied predicates.
                     if let Some(wait) = self.resolve_waiter(wait, &GateEvent::Close) {
-                        self.waiters.push(wait);
+                        self.waiters.borrow_mut().push(wait);
                     }
                 } else if kind == EventKind::Close && matches!(self.close_result, Some(Err(_))) {
                     let _ = wait.reply.send(
@@ -736,8 +772,14 @@ impl GateRunner {
                             .unwrap()
                             .map(|()| GateEvent::Close),
                     );
+                } else if kind == EventKind::Clock
+                    && let Some(run) = self.ready_clock_run()
+                {
+                    if let Some(wait) = self.resolve_waiter(wait, &GateEvent::Clock(run)) {
+                        self.waiters.borrow_mut().push(wait);
+                    }
                 } else {
-                    self.waiters.push(wait);
+                    self.waiters.borrow_mut().push(wait);
                 }
             }
             Command::Leader(reply) => {
@@ -893,14 +935,16 @@ impl GateRunner {
         settle(&mut self.drain_waiters, result);
     }
     fn fail_close_waits(&mut self, error: Error) {
-        let waits = std::mem::take(&mut self.waiters);
+        let waits = std::mem::take(&mut *self.waiters.borrow_mut());
+        let mut kept = Vec::new();
         for wait in waits {
             if wait.kind == EventKind::Close {
                 let _ = wait.reply.send(Err(error.clone()));
             } else {
-                self.waiters.push(wait);
+                kept.push(wait);
             }
         }
+        self.waiters.borrow_mut().extend(kept);
     }
     fn on_time(&mut self) -> Result<()> {
         let now = Instant::now();
@@ -1488,7 +1532,7 @@ impl GateRunner {
         Ok(())
     }
     fn resolve_waiters(&mut self, event: &GateEvent) {
-        let waits = std::mem::take(&mut self.waiters);
+        let waits = std::mem::take(&mut *self.waiters.borrow_mut());
         for wait in waits {
             if wait.reply.is_closed() {
                 continue;
@@ -1498,11 +1542,11 @@ impl GateRunner {
                 continue;
             }
             if wait.kind != event.kind() {
-                self.waiters.push(wait);
+                self.waiters.borrow_mut().push(wait);
                 continue;
             }
             if let Some(wait) = self.resolve_waiter(wait, event) {
-                self.waiters.push(wait);
+                self.waiters.borrow_mut().push(wait);
             }
         }
     }
@@ -1528,23 +1572,29 @@ impl GateRunner {
             Ok(false) => Some(wait),
         }
     }
-    fn emit_clock(&mut self, run: String) -> Result<()> {
+    fn ready_clock_run(&self) -> Option<String> {
         if self.stopped() || !self.view.borrow().open {
-            return Ok(());
+            return None;
         }
-        {
+        let run = {
             let view = self.view.borrow();
-            if view.status.run.as_deref() != Some(run.as_str()) || view.status.leader.is_none() {
-                return Ok(());
-            }
+            view.status.leader.as_ref()?;
+            view.status.run.clone()?
+        };
+        if matches!(self.clock.borrow_mut().now(true), Ok(Some(_))) {
+            Some(run)
+        } else {
+            None
         }
-        if !matches!(self.clock.borrow_mut().now(true), Ok(Some(_))) {
+    }
+    fn emit_clock(&mut self, run: String) -> Result<()> {
+        if self.ready_clock_run().as_deref() != Some(run.as_str()) {
             return Ok(());
         }
         self.emit(GateEvent::Clock(run))
     }
     fn emit(&mut self, event: GateEvent) -> Result<()> {
-        let mut listeners = std::mem::take(&mut self.listeners);
+        let mut listeners = std::mem::take(&mut *self.listeners.borrow_mut());
         for (kind, listener) in &mut listeners {
             if *kind != event.kind() {
                 continue;
@@ -1560,8 +1610,10 @@ impl GateRunner {
                 }
             }
         }
-        listeners.append(&mut self.listeners);
-        self.listeners = listeners;
+        let mut current = self.listeners.borrow_mut();
+        listeners.append(&mut current);
+        *current = listeners;
+        drop(current);
         self.resolve_waiters(&event);
         Ok(())
     }

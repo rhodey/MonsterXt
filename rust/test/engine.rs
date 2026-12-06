@@ -126,6 +126,7 @@ fn data_resends_keep_cid_and_original_commit_deadline_with_fractional_timing() {
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
+            election_timeout: 300,
             append_timeout: 53,
             ..Default::default()
         },
@@ -319,6 +320,7 @@ fn next_cmd_carries_sync_commit_and_other_peers_get_a_one_way_announcement() {
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
+            election_timeout: 300,
             append_timeout: 100,
             ..Default::default()
         },

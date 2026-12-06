@@ -14,10 +14,10 @@ use std::{
 };
 
 pub const DEFAULT_MAX_SAMPLES: usize = 1_024;
-pub const DEFAULT_CLOCK_SYNC_INTERVAL: Duration = Duration::from_millis(500);
+pub const DEFAULT_CLOCK_SYNC_INTERVAL: Duration = Duration::from_millis(100);
 
 const BURST_COUNT: usize = 5;
-const BURST_INTERVAL: Duration = Duration::from_millis(25);
+const BURST_INTERVAL: Duration = Duration::from_millis(5);
 const WINDOW_SIZE: usize = 8;
 const MAX_PENDING_PROBES: usize = 16;
 
@@ -26,8 +26,8 @@ const MAX_SKEW_PPB: i128 = 500_000;
 const MAX_SLEW_PPB: i128 = 50_000_000;
 const MIN_SKEW_SPAN_NS: i128 = 1_000_000_000;
 const MAX_SKEW_SPAN_NS: i128 = 60_000_000_000;
-const MIN_SLEW_TAU_NS: i128 = 50_000_000;
-const HARD_STEP_NS: i128 = 50_000_000;
+const MIN_SLEW_TAU_NS: i128 = 20_000_000;
+const HARD_STEP_NS: i128 = 10_000_000;
 
 pub type MonoClock = Rc<dyn Fn() -> u64>;
 pub type SampleEntry = (String, u64, Bytes);

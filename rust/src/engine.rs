@@ -44,8 +44,8 @@ impl Default for Retention {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            election_timeout: 300,
-            append_timeout: 500,
+            election_timeout: 100,
+            append_timeout: 200,
             rpc_max: 1024,
             rpc_max_bytes: 67_108_864,
             quorum: None,
