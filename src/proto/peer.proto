@@ -137,3 +137,32 @@ message RepairRamAck {
   uint64 start = 3;
   bytes data = 4;
 }
+
+// Gate-only cluster message. Prefixed with a single 0x01 byte on the wire
+// (under the transport checksum) so it never collides with a Peer protobuf tag.
+message GatePeer {
+  string to = 1;
+  string from = 2;
+  bytes run = 3;
+
+  oneof body {
+    ClockReq clock_req = 4;
+    ClockRes clock_res = 5;
+    Sample sample = 6;
+  }
+}
+
+message ClockReq {
+  bytes cid = 1;
+  optional uint64 t1 = 2;
+}
+message ClockRes {
+  bytes cid = 1;
+  optional uint64 t1 = 2;
+  optional uint64 t2 = 3;
+  optional uint64 t3 = 4;
+}
+message Sample {
+  optional uint64 timestamp = 1;
+  bytes data = 2;
+}

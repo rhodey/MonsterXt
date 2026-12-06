@@ -9,8 +9,12 @@ import type {
 } from 'monsterxt'
 
 const send: Send = (_to, _frame) => Promise.resolve()
-const options: GateOptions = { localTimeout: 100, applyTimeout: 200 }
+const options: GateOptions = { localTimeout: 100, applyTimeout: 200, maxSamples: 64, clockSyncInterval: 250 }
 const gate = new Gate('a', ['a', 'b', 'c'], send, send, options)
+const nowNs: bigint | null = gate.now()
+const sampledNs: bigint | null = gate.sample(Buffer.alloc(0))
+const drained: [string, Array<[string, bigint, Buffer]>] | null = gate.samples()
+void nowNs; void sampledNs; void drained
 const single = gate.append(Buffer.alloc(0))
 single.then(result => {
   const [run, seq, value]: [string, bigint, Buffer] = result
@@ -107,3 +111,7 @@ const invalidGuest: Guest = { ...guest, step() { return 1 } }
 new Supervisor({ id: 'a' })
 // @ts-expect-error Millisecond options are numeric.
 new Gate('a', ['a', 'b', 'c'], send, send, { applyTimeout: '100' })
+// @ts-expect-error Samples are Buffers.
+gate.sample('sensor')
+// @ts-expect-error Sample limits are numeric.
+new Gate('a', ['a', 'b', 'c'], send, send, { maxSamples: '10' })

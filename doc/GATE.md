@@ -63,6 +63,15 @@ Submits a command batch and returns its run, sequence, and ordered fulfilled res
 - **Accepted: sparse arrays are unsupported.** Encoding or Proc validation may
   reject holes that passed the public Buffer check.
 
+## `now`, `sample`, `samples`
+
+Expose run-relative monotonic time and leader-collected timestamped samples via
+[RunClock](CLOCK.md) without routing through `ProcA`/`ProcB`.
+
+### findings
+
+no findings
+
 ## `awaitEvent`
 
 Waits for an event satisfying the caller’s condition.
@@ -187,7 +196,7 @@ no findings
 
 ## `onReceive`
 
-Routes received frames to local replies or ordered cluster processing.
+Routes received frames to local replies, Gate-only clock/sample handling, or ordered cluster processing.
 
 ### findings
 

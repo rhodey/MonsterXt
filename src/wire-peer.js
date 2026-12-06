@@ -1,10 +1,12 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { BinaryReader } from '@bufbuild/protobuf/wire'
-import { PeerSchema } from './proto/peer_pb.js'
+import { PeerSchema, GatePeerSchema } from './proto/peer_pb.js'
 import * as Err from './error.js'
 import { asBuffer } from './util.js'
 
 const bodyCases = new Map(PeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
+const gateBodyCases = new Map(GatePeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
+const GATE_PEER_PREFIX = 0x01
 
 function illegal(message) {
   throw new Err.ErrorWithCode(message, Err.RPC_ILLEGAL)
@@ -62,6 +64,46 @@ function peerDestination(payload) {
   return reader.string()
 }
 
+function isGatePeer(payload) {
+  return Buffer.isBuffer(payload) && payload.length > 0 && payload[0] === GATE_PEER_PREFIX
+}
+
+function encodeGatePeer({ to, message }) {
+  const bodyCase = gateBodyCases.get(message.type)
+  if (!bodyCase) illegal('unknown gate peer RPC')
+  let value = message
+  if (message.type === 'clock_req' || message.type === 'clock_res') {
+    value = { ...message, cid: idBytes(message.cid) }
+  }
+  const peer = create(GatePeerSchema, {
+    to, from: message.from, run: idBytes(message.run),
+    body: { case: bodyCase, value },
+  })
+  const encoded = toBinary(GatePeerSchema, peer)
+  const payload = Buffer.allocUnsafe(encoded.length + 1)
+  payload[0] = GATE_PEER_PREFIX
+  payload.set(encoded, 1)
+  return payload
+}
+
+function decodeGatePeer(payload) {
+  if (!isGatePeer(payload)) illegal('invalid gate peer prefix')
+  let peer
+  try { peer = fromBinary(GatePeerSchema, payload.subarray(1), { readUnknownFields: false }) }
+  catch (error) { throw Err.wrapError(error, Err.FRAME_CORRUPT, 'gate peer message decode ') }
+  const { to, from, body } = peer
+  if (!to || !from || !body.case) illegal('invalid gate peer envelope')
+  const type = GatePeerSchema.field[body.case].name
+  const message = { type, from, run: idHex(peer.run) }
+  const { $typeName, ...fields } = body.value
+  if (type === 'clock_req' || type === 'clock_res') {
+    fields.cid = idHex(fields.cid)
+  } else if (type === 'sample') {
+    fields.data = asBuffer(fields.data)
+  }
+  return { to, message: Object.assign(message, fields) }
+}
+
 function safeNumber(value) {
   const n = Number(value)
   if (!Number.isSafeInteger(n)) illegal('peer integer exceeds Number range')
@@ -109,4 +151,4 @@ function decodePeer(payload, currentMemberNonce) {
   return { to, message: Object.assign(message, fields) }
 }
 
-export { encodePeer, decodePeer, peerDestination }
+export { encodePeer, decodePeer, peerDestination, isGatePeer, encodeGatePeer, decodeGatePeer }
