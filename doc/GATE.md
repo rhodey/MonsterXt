@@ -63,7 +63,7 @@ Submits one command and returns its run, sequence, and output bytes.
 
 ## `appendBatch`
 
-Submits a command batch and returns its run, sequence, and ordered fulfilled results.
+Submits a command batch and returns its run, sequence, and ordered output Buffers.
 
 ### findings
 

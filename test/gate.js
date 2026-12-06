@@ -1176,13 +1176,11 @@ test('Gate protocol errors and encoded application errors remain nonfatal', asyn
     }
     mode = 'outcomes'
     t.deepEqual(await h.gate.append(applicationError), ['a'.repeat(32), 3n, applicationError], 'an encoded application error is an ordinary Buffer result')
-    const [run, seq, outcomes] = await h.gate.appendBatch([applicationError, Buffer.from('keep')])
+    const [run, seq, values] = await h.gate.appendBatch([applicationError, Buffer.from('keep')])
     t.equal(run, 'a'.repeat(32))
     t.equal(seq, 3n)
-    t.deepEqual(outcomes, [
-      { status: 'fulfilled', value: applicationError },
-      { status: 'fulfilled', value: Buffer.from('keep') },
-    ], 'all batch results remain ordinary application bytes')
+    t.deepEqual(values, [applicationError, Buffer.from('keep')],
+      'all batch results remain ordinary application bytes')
     t.ok(h.gate.isOpen, 'encoded application errors leave Gate running')
     t.deepEqual(h.errors, [], 'protocol and application results do not emit Gate errors')
     t.deepEqual(await h.gate.append(Buffer.from('next')), ['a'.repeat(32), 3n, Buffer.from('next')])

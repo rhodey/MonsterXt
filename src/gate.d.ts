@@ -1,6 +1,6 @@
 import type { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
-import type { CommandOutcome, DiagnosticEvents, Send } from './types.js'
+import type { DiagnosticEvents, Send } from './types.js'
 
 export interface GateOptions {
   /** Milliseconds; defaults to 10. */
@@ -88,7 +88,7 @@ export class Gate extends EventEmitter<GateEvents> {
   /** Submission transfers Buffer ownership, including after a timeout. */
   append(data: Buffer): Promise<[run: string, seq: bigint, value: Buffer]>
   /** Submission transfers ownership of the array and its Buffers, including after a timeout. */
-  appendBatch(items: readonly Buffer[]): Promise<[run: string, seq: bigint, outcomes: CommandOutcome[]]>
+  appendBatch(items: readonly Buffer[]): Promise<[run: string, seq: bigint, values: Buffer[]]>
   /** Run-relative monotonic time in nanoseconds, or null until synced to an active run. */
   now(): bigint | null
   /** Timestamp a sample and queue locally (leader) or forward to the leader (follower). */

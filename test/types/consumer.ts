@@ -1,11 +1,11 @@
 import { Buffer } from 'node:buffer'
 import {
-  Gate, MonsterProc, MonsterApply, Supervisor, ErrorCodes, ErrorWithCode,
+  Gate, MonsterProc, MonsterApply, Supervisor, ErrorCodes,
   createReactor, TcpCluster, UdxRouter, tcpClient, tcpServer, udxClient, udxServer,
 } from 'monsterxt'
 import type {
   Guest, GuestFactory, ApplyOptions, Send, ProcOptions, GateOptions,
-  CommandOutcome, LocalComponent, ProcRole, SupervisorSetup,
+  LocalComponent, ProcRole, SupervisorSetup,
 } from 'monsterxt'
 
 const send: Send = (_to, _frame) => Promise.resolve()
@@ -23,16 +23,15 @@ single.then(result => {
   return { run, seq, value }
 })
 gate.appendBatch([Buffer.alloc(0)]).then(result => {
-  const [run, seq, outcomes]: [string, bigint, CommandOutcome[]] = result
+  const [run, seq, values]: [string, bigint, Buffer[]] = result
   void run; void seq
   // @ts-expect-error Batch results are tuples, not objects.
   void result.results
-  for (const outcome of outcomes) {
-    const status: 'fulfilled' = outcome.status
-    const value: Buffer = outcome.value
-    void status; void value
-    // @ts-expect-error Command items have no rejected-outcome branch.
-    void outcome.reason
+  for (const value of values) {
+    const bytes: Buffer = value
+    void bytes
+    // @ts-expect-error Batch values are raw Buffers, not outcome objects.
+    void value.status
   }
 })
 gate.on('change', status => {
@@ -93,8 +92,6 @@ const role: ProcRole = 'procB'
 const component: LocalComponent = 'apply'
 void role; void component; void ErrorCodes
 
-// @ts-expect-error Application errors are encoded in Buffer results, not rejected outcomes.
-const invalidOutcome: CommandOutcome = { status: 'rejected', reason: new ErrorWithCode('failure') }
 // @ts-expect-error awaitLeader has no commit mode.
 void gate.awaitLeader(true)
 // @ts-expect-error Gate no longer exposes commitTerm.

@@ -78,8 +78,6 @@ const digestCmd = (run, seq, moduleHash, ramHash, outcomes) =>
   cmdHash(pack([run, seq.toString(), moduleHash, ramHash, outcomes]))
 const digestCheckpoint = (run, seq, moduleHash, ramHash) =>
   cmdHash(pack([run, seq.toString(), moduleHash, ramHash]))
-const outcomesPublic = (outcomes) =>
-  outcomes.map((item) => ({ status: 'fulfilled', value: item[1] }))
 function normalizeKeepOptions(opts = {}) {
   const { keepTarget = 10_000, keepTrigger = 12_000 } = opts
   if (keepTarget === 0) return null
@@ -209,7 +207,7 @@ export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
   parseOutput, validateEvent, validateCommandResult, decodeEntry,
-  asBuffer, outcomesPublic, digestCheckpoint, digestCmd, digestEntry, isInputType,
+  asBuffer, digestCheckpoint, digestCmd, digestEntry, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg, validateCmdEntry, validateSyncEntry,
   normalizeKeepOptions,
 }

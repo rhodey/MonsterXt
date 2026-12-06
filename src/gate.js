@@ -208,7 +208,7 @@ class Gate extends EventEmitter {
       throw illegal('data must be non-empty array of buffers')
     }
     const result = await this._clientApiCall('append', { items })
-    return [result.run, result.cmdSeq, utilm.outcomesPublic(result.results)]
+    return [result.run, result.cmdSeq, result.results.map(([, value]) => value)]
   }
 
   now() {

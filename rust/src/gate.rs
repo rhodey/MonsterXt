@@ -127,7 +127,7 @@ enum Command {
     Close(Reply<()>),
     Stop,
     Drain(Reply<()>),
-    Append(Vec<Bytes>, Instant, Reply<CommandResult>),
+    Append(Vec<Bytes>, Instant, Reply<(String, i64, Vec<Bytes>)>),
     Listen(EventKind, Listener),
     Wait(EventKind, Condition, Reply<GateEvent>),
     Leader(Reply<()>),
@@ -366,7 +366,7 @@ impl Gate {
         view.error.get_or_insert_with(closed);
         view.notify.notify_waiters();
     }
-    pub fn append_batch(&self, items: Vec<Bytes>) -> Operation<CommandResult> {
+    pub fn append_batch(&self, items: Vec<Bytes>) -> Operation<(String, i64, Vec<Bytes>)> {
         if items.is_empty() {
             return Operation::failed(Error::new(
                 Code::ArgumentIllegal,
@@ -382,9 +382,9 @@ impl Gate {
     ) -> impl Future<Output = Result<(String, i64, Bytes)>> + use<> {
         let operation = self.append_batch(vec![item]);
         async move {
-            let result = operation.await?;
-            match result.results.into_iter().next() {
-                Some(Outcome::Fulfilled(value)) => Ok((result.run, result.cmd_seq, value)),
+            let (run, cmd_seq, values) = operation.await?;
+            match values.into_iter().next() {
+                Some(value) => Ok((run, cmd_seq, value)),
                 None => Err(Error::new(
                     Code::MonsterIllegal,
                     "command result is missing",
@@ -446,7 +446,7 @@ struct Flight {
 }
 struct Client {
     items: usize,
-    reply: Option<Reply<CommandResult>>,
+    reply: Option<Reply<(String, i64, Vec<Bytes>)>>,
     drain: bool,
     deadline: Option<Instant>,
 }
@@ -1462,7 +1462,12 @@ impl GateRunner {
         } else {
             let result: CommandResult = local::decode_value(value)?;
             result.validate(client.items)?;
-            Ok(Some(result))
+            let values = result
+                .results
+                .into_iter()
+                .map(|Outcome::Fulfilled(bytes)| bytes)
+                .collect();
+            Ok(Some((result.run, result.cmd_seq, values)))
         };
         let mut client = self
             .clients

@@ -81,8 +81,8 @@ test('TCP and Unix workers execute real WASM batches, repair a restart, and star
     const leader = await until(() => [...supervisors.values()].map(supervisor => supervisor.gate)
       .find(gate => gate?.isOpen && gate.state === 'leader'), 'TCP leader', 15_000)
     const large = (1n << 53n) + 3n
-    const [firstRun, batchSeq, outcomes] = await leader.appendBatch([encode(large), encode(3)])
-    t.deepEqual(outcomes, [{ status: 'fulfilled', value: encode(large) }, { status: 'fulfilled', value: encode(large + 3n) }])
+    const [firstRun, batchSeq, values] = await leader.appendBatch([encode(large), encode(3)])
+    t.deepEqual(values, [encode(large), encode(large + 3n)])
     t.equal(typeof batchSeq, 'bigint')
     t.equal(firstRun, leader.run)
     await until(() => [...supervisors.values()].every(supervisor => supervisor.gate?.commitSeq >= batchSeq), 'initial batch replication')
