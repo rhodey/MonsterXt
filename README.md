@@ -79,8 +79,12 @@ uint8_t *output_buffer(void);
 ### Commands
 
 ```js
-const [run, seq, value] = await node.append(buffer)
-const [batchRun, batchSeq, batchValues] = await node.appendBatch(buffers)
+const [run, seq, value] = await gate.append(buffer)
+const [batchRun, batchSeq, batchValues] = await gate.appendBatch(buffers)
+
+const nowNs = gate.now() // run-relative monotonic nanoseconds
+const tsNs = gate.sample(buffer) // stamp with now() and send to leader
+const [sampleRun, entries] = gate.samples() ?? [] // leader: [[from, tsNs, buffer], ...]
 ```
 
 Commands (buffers) may be appended through any node (gate). Run identifies a
@@ -88,7 +92,12 @@ unique sequence starting at 1. Seq increments for every append or appendBatch.
 Batches share a Seq and idx is used for inner-batch identity. Value is the output
 buffer and batchValues is an array of output buffers.
 
-Useful public state includes `.id`, `.state`, and `.isOpen`. Public events include `change`, `warn`, and `error`.
+`now()`, `sample()`, and `samples()` bypass Procs to provide a run-relative
+clock and leader-side sensor sampling (feed drained entries into `appendBatch`
+when ready).
+
+Useful public state includes `.id`, `.state`, and `.isOpen`. Public events
+include `change`, `clock`, `warn`, and `error`.
 
 ### Retention, Repair
 
