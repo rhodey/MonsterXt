@@ -1,0 +1,75 @@
+import { z } from 'zod'
+import * as Err from '../error.js'
+import { schemas, validate } from '../util.js'
+
+const requestSchema = z.looseObject({ type: z.string(), cid: schemas.cid })
+const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
+const repairBeginSchema = z.looseObject({
+  type: z.literal('repair_begin'),
+  target: schemas.id,
+  memberNonce: schemas.cid
+})
+const clusterRequests = {
+  repair_request: z.looseObject({ cid: schemas.cid }),
+  repair_status: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq.nullable().optional() }),
+  repair_read: z.looseObject({
+    cid: schemas.cid,
+    seq: schemas.nonnegativeSeq,
+    source: z.enum(['db1', 'ram']),
+    start: z.number().int().min(0),
+    count: z.number().int().min(1)
+  }),
+  repair_installed: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq }),
+  repair_cancel: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq.nullable().optional() }),
+  repair_report: z.looseObject({
+    cid: schemas.cid,
+    seq: schemas.nonnegativeSeq,
+    checkpointDigest: schemas.digest
+  })
+}
+
+const repairBase = requestSchema.extend({ run: schemas.cid, seq: schemas.nonnegativeSeq })
+const localApplyRequests = {
+  repair_ram_pin: repairBase,
+  repair_ram_read: repairBase.extend({ offset: z.number().int().min(0), length: z.number().int().min(1) }),
+  repair_ram_release: repairBase,
+  repair_ram_stage: repairBase.extend({ checkpointDigest: schemas.digest,
+    size: z.number().int().min(0), offset: z.number().int().min(0), data: schemas.buffer }),
+  repair_ram_install: repairBase.extend({ checkpointDigest: schemas.digest }),
+}
+const installSchema = requestSchema.extend({ type: z.literal('repair_install'), run: schemas.cid,
+  seq: schemas.nonnegativeSeq, digest: schemas.digest })
+const installResultSchema = z.looseObject({ run: schemas.cid, seq: schemas.nonnegativeSeq, digest: schemas.digest })
+const repairInputSchemas = {
+  repair_install_result: z.looseObject({
+    reply: requestSchema.omit({ type: true }).extend({ run: schemas.cid, seq: schemas.nonnegativeSeq, ramHash: schemas.hash }),
+  }),
+}
+for (const type of ['repair_ram_pin', 'repair_ram_read', 'repair_ram_release', 'repair_ram_stage']) {
+  repairInputSchemas[`${type}_result`] = z.looseObject({ reply: ackErrSchema })
+}
+
+function normalizeRepairOptions(opts = {}) {
+  const { repairPages = 32, repairTimeout = 3_000 } = opts
+  if (
+    !Number.isSafeInteger(repairPages) ||
+    repairPages < 1 ||
+    !Number.isSafeInteger(repairTimeout) ||
+    repairTimeout < 1
+  ) {
+    throw new Err.ErrorWithCode('repair options are illegal', Err.ARGUMENT_ILLEGAL)
+  }
+  return { repairPages, repairTimeout }
+}
+
+function validateRepairInstallResult(message, request) {
+  validate(installResultSchema, message, 'DB1 install ACK')
+  if (message.run !== request.run || message.seq !== request.seq || !message.digest.equals(request.digest)) {
+    throw new Err.ErrorWithCode('DB1 install completion does not match request', Err.MONSTER_ILLEGAL)
+  }
+}
+
+export {
+  normalizeRepairOptions, repairBeginSchema, clusterRequests, localApplyRequests,
+  installSchema, repairInputSchemas, validateRepairInstallResult,
+}

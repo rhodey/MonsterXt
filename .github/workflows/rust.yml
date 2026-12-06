@@ -1,0 +1,51 @@
+name: Rust tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: rustfmt, clippy
+      - name: Install WASI SDK 34.0
+        shell: bash
+        run: |
+          case "$(uname -s):$(uname -m)" in
+            Linux:x86_64) platform=x86_64-linux ;;
+            Darwin:arm64) platform=arm64-macos ;;
+            Darwin:x86_64) platform=x86_64-macos ;;
+            *) exit 1 ;;
+          esac
+          archive="wasi-sdk-34.0-$platform"
+          curl --fail --location --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$archive.tar.gz" --output "$RUNNER_TEMP/wasi-sdk.tar.gz"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/$archive" >> "$GITHUB_ENV"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - name: In-process WASM example
+        env:
+          MONSTERXT_CI: '1'
+        run: ./example1/entry.sh
+      - name: Supervised WASM example
+        env:
+          MONSTERXT_CI: '1'
+        run: ./example2/entry.sh
+      - name: Supervised crash and hung-Apply recovery
+        run: python3 test/supervised_fault_smoke.py --no-build

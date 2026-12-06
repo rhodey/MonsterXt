@@ -1,0 +1,139 @@
+syntax = "proto3";
+package monsterxt;
+
+// One cluster RPC. The transport checksum covers this entire message.
+// Member names are strings. Each generated CID or nonce is exactly 16 bytes.
+message Peer {
+  string to = 1;
+  string from = 2;
+  bytes cid = 3;
+  bytes member_nonce = 4;
+  optional bytes to_nonce = 5;
+  optional bytes run = 6;
+
+  oneof body {
+    Append append = 7;
+    AppendAck append_ack = 8;
+    MonsterOutcome monster_outcome = 9;
+    FwdCmd fwd_cmd = 10;
+    CmdAck cmd_ack = 11;
+    VoteRequest vote_request = 12;
+    Vote vote = 13;
+    ErrorReply err = 14;
+    MonsterOutcomeRequest monster_outcome_request = 15;
+    MonsterTrap monster_trap = 16;
+    NonceRequest nonce_request = 17;
+    Nonce nonce = 18;
+    Ack ack = 19;
+    RepairRequest repair_request = 20;
+    RepairStatus repair_status = 21;
+    RepairReport repair_report = 22;
+    RepairRead repair_read = 23;
+    RepairInstalled repair_installed = 24;
+    RepairCancel repair_cancel = 25;
+    RepairInventoryAck repair_inventory_ack = 26;
+    RepairPagesAck repair_pages_ack = 27;
+    RepairRamAck repair_ram_ack = 28;
+    RepairInstalledAck repair_installed_ack = 29;
+    Commit commit = 30;
+  }
+}
+
+message NonceRequest {}
+message Nonce { optional bytes requested_nonce = 1; }
+message VoteRequest { optional int64 term = 1; }
+message Vote {
+  optional int64 term = 1;
+  optional bool vote_granted = 2;
+}
+
+message Append {
+  optional int64 term = 1;
+  optional sint64 seq_p = 2;
+  optional sint64 commit_seq = 3;
+  optional bool repair_required = 4;
+  optional bool established = 5;
+  // Heartbeats carry repl_cancelled. Data appends carry encoded log entries.
+  optional bool repl_cancelled = 6;
+  repeated bytes data = 7;
+}
+// A one-way commit position for a follower already serving this run.
+message Commit {
+  optional int64 term = 1;
+  optional int64 seq = 2;
+}
+message AppendAck {
+  optional int64 term = 1;
+  optional sint64 seq = 2;
+  optional bool ready = 3;
+}
+message Ack { optional int64 term = 1; }
+message ErrorReply {
+  optional int64 term = 1;
+  string message = 2;
+  optional int64 code = 3;
+  optional int32 sql_code = 4;
+  optional sint64 log_seq = 5;
+  optional string stack = 6;
+}
+
+message FwdCmd {
+  optional int64 term = 1;
+  repeated bytes items = 2;
+}
+message CmdAck {
+  optional int64 term = 1;
+  optional int64 cmd_seq = 2;
+  // Each successful application outcome is an opaque buffer, including empty buffers.
+  repeated bytes results = 3;
+}
+message MonsterOutcome {
+  optional int64 cmd_seq = 1;
+  bytes digest = 2;
+}
+message MonsterOutcomeRequest { optional int64 cmd_seq = 1; }
+message MonsterTrap { optional int64 cmd_seq = 1; }
+
+message RepairRequest {}
+message RepairStatus { optional int64 seq = 1; }
+message RepairReport {
+  optional int64 seq = 1;
+  bytes checkpoint_digest = 2;
+}
+message RepairRead {
+  optional int64 seq = 1;
+  string source = 2; // "db1" or "ram"
+  uint64 start = 3;
+  uint64 count = 4;
+}
+message RepairInstalled { optional int64 seq = 1; }
+message RepairCancel { optional int64 seq = 1; }
+message RepairInstalledAck {
+  optional int64 term = 1;
+  optional int64 seq = 2;
+}
+// A donor awaiting quorum replies with ready=false and the current optional
+// sequence (the AppendAck shape). This reply describes a ready image.
+message RepairInventoryAck {
+  optional int64 term = 1;
+  optional int64 seq = 2;
+  bytes checkpoint_digest = 3;
+  bytes db1_hash = 4;
+  uint32 db1_pages = 5;
+  uint64 ram_size = 6;
+  uint64 repair_pages = 7;
+}
+message RepairPagesAck {
+  optional int64 term = 1;
+  optional int64 seq = 2;
+  uint32 start = 3;
+  repeated bytes pages = 4;
+  uint32 page_count = 5;
+  optional bytes digest = 6;
+}
+message RepairRamAck {
+  optional int64 term = 1;
+  optional int64 seq = 2;
+  uint64 start = 3;
+  bytes data = 4;
+}

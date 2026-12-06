@@ -1,0 +1,279 @@
+use bytes::Bytes;
+use monsterxt::{
+    Value,
+    error::Code,
+    local::{Input, LocalReply, OrderedInput, StartupRequest},
+    proc::{Options, Proc},
+    protocol::{Envelope, WasmId},
+    storage::ProcRole,
+    wire,
+};
+use std::{cell::RefCell, rc::Rc, time::Duration};
+
+fn cid(value: &str) -> String {
+    format!("{value:0<32}")
+}
+type Replies = Rc<RefCell<Vec<LocalReply>>>;
+fn owner(role: ProcRole) -> (Proc, Replies) {
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    let sent = replies.clone();
+    let mut proc = Proc::new(
+        role,
+        "a",
+        vec!["a".into(), "b".into(), "c".into()],
+        Box::new(move |to, frame| {
+            assert_eq!(to, "gate");
+            sent.borrow_mut().push(wire::decode_frame(&frame)?);
+            Ok(())
+        }),
+        Options::default(),
+    )
+    .unwrap();
+    for request in [
+        StartupRequest::Hello {
+            cid: cid("hello"),
+            seed: [1; 16],
+            member_nonce: "ab".repeat(16),
+        },
+        StartupRequest::Open { cid: cid("open") },
+    ] {
+        proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
+        assert!(!proc.is_stopped(), "{:?}", proc.fatal_error());
+    }
+    (proc, replies)
+}
+fn input(proc: &mut Proc, tick: i64, time: u64, input: Input) {
+    proc.on_receive(
+        wire::encode_frame(&OrderedInput {
+            cid: cid(&format!("input-{tick}")),
+            tick_count: tick,
+            timems: time,
+            input,
+        })
+        .unwrap(),
+        "gate",
+    );
+}
+fn start(proc: &mut Proc) {
+    input(
+        proc,
+        1,
+        1,
+        Input::Start {
+            wasm_id: WasmId {
+                module_hash: [2; 16],
+                ram_hash: [3; 16],
+            },
+        },
+    );
+    assert!(proc.is_open(), "{:?}", proc.fatal_error());
+}
+fn outputs(reply: &LocalReply) -> &[Bytes] {
+    let LocalReply::Ack {
+        outputs: Some(items),
+        ..
+    } = reply
+    else {
+        panic!("missing outputs: {reply:?}")
+    };
+    items
+}
+
+#[test]
+fn proc_b_checksums_match_proc_a_payloads() {
+    let (mut a, ar) = owner(ProcRole::A);
+    let (mut b, br) = owner(ProcRole::B);
+    start(&mut a);
+    start(&mut b);
+    for tick in 2..5 {
+        input(&mut a, tick, 1000 * tick as u64, Input::Tick);
+        input(&mut b, tick, 1000 * tick as u64, Input::Tick);
+    }
+    assert!(!a.is_stopped());
+    assert!(!b.is_stopped());
+    let ar = ar.borrow();
+    let br = br.borrow();
+    assert_eq!(ar.len(), br.len());
+    for (a, b) in ar.iter().skip(2).zip(br.iter().skip(2)) {
+        let (a, b) = (outputs(a), outputs(b));
+        assert_eq!(a.len(), b.len());
+        for (payload, digest) in a.iter().zip(b) {
+            assert_eq!(digest.len(), wire::frame_bytes());
+            assert_eq!(wire::checksum(payload).as_ref(), digest.as_ref());
+        }
+    }
+    assert!(a.store.db().unwrap().is_autocommit());
+    assert!(b.store.db().unwrap().is_autocommit());
+    a.close().unwrap();
+    b.close().unwrap();
+}
+#[test]
+fn duplicate_tick_is_terminal_and_cleanup_remains_available() {
+    let (mut proc, replies) = owner(ProcRole::A);
+    start(&mut proc);
+    input(&mut proc, 1, 2, Input::Tick);
+    assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+    proc.on_receive(
+        wire::encode_frame(&StartupRequest::Close { cid: cid("close") }).unwrap(),
+        "gate",
+    );
+    assert!(
+        matches!(replies.borrow().last(),Some(LocalReply::Ack{cid:id,..}) if id==&cid("close"))
+    );
+}
+#[test]
+fn checksum_failure_is_local_and_terminal() {
+    let (mut proc, replies) = owner(ProcRole::A);
+    start(&mut proc);
+    let before = replies.borrow().len();
+    let mut bad = wire::encode_frame(&OrderedInput {
+        cid: cid("bad"),
+        tick_count: 2,
+        timems: 2,
+        input: Input::Tick,
+    })
+    .unwrap()
+    .to_vec();
+    bad[0] ^= 1;
+    proc.on_receive(bad.into(), "gate");
+    assert!(proc.is_stopped());
+    assert_eq!(replies.borrow().len(), before);
+}
+#[test]
+fn nested_checksum_failure_is_local_after_gate_accepts_frame() {
+    let (mut proc, _) = owner(ProcRole::A);
+    start(&mut proc);
+    input(
+        &mut proc,
+        2,
+        2,
+        Input::ClusterMessage {
+            frame: Bytes::from_static(b"broken frame"),
+        },
+    );
+    assert!(proc.is_stopped());
+}
+#[test]
+fn bad_remote_envelope_warns_after_committed_completion() {
+    let (mut proc, replies) = owner(ProcRole::A);
+    start(&mut proc);
+    let warned = Rc::new(RefCell::new(false));
+    let marker = warned.clone();
+    let sent = replies.clone();
+    proc.diagnostics.on_warn(move |_| {
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(LocalReply::Ack {
+                tick_count: Some(2),
+                ..
+            })
+        ));
+        *marker.borrow_mut() = true;
+    });
+    let envelope = Envelope {
+        to: "wrong".to_string(),
+        message: Value::Map(vec![
+            ("type".into(), "vote".into()),
+            ("from".into(), "b".into()),
+        ]),
+    };
+    input(
+        &mut proc,
+        2,
+        2,
+        Input::ClusterMessage {
+            frame: wire::encode_frame(&envelope).unwrap(),
+        },
+    );
+    assert!(*warned.borrow());
+    assert!(proc.is_open());
+    assert!(proc.store.db().unwrap().is_autocommit());
+    proc.close().unwrap();
+}
+#[test]
+fn watchdog_does_not_require_protocol_clock_advance() {
+    let (mut proc, _) = owner(ProcRole::A);
+    start(&mut proc);
+    let deadline = proc.watchdog_deadline().unwrap();
+    proc.check_watchdog(deadline - Duration::from_millis(1));
+    assert!(proc.is_open());
+    proc.check_watchdog(deadline);
+    assert_eq!(proc.fatal_error().unwrap().code, Some(Code::LocalTimeout));
+}
+#[test]
+fn wrong_local_sender_warns_without_advancing_the_proc() {
+    let (mut proc, _) = owner(ProcRole::A);
+    start(&mut proc);
+    proc.on_receive(Bytes::from_static(b"irrelevant"), "procB");
+    assert_eq!(proc.tick_count, 1);
+    assert!(proc.is_open());
+    proc.close().unwrap();
+}
+#[test]
+fn late_hello_is_a_runtime_state_error() {
+    let (mut proc, _) = owner(ProcRole::A);
+    start(&mut proc);
+    proc.on_receive(
+        wire::encode_frame(&StartupRequest::Hello {
+            cid: cid("late"),
+            seed: [4; 16],
+            member_nonce: cid("new"),
+        })
+        .unwrap(),
+        "gate",
+    );
+    assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+}
+
+#[test]
+fn correlated_input_failure_reports_error_before_fatal_diagnostics() {
+    let (mut proc, replies) = owner(ProcRole::A);
+    start(&mut proc);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let captured = observed.clone();
+    let sent = replies.clone();
+    proc.diagnostics.on_error(move |error| {
+        captured
+            .borrow_mut()
+            .push((error.code, sent.borrow().last().cloned()));
+    });
+    input(&mut proc, 1, 2, Input::Tick);
+    assert!(proc.is_stopped());
+    let observed = observed.borrow();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].0, Some(Code::MonsterIllegal));
+    assert!(
+        matches!(&observed[0].1,Some(LocalReply::Err{cid:id,error,..}) if id==&cid("input-1")&&error.code==Some(Code::MonsterIllegal)&&error.stack.is_none())
+    );
+}
+
+#[test]
+fn failed_checkpoint_install_reports_specific_error_before_closing() {
+    let (mut proc, replies) = owner(ProcRole::A);
+    start(&mut proc);
+    let observed = Rc::new(RefCell::new(None));
+    let captured = observed.clone();
+    let sent = replies.clone();
+    proc.diagnostics.on_error(move |_| {
+        *captured.borrow_mut() = sent.borrow().last().cloned();
+    });
+    let request = Value::Map(vec![
+        ("type".into(), "repair_install".into()),
+        ("cid".into(), cid("install").into()),
+        ("run".into(), cid("run").into()),
+        ("seq".into(), 1.into()),
+        ("digest".into(), Value::Binary(vec![7; wire::cmd_bytes()])),
+    ]);
+    proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
+    assert!(proc.is_stopped());
+    assert!(
+        matches!(&*observed.borrow(),Some(LocalReply::Err{cid:id,error,..}) if id==&cid("install")&&error.code==Some(Code::MonsterIllegal))
+    );
+    proc.on_receive(
+        wire::encode_frame(&StartupRequest::Close { cid: cid("close") }).unwrap(),
+        "gate",
+    );
+    assert!(
+        matches!(replies.borrow().last(),Some(LocalReply::Ack{cid:id,..}) if id==&cid("close"))
+    );
+}

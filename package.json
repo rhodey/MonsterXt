@@ -1,0 +1,45 @@
+{
+  "name": "monsterxt",
+  "author": "rhodey",
+  "description": "Write apps that survive cosmic radiation.",
+  "version": "0.5.0",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rhodey/MonsterXt.git"
+  },
+  "homepage": "https://github.com/rhodey/MonsterXt",
+  "type": "module",
+  "exports": "./src/index.js",
+  "engines": {
+    "node": ">=26.13.0"
+  },
+  "scripts": {
+    "test": "tape test/*.js",
+    "test:types": "node test/types/run.js",
+    "generate:peer": "buf generate --template src/proto/buf.gen.yaml"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "2.17.0",
+    "@types/node": "24.19.2",
+    "msgpackr": "1.11.2",
+    "pure-rand": "8.4.2",
+    "xxhash-addon": "2.1.0",
+    "zod": "4.6.7"
+  },
+  "types": "src/index.d.ts",
+  "keywords": [
+    "raft",
+    "monster",
+    "monsterxt",
+    "consensus",
+    "replication",
+    "webassembly"
+  ],
+  "devDependencies": {
+    "@bufbuild/buf": "1.76.0",
+    "@bufbuild/protoc-gen-es": "2.17.0",
+    "tape": "^5.9.0",
+    "typescript": "7.0.2"
+  }
+}

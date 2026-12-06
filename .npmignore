@@ -1,0 +1,14 @@
+.env*
+*.swp
+.DS_Store
+node_modules/
+.github/
+test/
+example1/data/
+example2/data/
+example3/data/
+doc/
+.cargo/
+rust/
+/target/
+PLAN.md

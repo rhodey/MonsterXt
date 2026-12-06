@@ -1,0 +1,11 @@
+version: v2
+inputs:
+  - directory: src/proto
+plugins:
+  - local: protoc-gen-es
+    out: src/proto
+    opt: target=js
+  # Install with cargo install --locked --version 0.5.0 protoc-gen-prost
+  - local: protoc-gen-prost
+    out: rust/src/proto
+    opt: [bytes=., flat_output_dir]
