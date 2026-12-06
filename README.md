@@ -81,10 +81,6 @@ uint8_t *output_buffer(void);
 ```js
 const [run, seq, value] = await gate.append(buffer)
 const [batchRun, batchSeq, batchValues] = await gate.appendBatch(buffers)
-
-const nowNs = gate.now() // run-relative monotonic nanoseconds
-const tsNs = gate.sample(buffer) // stamp with now() and send to leader
-const [sampleRun, entries] = gate.samples() ?? [] // leader: [[from, tsNs, buffer], ...]
 ```
 
 Commands (buffers) may be appended through any node (gate). Run identifies a
@@ -92,12 +88,19 @@ unique sequence starting at 1. Seq increments for every append or appendBatch.
 Batches share a Seq and idx is used for inner-batch identity. Value is the output
 buffer and batchValues is an array of output buffers.
 
-`now()`, `sample()`, and `samples()` bypass Procs to provide a run-relative
-clock and leader-side sensor sampling (feed drained entries into `appendBatch`
-when ready).
+```js
+const nowNs = gate.now() // run-relative nanoseconds
+const tsNs = gate.sample(buffer) // auto stamp with now() and send to leader
+const [run, entries] = gate.samples() ?? [] // leader: [[from, tsNs, buffer], ...]
+```
+
+now(), sample(), and samples() provide a pattern for forwarding sensor readings
+as buffers onto the leader who can encode them and append or appendBatch as they
+please. A clock synchronization protocol is running in the background to auto
+stamp the samples/buffers.
 
 Useful public state includes `.id`, `.state`, and `.isOpen`. Public events
-include `change`, `clock`, `warn`, and `error`.
+include `change`, `warn`, and `error`.
 
 ### Retention, Repair
 
