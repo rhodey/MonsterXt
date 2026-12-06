@@ -4,7 +4,7 @@ mod support;
 use monsterxt::{
     Bytes, Code,
     clock::{Outbound, RunClock, StatusAction, validate_clock_options},
-    gate::{Gate, GateOptions},
+    gate::{EventKind, Gate, GateEvent, GateOptions},
     local::{Input, OrderedInput, SendFrame},
     peer::{self, GATE_PEER_PREFIX, GateEnvelope, GateRpc},
     protocol::{State, Status},
@@ -93,38 +93,40 @@ impl ClockHarness {
         self.sim_time.set(self.sim_time.get() + ns);
     }
 
-    fn deliver_one(&mut self, outbound_delay_ns: u64, return_delay_ns: u64) {
+    fn deliver_one(&mut self, outbound_delay_ns: u64, return_delay_ns: u64) -> Option<String> {
         let req = self.sent.pop_front().expect("expected outbound request");
         self.advance(outbound_delay_ns);
         let payload = wire::verify_frame(&req.frame).unwrap();
-        let (reply, warn) = if req.to == "a" {
+        let req_action = if req.to == "a" {
             self.leader.on_receive(payload)
         } else {
             self.follower.on_receive(payload)
         };
-        if let Some(err) = warn {
+        if let Some(err) = req_action.warning {
             if req.to == "a" {
                 self.leader_warnings.push(err);
             } else {
                 self.follower_warnings.push(err);
             }
         }
-        if let Some(res) = reply {
+        if let Some(res) = req_action.outbound {
             self.advance(return_delay_ns);
             let res_payload = wire::verify_frame(&res.frame).unwrap();
-            let (_, res_warn) = if res.to == "a" {
+            let res_action = if res.to == "a" {
                 self.leader.on_receive(res_payload)
             } else {
                 self.follower.on_receive(res_payload)
             };
-            if let Some(err) = res_warn {
+            if let Some(err) = res_action.warning {
                 if res.to == "a" {
                     self.leader_warnings.push(err);
                 } else {
                     self.follower_warnings.push(err);
                 }
             }
+            return res_action.ready_run;
         }
+        None
     }
 }
 
@@ -181,6 +183,13 @@ fn clock_option_validation_and_zero_pair_disabling() {
         disabled.samples().unwrap_err().code,
         Some(Code::ArgumentIllegal)
     );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let wait_err = rt
+        .block_on(disabled.await_event(EventKind::Clock, |_| Ok(true)))
+        .unwrap_err();
+    assert_eq!(wait_err.code, Some(Code::ArgumentIllegal));
 }
 
 #[test]
@@ -263,7 +272,7 @@ fn run_clock_min_rtt_filter_and_strict_monotonic_slew() {
         h.leader
             .on_status(&status(State::Leader, Some("a"), Some(RUN1)))
             .unwrap(),
-        StatusAction::Cleared
+        StatusAction::LeaderReady(RUN1.into())
     );
     assert_eq!(h.leader.now(true).unwrap(), Some(0));
 
@@ -288,7 +297,7 @@ fn run_clock_min_rtt_filter_and_strict_monotonic_slew() {
         None
     );
 
-    h.deliver_one(50_000, 50_000);
+    assert_eq!(h.deliver_one(50_000, 50_000), Some(RUN1.into()));
     let after_first = h.follower.now(true).unwrap().unwrap();
     let truth = h.leader.now(true).unwrap().unwrap();
     assert!(after_first.abs_diff(truth) <= 10_000);
@@ -300,11 +309,12 @@ fn run_clock_min_rtt_filter_and_strict_monotonic_slew() {
         next_delay = delay;
         delays.push(delay);
         h.sent.push_back(outbound);
-        if i == 1 {
-            h.deliver_one(10_000_000, 50_000);
+        let ready = if i == 1 {
+            h.deliver_one(10_000_000, 50_000)
         } else {
-            h.deliver_one(50_000, 50_000);
-        }
+            h.deliver_one(50_000, 50_000)
+        };
+        assert_eq!(ready, None);
     }
     assert_eq!(
         delays,
@@ -358,6 +368,27 @@ fn run_clock_min_rtt_filter_and_strict_monotonic_slew() {
         prev = cur;
     }
     assert!(prev.abs_diff(h.leader.now(true).unwrap().unwrap()) < 100_000);
+
+    // A delayed ClockRes arriving after run/leader returns to None must not signal ready_run.
+    h.leader
+        .on_status(&status(State::Leader, Some("a"), Some(RUN1)))
+        .unwrap();
+    if let StatusAction::Probe { outbound, .. } = h
+        .follower
+        .on_status(&status(State::Follower, Some("a"), Some(RUN1)))
+        .unwrap()
+    {
+        let req_payload = wire::verify_frame(&outbound.frame).unwrap();
+        let res = h.leader.on_receive(req_payload).outbound.unwrap();
+        h.follower
+            .on_status(&status(State::Follower, None, None))
+            .unwrap();
+        let late = h
+            .follower
+            .on_receive(wire::verify_frame(&res.frame).unwrap());
+        assert_eq!(late.ready_run, None);
+        assert_eq!(h.follower.now(true).unwrap(), None);
+    }
 }
 
 #[test]
@@ -422,8 +453,8 @@ fn run_clock_sample_queue_drops_oldest_warns_and_sorts() {
 
     // Deliver follower's earlier-stamped sample after leader's two samples.
     let f1_frame = outbound_f1.unwrap().frame;
-    let (_, w_in) = h.leader.on_receive(wire::verify_frame(&f1_frame).unwrap());
-    assert!(w_in.is_none());
+    let action = h.leader.on_receive(wire::verify_frame(&f1_frame).unwrap());
+    assert!(action.warning.is_none());
 
     // 4th sample drops oldest arrival ('l1') and warns.
     h.advance(10_000_000);
@@ -586,6 +617,139 @@ async fn gate_peer_frames_never_enter_procs() {
             gate.stop().unwrap();
             drop(gate);
             let _ = task.await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn clock_event_fires_once_per_run_and_guards_stopped_gate() {
+    LocalSet::new()
+        .run_until(async {
+            let mut c = Cluster::new(3);
+            c.start().await;
+            let leader_id = c.leader().await;
+            let run = c.nodes[&leader_id].gate.run().unwrap();
+            let followers: Vec<_> = c
+                .ids
+                .iter()
+                .filter(|id| **id != leader_id)
+                .cloned()
+                .collect();
+
+            // Wait for follower clock via await_event if not already synced.
+            for id in &followers {
+                let gate = &c.nodes[id].gate;
+                if gate.now().unwrap().is_none() {
+                    let event = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        gate.await_event(EventKind::Clock, |_| Ok(true)),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(event, GateEvent::Clock(run.clone()));
+                }
+                assert!(gate.now().unwrap().is_some());
+                assert_eq!(gate.run().as_deref(), Some(run.as_str()));
+            }
+
+            // Steady-state probes must not fire Clock again in the same run.
+            let extra = Rc::new(Cell::new(0usize));
+            for id in &c.ids {
+                let count = extra.clone();
+                c.nodes[id]
+                    .gate
+                    .on(EventKind::Clock, move |_| count.set(count.get() + 1))
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(extra.get(), 0);
+            c.close().await;
+
+            // Restart a fresh cluster with Clock listeners registered before election
+            // and verify every member sees Clock exactly once with non-None now() and active leader/run.
+            let mut c2 = Cluster::new(3);
+            type ClockLog = Rc<RefCell<Vec<(String, String, bool, bool)>>>;
+            let seen: ClockLog = Rc::new(RefCell::new(Vec::new()));
+            for id in c2.ids.clone() {
+                c2.add(&id).await;
+                let gate = c2.nodes[&id].gate.clone();
+                let log = seen.clone();
+                let node_id = id.clone();
+                c2.nodes[&id]
+                    .gate
+                    .on(EventKind::Clock, move |event| {
+                        if let GateEvent::Clock(event_run) = event {
+                            let status = gate.status();
+                            let has_now = gate.now().unwrap().is_some();
+                            let matches = status.run.as_deref() == Some(event_run.as_str())
+                                && status.leader.is_some();
+                            log.borrow_mut().push((
+                                node_id.clone(),
+                                event_run.clone(),
+                                has_now,
+                                matches,
+                            ));
+                        }
+                    })
+                    .unwrap();
+            }
+            let leader2 = c2.leader().await;
+            let run2 = c2.nodes[&leader2].gate.run().unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while seen.borrow().len() < 3 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected 3 clock events"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(seen.borrow().len(), 3);
+            for (_, event_run, has_now, matches) in seen.borrow().iter() {
+                assert_eq!(event_run, &run2);
+                assert!(*has_now);
+                assert!(*matches);
+            }
+            c2.close().await;
+
+            // Stopping Gate inside a Change listener must prevent Clock from firing.
+            let mut c3 = Cluster::new(3);
+            let stopped_clock = Rc::new(Cell::new(false));
+            for id in c3.ids.clone() {
+                c3.add(&id).await;
+                let gate = c3.nodes[&id].gate.clone();
+                c3.nodes[&id]
+                    .gate
+                    .on(EventKind::Change, move |event| {
+                        if let GateEvent::Change(status) = event
+                            && status.state == State::Leader
+                        {
+                            let _ = gate.stop();
+                        }
+                    })
+                    .unwrap();
+                let gate = c3.nodes[&id].gate.clone();
+                let flag = stopped_clock.clone();
+                c3.nodes[&id]
+                    .gate
+                    .on(EventKind::Clock, move |_| {
+                        if gate.is_stopped() {
+                            flag.set(true);
+                        }
+                    })
+                    .unwrap();
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !c3.ids.iter().any(|id| c3.nodes[id].gate.is_stopped()) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "leader never stopped"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(!stopped_clock.get());
+            c3.close().await;
         })
         .await;
 }

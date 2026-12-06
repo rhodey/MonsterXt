@@ -42,7 +42,15 @@ pub struct Outbound {
 pub enum StatusAction {
     Unchanged,
     Cleared,
+    LeaderReady(String),
     Probe { outbound: Outbound, delay: Duration },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReceiveAction {
+    pub outbound: Option<Outbound>,
+    pub warning: Option<Error>,
+    pub ready_run: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,7 +209,7 @@ impl RunClock {
             self.leader = Some(self.id.clone());
             self.run_origin = Some((self.mono)());
             self.last_now = 0;
-            return Ok(StatusAction::Cleared);
+            return Ok(StatusAction::LeaderReady(run.to_owned()));
         }
         if status.state == State::Follower
             && let Some(leader) = status.leader.as_deref()
@@ -301,47 +309,45 @@ impl RunClock {
         Ok(Some((outbound, delay)))
     }
 
-    fn on_clock_req(
-        &mut self,
-        from: &str,
-        cid: String,
-        t1: u64,
-    ) -> (Option<Outbound>, Option<Error>) {
+    fn on_clock_req(&mut self, from: &str, cid: String, t1: u64) -> ReceiveAction {
         let Ok(Some(t2)) = self.now(true) else {
-            return (None, None);
+            return ReceiveAction::default();
         };
         if self.role != Some(State::Leader) {
-            return (None, None);
+            return ReceiveAction::default();
         }
         let Ok(Some(t3)) = self.now(true) else {
-            return (None, None);
+            return ReceiveAction::default();
         };
         match self.encode_frame(from, GateRpc::ClockRes { cid, t1, t2, t3 }) {
-            Ok(outbound) => (Some(outbound), None),
-            Err(error) => (None, Some(error)),
+            Ok(outbound) => ReceiveAction {
+                outbound: Some(outbound),
+                ..Default::default()
+            },
+            Err(error) => ReceiveAction {
+                warning: Some(error),
+                ..Default::default()
+            },
         }
     }
 
-    fn on_clock_res(&mut self, from: &str, cid: &str, t1: u64, t2: u64, t3: u64) {
+    fn on_clock_res(&mut self, from: &str, cid: &str, t1: u64, t2: u64, t3: u64) -> Option<String> {
         let t4 = (self.mono)();
         if self.role != Some(State::Follower) || self.leader.as_deref() != Some(from) {
-            return;
+            return None;
         }
-        let Some(index) = self
+        let index = self
             .pending
             .iter()
-            .position(|(pending_cid, pending_t1)| pending_cid == cid && *pending_t1 == t1)
-        else {
-            return;
-        };
+            .position(|(pending_cid, pending_t1)| pending_cid == cid && *pending_t1 == t1)?;
         self.pending.remove(index);
         if t4 < t1 || t3 < t2 {
-            return;
+            return None;
         }
         let (t1, t2, t3, t4) = (t1 as i128, t2 as i128, t3 as i128, t4 as i128);
         let rtt = (t4 - t1) - (t3 - t2);
         if rtt < 0 {
-            return;
+            return None;
         }
         let offset = ((t2 - t1) + (t3 - t4)) / 2;
 
@@ -368,7 +374,7 @@ impl RunClock {
             self.last_now = target_u64;
             self.rate_ppb = self.skew_ppb;
             self.synced = true;
-            return;
+            return self.run.clone();
         }
 
         let current = self.eval_follower(t4);
@@ -381,7 +387,7 @@ impl RunClock {
             self.base_run = target;
             self.last_now = target_u64;
             self.rate_ppb = self.skew_ppb;
-            return;
+            return None;
         }
 
         self.base_run = anchor_i128;
@@ -396,6 +402,7 @@ impl RunClock {
             .max(MIN_SLEW_TAU_NS);
         let slew_ppb = ((phase_err * SCALE) / tau_ns).clamp(-MAX_SLEW_PPB, MAX_SLEW_PPB);
         self.rate_ppb = (self.skew_ppb + slew_ppb).clamp(-MAX_SLEW_PPB, MAX_SLEW_PPB);
+        None
     }
 
     fn update_skew(&mut self, best: SamplePoint) {
@@ -443,41 +450,48 @@ impl RunClock {
         warning
     }
 
-    pub fn on_receive(&mut self, payload: &[u8]) -> (Option<Outbound>, Option<Error>) {
+    pub fn on_receive(&mut self, payload: &[u8]) -> ReceiveAction {
         if !self.enabled {
-            return (None, None);
+            return ReceiveAction::default();
         }
         let envelope = match peer::decode_gate_peer(payload) {
             Ok(envelope) => envelope,
-            Err(error) => return (None, Some(error.context("cluster frame: "))),
+            Err(error) => {
+                return ReceiveAction {
+                    warning: Some(error.context("cluster frame: ")),
+                    ..Default::default()
+                };
+            }
         };
         if envelope.to != self.id
             || envelope.from == self.id
             || !self.nodes.iter().any(|node| node == &envelope.from)
         {
-            return (
-                None,
-                Some(Error::new(
+            return ReceiveAction {
+                warning: Some(Error::new(
                     Code::RpcIllegal,
                     "gate peer frame has invalid routing",
                 )),
-            );
+                ..Default::default()
+            };
         }
         if self.run.as_deref() != Some(envelope.run.as_str()) {
-            return (None, None);
+            return ReceiveAction::default();
         }
         match envelope.body {
             GateRpc::ClockReq { cid, t1 } => self.on_clock_req(&envelope.from, cid, t1),
-            GateRpc::ClockRes { cid, t1, t2, t3 } => {
-                self.on_clock_res(&envelope.from, &cid, t1, t2, t3);
-                (None, None)
-            }
+            GateRpc::ClockRes { cid, t1, t2, t3 } => ReceiveAction {
+                ready_run: self.on_clock_res(&envelope.from, &cid, t1, t2, t3),
+                ..Default::default()
+            },
             GateRpc::Sample { timestamp, data } => {
                 if self.role != Some(State::Leader) {
-                    return (None, None);
+                    return ReceiveAction::default();
                 }
-                let warning = self.push_sample(envelope.from, timestamp, data);
-                (None, warning)
+                ReceiveAction {
+                    warning: self.push_sample(envelope.from, timestamp, data),
+                    ..Default::default()
+                }
             }
         }
     }

@@ -68,6 +68,7 @@ pub enum GateEvent {
         agree: Vec<String>,
         disagree: Vec<String>,
     },
+    Clock(String),
     Close,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,7 @@ pub enum EventKind {
     Commit,
     Cmd,
     Sync,
+    Clock,
     Close,
 }
 impl GateEvent {
@@ -85,6 +87,7 @@ impl GateEvent {
             Self::Commit(_) => EventKind::Commit,
             Self::Cmd { .. } => EventKind::Cmd,
             Self::Sync { .. } => EventKind::Sync,
+            Self::Clock(_) => EventKind::Clock,
             Self::Close => EventKind::Close,
         }
     }
@@ -397,6 +400,12 @@ impl Gate {
         kind: EventKind,
         matches: impl FnMut(&GateEvent) -> Result<bool> + 'static,
     ) -> Operation<GateEvent> {
+        if kind == EventKind::Clock && !self.clock.borrow().is_enabled() {
+            return Operation::failed(Error::new(
+                Code::ArgumentIllegal,
+                "clock and sampling are disabled",
+            ));
+        }
         self.operation(|reply| Command::Wait(kind, Box::new(matches), reply))
     }
     pub fn on(&self, kind: EventKind, listener: impl FnMut(&GateEvent) + 'static) -> Result<()> {
@@ -1013,12 +1022,15 @@ impl GateRunner {
             Err(error) => return self.warning(error.context("cluster frame: ")),
         };
         if crate::peer::is_gate_peer(payload) {
-            let (outbound, warning) = self.clock.borrow_mut().on_receive(payload);
-            if let Some(error) = warning {
+            let action = self.clock.borrow_mut().on_receive(payload);
+            if let Some(error) = action.warning {
                 self.warning(error)?;
             }
-            if let Some(outbound) = outbound {
+            if let Some(outbound) = action.outbound {
                 self.send_cluster(&outbound.to, outbound.frame)?;
+            }
+            if let Some(ready_run) = action.ready_run {
+                self.emit_clock(ready_run)?;
             }
             return Ok(());
         }
@@ -1400,6 +1412,10 @@ impl GateRunner {
                     match clock_action {
                         StatusAction::Unchanged => {}
                         StatusAction::Cleared => self.next_clock_probe = None,
+                        StatusAction::LeaderReady(ready_run) => {
+                            self.next_clock_probe = None;
+                            self.emit_clock(ready_run)?;
+                        }
                         StatusAction::Probe { outbound, delay } => {
                             self.next_clock_probe = Some(Instant::now() + delay);
                             self.send_cluster(&outbound.to, outbound.frame)?;
@@ -1506,6 +1522,21 @@ impl GateRunner {
             }
             Ok(false) => Some(wait),
         }
+    }
+    fn emit_clock(&mut self, run: String) -> Result<()> {
+        if self.stopped() || !self.view.borrow().open {
+            return Ok(());
+        }
+        {
+            let view = self.view.borrow();
+            if view.status.run.as_deref() != Some(run.as_str()) || view.status.leader.is_none() {
+                return Ok(());
+            }
+        }
+        if !matches!(self.clock.borrow_mut().now(true), Ok(Some(_))) {
+            return Ok(());
+        }
+        self.emit(GateEvent::Clock(run))
     }
     fn emit(&mut self, event: GateEvent) -> Result<()> {
         let mut listeners = std::mem::take(&mut self.listeners);
