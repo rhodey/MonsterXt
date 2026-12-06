@@ -4,7 +4,7 @@ use crate::{
     error::{Code, Error, Result},
     log::LogEntry,
     protocol::{Envelope, Outcome},
-    repair::types::is_cid,
+    repair::types::is_run,
     rpc::{RepairSource, ReplyFields, Rpc, RpcEnvelope},
     wire::{self, Digest},
 };
@@ -28,20 +28,9 @@ pub struct GateEnvelope {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateRpc {
-    ClockReq {
-        cid: String,
-        t1: u64,
-    },
-    ClockRes {
-        cid: String,
-        t1: u64,
-        t2: u64,
-        t3: u64,
-    },
-    Sample {
-        timestamp: u64,
-        data: Bytes,
-    },
+    ClockReq { t1: u64 },
+    ClockRes { t1: u64, t2: u64, t3: u64 },
+    Sample { timestamp: u64, data: Bytes },
 }
 
 pub fn is_gate_peer(payload: &[u8]) -> bool {
@@ -53,18 +42,14 @@ pub fn encode_gate_peer(envelope: &GateEnvelope) -> Result<Bytes> {
         return Err(illegal("gate envelope"));
     }
     let body = match &envelope.body {
-        GateRpc::ClockReq { cid, t1 } => proto::gate_peer::Body::ClockReq(proto::ClockReq {
-            cid: binary_id(cid)?,
-            t1: Some(*t1),
-        }),
-        GateRpc::ClockRes { cid, t1, t2, t3 } => {
-            proto::gate_peer::Body::ClockRes(proto::ClockRes {
-                cid: binary_id(cid)?,
-                t1: Some(*t1),
-                t2: Some(*t2),
-                t3: Some(*t3),
-            })
+        GateRpc::ClockReq { t1 } => {
+            proto::gate_peer::Body::ClockReq(proto::ClockReq { t1: Some(*t1) })
         }
+        GateRpc::ClockRes { t1, t2, t3 } => proto::gate_peer::Body::ClockRes(proto::ClockRes {
+            t1: Some(*t1),
+            t2: Some(*t2),
+            t3: Some(*t3),
+        }),
         GateRpc::Sample { timestamp, data } => proto::gate_peer::Body::Sample(proto::Sample {
             timestamp: Some(*timestamp),
             data: data.clone(),
@@ -73,7 +58,7 @@ pub fn encode_gate_peer(envelope: &GateEnvelope) -> Result<Bytes> {
     let message = proto::GatePeer {
         to: envelope.to.clone(),
         from: envelope.from.clone(),
-        run: binary_id(&envelope.run)?,
+        run: parse_nonce64(&envelope.run)?,
         body: Some(body),
     };
     let mut buf = BytesMut::with_capacity(1 + message.encoded_len());
@@ -93,14 +78,12 @@ pub fn decode_gate_peer(payload: &[u8]) -> Result<GateEnvelope> {
     if peer.to.is_empty() || peer.from.is_empty() {
         return Err(illegal("gate envelope"));
     }
-    let run = hex_id(peer.run)?;
+    let run = format_nonce64(peer.run)?;
     let body = match required(peer.body, "gate body")? {
         proto::gate_peer::Body::ClockReq(v) => GateRpc::ClockReq {
-            cid: hex_id(v.cid)?,
             t1: required(v.t1, "clock_req t1")?,
         },
         proto::gate_peer::Body::ClockRes(v) => GateRpc::ClockRes {
-            cid: hex_id(v.cid)?,
             t1: required(v.t1, "clock_res t1")?,
             t2: required(v.t2, "clock_res t2")?,
             t3: required(v.t3, "clock_res t3")?,
@@ -125,27 +108,20 @@ fn required<T>(value: Option<T>, field: &str) -> Result<T> {
     value.ok_or_else(|| illegal(field))
 }
 
-fn binary_id(value: &str) -> Result<Bytes> {
-    let mut bytes = [0; 16];
-    let digits: &[u8; 32] = value.as_bytes().try_into().map_err(|_| illegal("ID"))?;
-    let nibble = |c| match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        _ => Err(illegal("ID")),
-    };
-    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = nibble(pair[0])? << 4 | nibble(pair[1])?;
+fn parse_nonce64(value: &str) -> Result<u64> {
+    if !is_run(value) {
+        return Err(illegal("nonce"));
     }
-    Ok(Bytes::copy_from_slice(&bytes))
+    u64::from_str_radix(value, 16).map_err(|_| illegal("nonce"))
 }
-fn hex_id(bytes: Bytes) -> Result<String> {
-    if bytes.len() != 16 {
-        return Err(illegal("ID"));
+fn format_nonce64(value: u64) -> Result<String> {
+    if value == 0 {
+        return Err(illegal("nonce"));
     }
-    Ok(format!(
-        "{:032x}",
-        u128::from_be_bytes(bytes[..].try_into().unwrap())
-    ))
+    Ok(format!("{value:016x}"))
+}
+fn req_cid(value: Option<u64>) -> Result<u64> {
+    value.filter(|cid| *cid >= 1).ok_or_else(|| illegal("cid"))
 }
 fn digest(bytes: Bytes) -> Result<Digest> {
     Digest::from_slice(&bytes).ok_or_else(|| illegal("digest"))
@@ -215,13 +191,7 @@ fn ack_body(term: i64, fields: ReplyFields) -> Result<Body> {
 }
 fn body(rpc: Rpc) -> Result<Body> {
     Ok(match rpc {
-        Rpc::NonceRequest { .. } => Body::NonceRequest(proto::NonceRequest {}),
-        Rpc::Nonce {
-            requested_nonce, ..
-        } => Body::Nonce(proto::Nonce {
-            requested_nonce: requested_nonce.as_deref().map(binary_id).transpose()?,
-        }),
-        Rpc::Commit { term, seq, .. } => Body::Commit(proto::Commit {
+        Rpc::Commit { term, seq } => Body::Commit(proto::Commit {
             term: Some(term),
             seq: Some(seq),
         }),
@@ -272,27 +242,33 @@ fn body(rpc: Rpc) -> Result<Body> {
             term: Some(term),
             items,
         }),
-        Rpc::MonsterOutcome {
-            cmd_seq, digest, ..
-        } => Body::MonsterOutcome(proto::MonsterOutcome {
+        Rpc::MonsterOutcome { cmd_seq, digest } => Body::MonsterOutcome(proto::MonsterOutcome {
             cmd_seq: Some(cmd_seq),
             digest: binary_digest(digest),
         }),
-        Rpc::MonsterOutcomeRequest { cmd_seq, .. } => {
+        Rpc::MonsterOutcomeRequest { cmd_seq } => {
             Body::MonsterOutcomeRequest(proto::MonsterOutcomeRequest {
                 cmd_seq: Some(cmd_seq),
             })
         }
-        Rpc::MonsterTrap { cmd_seq, .. } => Body::MonsterTrap(proto::MonsterTrap {
+        Rpc::MonsterTrap { cmd_seq } => Body::MonsterTrap(proto::MonsterTrap {
             cmd_seq: Some(cmd_seq),
         }),
-        Rpc::RepairRequest { .. } => Body::RepairRequest(proto::RepairRequest {}),
-        Rpc::RepairStatus { seq, .. } => Body::RepairStatus(proto::RepairStatus { seq }),
+        Rpc::RepairRequest { repair_nonce, .. } => Body::RepairRequest(proto::RepairRequest {
+            repair_nonce: Some(parse_nonce64(&repair_nonce)?),
+        }),
+        Rpc::RepairStatus {
+            seq, repair_nonce, ..
+        } => Body::RepairStatus(proto::RepairStatus {
+            seq,
+            repair_nonce: Some(parse_nonce64(&repair_nonce)?),
+        }),
         Rpc::RepairRead {
             seq,
             source,
             start,
             count,
+            repair_nonce,
             ..
         } => Body::RepairRead(proto::RepairRead {
             seq: Some(seq),
@@ -303,11 +279,18 @@ fn body(rpc: Rpc) -> Result<Body> {
             .into(),
             start: start as u64,
             count: count as u64,
+            repair_nonce: Some(parse_nonce64(&repair_nonce)?),
         }),
-        Rpc::RepairInstalled { seq, .. } => {
-            Body::RepairInstalled(proto::RepairInstalled { seq: Some(seq) })
-        }
-        Rpc::RepairCancel { seq, .. } => Body::RepairCancel(proto::RepairCancel { seq }),
+        Rpc::RepairInstalled {
+            seq, repair_nonce, ..
+        } => Body::RepairInstalled(proto::RepairInstalled {
+            seq: Some(seq),
+            repair_nonce: Some(parse_nonce64(&repair_nonce)?),
+        }),
+        Rpc::RepairCancel { seq, repair_nonce } => Body::RepairCancel(proto::RepairCancel {
+            seq,
+            repair_nonce: Some(parse_nonce64(&repair_nonce)?),
+        }),
         Rpc::RepairReport {
             seq,
             checkpoint_digest,
@@ -321,13 +304,15 @@ fn body(rpc: Rpc) -> Result<Body> {
 
 /// Each Proc independently encodes the exact bytes gated for transport.
 pub fn encode(to: &str, message: RpcEnvelope) -> Result<Vec<u8>> {
+    let cid = message.rpc.cid();
+    if cid == Some(0) {
+        return Err(illegal("cid"));
+    }
     let frame = proto::Peer {
         to: to.to_owned(),
         from: message.from,
-        cid: binary_id(message.rpc.cid().unwrap())?,
-        member_nonce: binary_id(&message.member_nonce)?,
-        to_nonce: message.to_nonce.as_deref().map(binary_id).transpose()?,
-        run: message.run.as_deref().map(binary_id).transpose()?,
+        cid,
+        run: message.run.as_deref().map(parse_nonce64).transpose()?,
         body: Some(body(message.rpc)?),
     };
     check_len(frame.encoded_len())?;
@@ -363,8 +348,6 @@ pub(crate) enum Kind {
     Append,
     Commit,
     Ack,
-    NonceRequest,
-    Nonce,
     VoteRequest,
     Vote,
     Err,
@@ -378,8 +361,6 @@ impl Kind {
             "append" => Self::Append,
             "commit" => Self::Commit,
             "ack" => Self::Ack,
-            "nonce_request" => Self::NonceRequest,
-            "nonce" => Self::Nonce,
             "vote_request" => Self::VoteRequest,
             "vote" => Self::Vote,
             "err" => Self::Err,
@@ -392,8 +373,6 @@ impl Kind {
         match body {
             Body::Append(_) => Self::Append,
             Body::Commit(_) => Self::Commit,
-            Body::NonceRequest(_) => Self::NonceRequest,
-            Body::Nonce(_) => Self::Nonce,
             Body::VoteRequest(_) => Self::VoteRequest,
             Body::Vote(_) => Self::Vote,
             Body::Err(_) => Self::Err,
@@ -424,23 +403,20 @@ pub(crate) enum ReceivedBody {
     Named(Value),
 }
 impl ReceivedBody {
-    pub(crate) fn parse(self, cid: &str) -> Result<Rpc> {
+    pub(crate) fn parse(self, cid: Option<u64>) -> Result<Rpc> {
         match self {
-            Self::Protobuf(body) => into_rpc(cid.to_owned(), body),
+            Self::Protobuf(body) => into_rpc(cid, body),
             Self::Named(value) => Rpc::parse(value),
         }
     }
 }
 
-/// Discovery inspects the header before interpreting the RPC.
 #[derive(Clone, Debug)]
 pub struct Incoming {
     pub(crate) to: String,
     pub(crate) from: String,
-    pub(crate) member_nonce: String,
-    pub(crate) to_nonce: Option<String>,
     pub(crate) run: Option<String>,
-    pub(crate) cid: String,
+    pub(crate) cid: Option<u64>,
     pub(crate) kind: Kind,
     pub(crate) body: ReceivedBody,
 }
@@ -453,44 +429,47 @@ impl Incoming {
         if p.from.is_empty() || p.to.is_empty() {
             return Err(illegal("member name"));
         }
-        let cid = hex_id(p.cid)?;
+        if p.cid == Some(0) {
+            return Err(illegal("cid"));
+        }
         let body = required(p.body, "body")?;
         Ok(Self {
             to: p.to,
             from: p.from,
-            member_nonce: hex_id(p.member_nonce)?,
-            to_nonce: p.to_nonce.map(hex_id).transpose()?,
-            run: p.run.map(hex_id).transpose()?,
+            run: p.run.map(format_nonce64).transpose()?,
             kind: Kind::wire(&body),
             body: ReceivedBody::Protobuf(body),
-            cid,
+            cid: p.cid,
         })
     }
 
     // Direct callers of Engine::dispatch can supply the original named RPC.
     pub(crate) fn named(to: &str, from: String, message: Value) -> Result<Self> {
         let field = |key| crate::rpc::field(&message, key).ok_or_else(|| illegal(key));
-        let id = |key| {
-            field(key)?
-                .as_str()
-                .filter(|s| is_cid(s))
-                .map(str::to_owned)
-                .ok_or_else(|| illegal(key))
+        let run = match crate::rpc::field(&message, "run") {
+            None => None,
+            Some(v) if v.is_nil() => None,
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|s| is_run(s))
+                    .map(str::to_owned)
+                    .ok_or_else(|| illegal("run"))?,
+            ),
         };
-        let nullable = |key| {
-            if field(key)?.is_nil() {
-                Ok(None)
-            } else {
-                id(key).map(Some)
-            }
+        let cid = match crate::rpc::field(&message, "cid") {
+            None => None,
+            Some(v) if v.is_nil() => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|c| *c >= 1)
+                    .ok_or_else(|| illegal("cid"))?,
+            ),
         };
         Ok(Self {
             to: to.to_owned(),
             from,
-            member_nonce: id("memberNonce")?,
-            to_nonce: nullable("toNonce")?,
-            run: nullable("run")?,
-            cid: id("cid")?,
+            run,
+            cid,
             kind: Kind::named(field("type")?.as_str().ok_or_else(|| illegal("type"))?),
             body: ReceivedBody::Named(message),
         })
@@ -504,33 +483,31 @@ pub fn decode(payload: &[u8]) -> Result<Envelope<RpcEnvelope>> {
         to: p.to,
         message: RpcEnvelope {
             from: p.from,
-            member_nonce: p.member_nonce,
-            to_nonce: p.to_nonce,
             run: p.run,
-            rpc: p.body.parse(&p.cid)?,
+            rpc: p.body.parse(p.cid)?,
         },
     })
 }
 
-fn into_rpc(cid: String, body: Body) -> Result<Rpc> {
+fn into_rpc(cid: Option<u64>, body: Body) -> Result<Rpc> {
     let req_term = |v| required(v, "term");
     let req_seq = |v| required(v, "seq");
     let cmd = |v| required(v, "cmdSeq");
+    let req_rn = |v| format_nonce64(required(v, "repairNonce")?);
     let ack = |term, fields| -> Result<Rpc> {
         Ok(Rpc::Ack {
-            cid: cid.clone(),
+            cid: req_cid(cid)?,
             term: req_term(term)?,
             fields,
         })
     };
     let rpc = match body {
         Body::Commit(v) => Rpc::Commit {
-            cid,
             term: req_term(v.term)?,
             seq: req_seq(v.seq)?,
         },
         Body::Append(v) => Rpc::Append {
-            cid,
+            cid: req_cid(cid)?,
             term: req_term(v.term)?,
             seq_p: required(v.seq_p, "seqP")?,
             commit_seq: required(v.commit_seq, "commitSeq")?,
@@ -546,22 +523,17 @@ fn into_rpc(cid: String, body: Body) -> Result<Rpc> {
                     .collect()
             }),
         },
-        Body::NonceRequest(_) => Rpc::NonceRequest { cid },
-        Body::Nonce(v) => Rpc::Nonce {
-            cid,
-            requested_nonce: v.requested_nonce.map(hex_id).transpose()?,
-        },
         Body::VoteRequest(v) => Rpc::VoteRequest {
-            cid,
+            cid: req_cid(cid)?,
             term: req_term(v.term)?,
         },
         Body::Vote(v) => Rpc::Vote {
-            cid,
+            cid: req_cid(cid)?,
             term: req_term(v.term)?,
             vote_granted: required(v.vote_granted, "voteGranted")?,
         },
         Body::Err(v) => Rpc::Err {
-            cid,
+            cid: req_cid(cid)?,
             term: req_term(v.term)?,
             error: Error {
                 message: v.message,
@@ -572,27 +544,31 @@ fn into_rpc(cid: String, body: Body) -> Result<Rpc> {
             log_seq: v.log_seq.filter(|s| *s >= -1),
         },
         Body::FwdCmd(v) => Rpc::FwdCmd {
-            cid,
+            cid: req_cid(cid)?,
             term: req_term(v.term)?,
             items: v.items,
         },
         Body::MonsterOutcome(v) => Rpc::MonsterOutcome {
-            cid,
             cmd_seq: cmd(v.cmd_seq)?,
             digest: digest(v.digest)?,
         },
         Body::MonsterOutcomeRequest(v) => Rpc::MonsterOutcomeRequest {
-            cid,
             cmd_seq: cmd(v.cmd_seq)?,
         },
         Body::MonsterTrap(v) => Rpc::MonsterTrap {
-            cid,
             cmd_seq: cmd(v.cmd_seq)?,
         },
-        Body::RepairRequest(_) => Rpc::RepairRequest { cid },
-        Body::RepairStatus(v) => Rpc::RepairStatus { cid, seq: v.seq },
+        Body::RepairRequest(v) => Rpc::RepairRequest {
+            cid: req_cid(cid)?,
+            repair_nonce: req_rn(v.repair_nonce)?,
+        },
+        Body::RepairStatus(v) => Rpc::RepairStatus {
+            cid: req_cid(cid)?,
+            seq: v.seq,
+            repair_nonce: req_rn(v.repair_nonce)?,
+        },
         Body::RepairRead(v) => Rpc::RepairRead {
-            cid,
+            cid: req_cid(cid)?,
             seq: req_seq(v.seq)?,
             source: match v.source.as_str() {
                 "db1" => RepairSource::Db1,
@@ -601,14 +577,19 @@ fn into_rpc(cid: String, body: Body) -> Result<Rpc> {
             },
             start: size(v.start)?,
             count: size(v.count)?,
+            repair_nonce: req_rn(v.repair_nonce)?,
         },
         Body::RepairInstalled(v) => Rpc::RepairInstalled {
-            cid,
+            cid: req_cid(cid)?,
             seq: req_seq(v.seq)?,
+            repair_nonce: req_rn(v.repair_nonce)?,
         },
-        Body::RepairCancel(v) => Rpc::RepairCancel { cid, seq: v.seq },
+        Body::RepairCancel(v) => Rpc::RepairCancel {
+            seq: v.seq,
+            repair_nonce: req_rn(v.repair_nonce)?,
+        },
         Body::RepairReport(v) => Rpc::RepairReport {
-            cid,
+            cid: req_cid(cid)?,
             seq: req_seq(v.seq)?,
             checkpoint_digest: digest(v.checkpoint_digest)?,
         },

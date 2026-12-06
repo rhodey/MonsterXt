@@ -332,7 +332,6 @@ impl Proc {
             self.engine = Some(Engine::new(
                 self.id.clone(),
                 self.nodes.clone(),
-                startup.member_nonce()?.to_owned(),
                 startup.seed()?,
                 self.options.protocol.clone(),
                 &self.store,

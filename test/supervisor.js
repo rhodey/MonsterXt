@@ -8,7 +8,7 @@ import { isInputType } from '../src/utilm.js'
 import { until, pause } from './helper.js'
 
 const roles = ['procA', 'procB', 'apply']
-const runNonce = '1'.repeat(32)
+const runNonce = '1'.repeat(16)
 const idle = new URL('./fixtures/supervisor-idle.js', import.meta.url)
 const deferred = () => {
   let resolve

@@ -41,7 +41,7 @@ pub(crate) struct Report {
 }
 struct RamRead {
     from: String,
-    cid: String,
+    cid: u64,
     seq: i64,
     start: usize,
     count: usize,
@@ -50,7 +50,7 @@ struct RamRead {
 pub(crate) struct RepairState {
     pub donor: Option<Donor>,
     pub target: Option<Target>,
-    pub installed: Option<(String, String, i64)>,
+    pub installed: Option<(String, String, i64, String)>,
     pub report: Option<Report>,
     pub ram_pin: Option<(String, i64)>,
     capture: Option<(String, i64)>,
@@ -104,7 +104,7 @@ impl Engine {
             donor.phase = DonorPhase::Vote;
             let entry = Entry::RepairBegin {
                 target: donor.target.clone(),
-                member_nonce: donor.nonce.clone(),
+                repair_nonce: donor.nonce.clone(),
             }
             .encode()?;
             let id = donor.id;
@@ -150,22 +150,28 @@ impl Engine {
         Ok(())
     }
     fn report_to_leader(&mut self, ctx: &mut Context<'_>, seq: i64) -> Result<()> {
-        let Some(report) = self.repair.report.as_ref().filter(|report| {
-            report.seq == seq
-                && Some(&report.leader) == self.leader.as_ref()
-                && Some(&report.run) == self.run.as_ref()
-                && report.term == self.term
-        }) else {
+        let Some((leader, checkpoint_digest)) = self
+            .repair
+            .report
+            .as_ref()
+            .filter(|report| {
+                report.seq == seq
+                    && Some(&report.leader) == self.leader.as_ref()
+                    && Some(&report.run) == self.run.as_ref()
+                    && report.term == self.term
+            })
+            .map(|report| (report.leader.clone(), report.checkpoint_digest))
+        else {
             return Ok(());
         };
         let rpc = Rpc::RepairReport {
-            cid: self.random.cid(),
+            cid: self.next_rpc_cid(),
             seq,
-            checkpoint_digest: report.checkpoint_digest,
+            checkpoint_digest,
         };
         self.request(
             ctx,
-            report.leader.clone(),
+            leader,
             rpc,
             self.rpc_timeout(),
             RequestKind::Repair(RepairTask::Report { seq }),
@@ -232,6 +238,24 @@ impl Engine {
             reports: Default::default(),
         });
         self.admitted.remove(from);
+        if let Some(state) = self.replication.get_mut(from) {
+            if let Some(timer) = state.retry_timer.take() {
+                ctx.executor.cancel(timer);
+            }
+            for cid in state
+                .cid
+                .take()
+                .into_iter()
+                .chain(std::mem::take(&mut state.heartbeat_cids))
+            {
+                if let Some(w) = self.requests.remove(&cid) {
+                    ctx.executor.cancel(w.timer);
+                }
+            }
+            state.cancelled = false;
+            state.match_index = -1;
+            state.next_index = ctx.store.log.seq + 1;
+        }
         self.pump_leader(ctx)
     }
     fn repair_status(&self, ctx: &Context<'_>) -> Result<ReplyFields> {
@@ -283,7 +307,7 @@ impl Engine {
                 self.repair
                     .completed
                     .insert(donor.target.clone(), (donor.nonce.clone(), seq));
-                self.admitted.insert(donor.target.clone(), donor.nonce);
+                self.admitted.insert(donor.target.clone());
                 if let Some(state) = self.replication.get_mut(&donor.target) {
                     if let Some(cid) = state.cid.take()
                         && let Some(w) = self.requests.remove(&cid)
@@ -317,18 +341,21 @@ impl Engine {
         from: String,
         rpc: Rpc,
     ) -> Result<()> {
-        let cid = rpc.cid().expect("validated cid").to_owned();
-        let nonce = self.peer_nonces[&from].clone();
-        match self.service_repair(ctx, &from, &nonce, &cid, rpc) {
-            Ok(Some(fields)) => self.send(
-                ctx,
-                from,
-                Rpc::Ack {
-                    cid,
-                    term: self.term,
-                    fields,
-                },
-            ),
+        let cid = rpc.cid();
+        match self.service_repair(ctx, &from, cid, rpc) {
+            Ok(Some(fields)) => {
+                if let Some(cid) = cid {
+                    self.send(
+                        ctx,
+                        from,
+                        Rpc::Ack {
+                            cid,
+                            term: self.term,
+                            fields,
+                        },
+                    );
+                }
+            }
             Ok(None) => {}
             Err(e)
                 if matches!(
@@ -338,7 +365,9 @@ impl Engine {
                     )
                 ) =>
             {
-                self.rpc_error(ctx, from, cid, e.clone(), None);
+                if let Some(cid) = cid {
+                    self.rpc_error(ctx, from, cid, e.clone(), None);
+                }
                 self.warn(ctx, e);
             }
             Err(e) => return Err(e),
@@ -349,8 +378,7 @@ impl Engine {
         &mut self,
         ctx: &mut Context<'_>,
         from: &str,
-        nonce: &str,
-        remote_cid: &str,
+        remote_cid: Option<u64>,
         rpc: Rpc,
     ) -> Result<Option<ReplyFields>> {
         let mut fields = ReplyFields::default();
@@ -375,22 +403,27 @@ impl Engine {
                     self.choose_image(ctx)?;
                 }
             }
-            Rpc::RepairRequest { .. } => {
-                self.admit_repair(ctx, from, nonce)?;
+            Rpc::RepairRequest { repair_nonce, .. } => {
+                self.admit_repair(ctx, from, &repair_nonce)?;
                 fields = self.repair_status(ctx)?;
             }
-            Rpc::RepairStatus { seq, .. } => {
-                self.require_donor(from, nonce, seq)?;
+            Rpc::RepairStatus {
+                seq, repair_nonce, ..
+            } => {
+                self.require_donor(from, &repair_nonce, seq)?;
                 fields = self.repair_status(ctx)?;
             }
-            Rpc::RepairInstalled { seq, .. } => {
+            Rpc::RepairInstalled {
+                seq, repair_nonce, ..
+            } => {
                 if !self
                     .repair
                     .completed
                     .get(from)
-                    .is_some_and(|(n, s)| n == nonce && *s == seq)
+                    .is_some_and(|(n, s)| n == &repair_nonce && *s == seq)
                 {
-                    if self.require_donor(from, nonce, Some(seq))?.phase != DonorPhase::Copy {
+                    if self.require_donor(from, &repair_nonce, Some(seq))?.phase != DonorPhase::Copy
+                    {
                         return Err(Error::new(
                             Code::RepairFailed,
                             "repair image has not obtained quorum",
@@ -400,8 +433,8 @@ impl Engine {
                 }
                 fields.seq = Some(seq);
             }
-            Rpc::RepairCancel { seq, .. } => {
-                let donor = self.require_donor(from, nonce, seq)?;
+            Rpc::RepairCancel { seq, repair_nonce } => {
+                let donor = self.require_donor(from, &repair_nonce, seq)?;
                 let fatal = donor.seq.is_some() && donor.phase != DonorPhase::Copy;
                 self.end_repair(ctx, false);
                 if fatal {
@@ -410,15 +443,17 @@ impl Engine {
                         Error::new(Code::RepairTimeout, "repair cancelled before quorum"),
                     );
                 }
+                return Ok(None);
             }
             Rpc::RepairRead {
                 seq,
                 source,
                 start,
                 count,
+                repair_nonce,
                 ..
             } => {
-                if self.require_donor(from, nonce, Some(seq))?.phase != DonorPhase::Copy {
+                if self.require_donor(from, &repair_nonce, Some(seq))?.phase != DonorPhase::Copy {
                     return Err(Error::new(Code::RepairFailed, "repair image is not ready"));
                 }
                 match source {
@@ -452,7 +487,7 @@ impl Engine {
                             cid.clone(),
                             RamRead {
                                 from: from.into(),
-                                cid: remote_cid.into(),
+                                cid: remote_cid.expect("repair_read has cid"),
                                 seq,
                                 start,
                                 count,

@@ -20,6 +20,12 @@ pub type Outputs = Vec<Envelope<Value>>;
 pub fn nonce(id: &str) -> String {
     format!("{:032x}", u128::from_be_bytes(wire::hash(id.as_bytes())))
 }
+pub fn run_id(id: &str) -> String {
+    format!(
+        "{:016x}",
+        u64::from_be_bytes(wire::hash(id.as_bytes())[..8].try_into().unwrap()).max(1)
+    )
+}
 pub fn kind(v: &Value) -> &str {
     rpc::field(v, "type").unwrap().as_str().unwrap()
 }
@@ -54,13 +60,11 @@ pub struct Protocol {
     pub status: Option<Status>,
     pub nodes: Vec<String>,
     pub id: String,
-    pub nonce: String,
     sent: Rc<RefCell<Vec<(ProcRole, LocalReply)>>>,
 }
 impl Protocol {
     pub fn new(ids: &[&str], opts: engine::Options) -> Self {
         let id = ids[0].to_owned();
-        let ns = nonce(&id);
         let nodes: Vec<String> = ids.iter().map(|i| (*i).into()).collect();
         let sent = Rc::new(RefCell::new(Vec::new()));
         let mut procs = Vec::new();
@@ -84,7 +88,6 @@ impl Protocol {
                 StartupRequest::Hello {
                     cid: nonce("hello"),
                     seed: [9; 16],
-                    member_nonce: ns.clone(),
                 },
                 StartupRequest::Open { cid: nonce("open") },
             ] {
@@ -96,7 +99,6 @@ impl Protocol {
         let mut p = Self {
             procs,
             id,
-            nonce: ns,
             nodes,
             now: 0,
             tick: 0,
@@ -176,15 +178,13 @@ impl Protocol {
     }
     pub fn send(&mut self, from: &str, rpc: Rpc) -> Outputs {
         let run = self.status.as_ref().and_then(|s| s.run.clone());
-        self.peer(from, &nonce(from), run, rpc)
+        self.peer(from, run, rpc)
     }
-    pub fn peer(&mut self, from: &str, ns: &str, run: Option<String>, rpc: Rpc) -> Outputs {
+    pub fn peer(&mut self, from: &str, run: Option<String>, rpc: Rpc) -> Outputs {
         let payload = monsterxt::peer::encode(
             &self.id,
             RpcEnvelope {
                 from: from.into(),
-                member_nonce: ns.into(),
-                to_nonce: Some(self.nonce.clone()),
                 run,
                 rpc,
             },
@@ -198,7 +198,7 @@ impl Protocol {
         self.send(
             from,
             Rpc::Ack {
-                cid: request.cid().unwrap().into(),
+                cid: request.cid().unwrap(),
                 term: self.status.as_ref().unwrap().term,
                 fields,
             },
@@ -211,22 +211,11 @@ impl Protocol {
         let mut beats = Vec::new();
         for (i, id) in ids.iter().enumerate() {
             let ask = rpc(&out, id, "vote_request");
-            let cid = ask.cid().unwrap().to_owned();
+            let cid = ask.cid().unwrap();
             let term = ask.term().unwrap();
-            // Seed the candidate's discovery map using its own outstanding request.
-            self.peer(
-                id,
-                &nonce(id),
-                None,
-                Rpc::Nonce {
-                    cid: cid.clone(),
-                    requested_nonce: None,
-                },
-            );
             if i < q {
                 beats = self.peer(
                     id,
-                    &nonce(id),
                     None,
                     Rpc::Vote {
                         cid,
@@ -236,20 +225,8 @@ impl Protocol {
                 );
             }
         }
-        let run = self.nonce.clone();
         for id in ids {
             let heartbeat = rpc(&beats, &id, "append");
-            if rpc_to(&beats, &id, "append").to_nonce.is_none() {
-                self.peer(
-                    &id,
-                    &nonce(&id),
-                    Some(run.clone()),
-                    Rpc::Nonce {
-                        cid: heartbeat.cid().unwrap().into(),
-                        requested_nonce: None,
-                    },
-                );
-            }
             self.ack(
                 &id,
                 &heartbeat,
@@ -326,7 +303,6 @@ impl Protocol {
             sync.extend(self.send(
                 &id,
                 Rpc::MonsterOutcome {
-                    cid: nonce("outcome"),
                     cmd_seq: e.seq,
                     digest,
                 },

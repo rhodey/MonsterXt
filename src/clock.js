@@ -1,4 +1,3 @@
-import crypto from 'node:crypto'
 import * as Err from './error.js'
 import * as wire from './wire.js'
 import * as wirePeer from './wire-peer.js'
@@ -69,7 +68,7 @@ class RunClock {
     this._skewRef = null
     this._lastSkewUpdateT = null
     this._window = []
-    this._pending = new Map()
+    this._pending = new Set()
     this._probeTimer = null
     this._probeDelayMs = clockSyncInterval
     this._burstRemaining = 0
@@ -189,13 +188,12 @@ class RunClock {
       this._cancel(this._probeTimer)
       this._probeTimer = null
     }
-    const cid = crypto.randomBytes(16).toString('hex')
     const t1 = this._mono()
     if (this._pending.size >= MAX_PENDING_PROBES) {
-      this._pending.delete(this._pending.keys().next().value)
+      this._pending.delete(this._pending.values().next().value)
     }
-    this._pending.set(cid, t1)
-    this._sendPeer(this.leader, { type: 'clock_req', cid, t1 })
+    this._pending.add(t1)
+    this._sendPeer(this.leader, { type: 'clock_req', t1 })
 
     let delay = this.clockSyncInterval
     if (this._burstRemaining > 1) {
@@ -220,7 +218,7 @@ class RunClock {
     }
     const t3 = this.now(true)
     if (t3 === null) { return }
-    this._sendPeer(msg.from, { type: 'clock_res', cid: msg.cid, t1: msg.t1, t2, t3 })
+    this._sendPeer(msg.from, { type: 'clock_res', t1: msg.t1, t2, t3 })
   }
 
   _onClockRes(msg) {
@@ -230,9 +228,7 @@ class RunClock {
       this._warn(rpcIllegal('clock_res timestamps are illegal'))
       return null
     }
-    const sentT1 = this._pending.get(msg.cid)
-    if (sentT1 === undefined || sentT1 !== msg.t1) { return null }
-    this._pending.delete(msg.cid)
+    if (!this._pending.delete(msg.t1)) { return null }
     if (t4 < msg.t1 || msg.t3 < msg.t2) { return null }
 
     const rtt = (t4 - msg.t1) - (msg.t3 - msg.t2)

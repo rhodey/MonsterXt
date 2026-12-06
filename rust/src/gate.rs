@@ -227,7 +227,6 @@ impl Gate {
             hello_done: BTreeSet::new(),
             hello_settings: BTreeMap::new(),
             phase_wait: BTreeSet::new(),
-            member_nonce: String::new(),
             installation: None,
             requests: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -519,7 +518,6 @@ pub struct GateRunner {
     hello_done: BTreeSet<String>,
     hello_settings: BTreeMap<String, (u64, Option<RepairSettings>)>,
     phase_wait: BTreeSet<String>,
-    member_nonce: String,
     installation: Option<Installation>,
     requests: BTreeMap<(String, String), Pending>,
     queue: VecDeque<Input>,
@@ -673,7 +671,6 @@ impl GateRunner {
                         break;
                     }
                 }
-                self.member_nonce = random_id()?;
                 self.stage = Stage::Hello;
                 for to in COMPONENTS {
                     self.hello(to)?;
@@ -846,7 +843,6 @@ impl GateRunner {
         let frame = wire::encode_frame(&StartupRequest::Hello {
             cid: cid.clone(),
             seed: self.seed,
-            member_nonce: self.member_nonce.clone(),
         })?;
         self.request(to, cid, Purpose::Hello, frame)
     }

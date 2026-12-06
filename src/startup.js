@@ -22,7 +22,6 @@ class ProcStartup {
     if (message.type === 'hello') {
       if (this.step !== 'hello') { throw illegal('Proc received hello after startup') }
       this.seed = message.seed
-      proc.memberNonce = message.memberNonce
       proc._ack(message, { appendTimeout: this.opts.appendTimeout, repair: this.repairSettings })
       return
     }

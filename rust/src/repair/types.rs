@@ -9,6 +9,11 @@ use serde::{Deserialize, Serialize};
 pub fn is_cid(cid: &str) -> bool {
     cid.len() >= 32
 }
+pub fn is_run(run: &str) -> bool {
+    run.len() == 16
+        && run.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && run != "0000000000000000"
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairOptions {
     #[serde(rename = "repairPages")]
@@ -121,7 +126,7 @@ impl RepairApplyRequest {
     pub fn validate(&self) -> Result<()> {
         let (cid, run, seq) = self.identity();
         if !is_cid(cid)
-            || !is_cid(run)
+            || !is_run(run)
             || seq < 0
             || matches!(self, Self::RepairRamRead { length: 0, .. })
         {
@@ -165,7 +170,7 @@ impl RepairInput {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::RepairInstallResult { reply } => {
-                if !is_cid(&reply.cid) || !is_cid(&reply.run) || reply.seq < 0 {
+                if !is_cid(&reply.cid) || !is_run(&reply.run) || reply.seq < 0 {
                     return Err(Error::new(
                         Code::RpcIllegal,
                         "repair install completion is illegal",
@@ -197,7 +202,7 @@ pub struct RepairInstall {
 }
 impl RepairInstall {
     pub fn validate(&self) -> Result<()> {
-        if !is_cid(&self.cid) || !is_cid(&self.run) || self.seq < 0 {
+        if !is_cid(&self.cid) || !is_run(&self.run) || self.seq < 0 {
             Err(Error::new(
                 Code::RpcIllegal,
                 "repair install fields are illegal",

@@ -193,10 +193,8 @@ test('a replication error cancels periodic resends before normal backtracking', 
     f.submit('a', [8])
     const state = leader.engine.replication.get('b')
     const retryTimer = state.retryTimer
-    const b = f.nodes.get('b').engine
     f.input('a', engine => engine.receive('b', {
       type: 'err', from: 'b', cid: original.message.cid, term: engine.term, run: engine.run,
-      memberNonce: b.memberNonce, toNonce: engine.memberNonce,
       code: Err.REPL_BACKTRACK, message: 'missing predecessor', logSeq: -1n
     }))
     f.flush()
@@ -268,7 +266,7 @@ test('lost one-way CMD and SYNC announcements recover through acknowledged perio
     f.submit('a', [7])
     t.equal(leader.commitSeq, 1n)
     t.deepEqual(hints.map(item => item.to).sort(), ['b', 'c'])
-    t.ok(hints.every(item => !leader.requests.has(item.message.cid)), 'one-way sends create no request timer')
+    t.ok(hints.every(item => item.message.cid === undefined), 'one-way sends carry no cid')
     t.ok(['b', 'c'].every(id => f.nodes.get(id).calls.length === 0))
     f.until(() => [...f.nodes.values()].every(node => node.engine.appliedSeq === 2n))
     t.equal(hints.filter(item => item.message.seq === 2n).length, 2, 'idle SYNC was announced immediately')
@@ -278,9 +276,10 @@ test('lost one-way CMD and SYNC announcements recover through acknowledged perio
       t.ok(f.history.some(item => item.from === id && item.message.type === 'ack' && item.message.cid === beat.message.cid))
     }
     f.drop = () => false
+    const before = f.history.length
     f.queue.push(...hints.reverse())
     f.flush()
-    t.ok(hints.every(hint => !f.history.some(item => item.to === 'a' && item.message.cid === hint.message.cid)),
+    t.equal(f.history.slice(before).filter(item => item.to === 'a').length, 0,
       'replayed announcements produce no ACK')
     t.ok([...f.nodes.values()].every(node => node.calls.length === 1 && node.engine.appliedSeq === 2n))
   } finally { f.close() }

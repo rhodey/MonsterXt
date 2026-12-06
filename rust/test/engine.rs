@@ -4,68 +4,21 @@ use harness::*;
 use monsterxt::{
     Code,
     engine::Options,
-    local::Input,
     rpc::{ReplyFields, Rpc},
 };
 
 #[test]
-fn leader_waits_for_initial_ram_quorum_and_ignores_retired_votes() {
+fn leader_waits_for_initial_ram_quorum_and_ignores_stale_vote_cids() {
     let mut p = Protocol::new(&["a", "b", "c", "d", "e"], Options::default());
     let out = p.at(400);
     let ask = rpc(&out, "b", "vote_request");
     let vote = ask.cid().unwrap();
     let term = ask.term().unwrap();
-    for id in ["b", "c"] {
-        p.peer(
-            id,
-            &nonce(id),
-            None,
-            Rpc::Nonce {
-                cid: vote.into(),
-                requested_nonce: None,
-            },
-        );
-    }
     p.peer(
         "b",
-        &nonce("b"),
         None,
         Rpc::Vote {
-            cid: vote.into(),
-            term,
-            vote_granted: true,
-        },
-    );
-    // A replacement proves it now owns b's address while this campaign is live.
-    let new = nonce("new-b");
-    let challenge = p.peer(
-        "b",
-        &new,
-        None,
-        Rpc::VoteRequest {
-            cid: nonce("campaign"),
-            term: 0,
-        },
-    );
-    let cid = rpc(&challenge, "b", "nonce_request")
-        .cid()
-        .unwrap()
-        .to_owned();
-    p.peer(
-        "b",
-        &new,
-        None,
-        Rpc::Nonce {
-            cid,
-            requested_nonce: Some(new.clone()),
-        },
-    );
-    p.peer(
-        "c",
-        &nonce("c"),
-        None,
-        Rpc::Vote {
-            cid: vote.into(),
+            cid: vote.wrapping_add(1),
             term,
             vote_granted: true,
         },
@@ -76,10 +29,9 @@ fn leader_waits_for_initial_ram_quorum_and_ignores_retired_votes() {
     );
     p.peer(
         "b",
-        &nonce("b"),
         None,
         Rpc::Vote {
-            cid: vote.into(),
+            cid: vote,
             term,
             vote_granted: true,
         },
@@ -89,11 +41,10 @@ fn leader_waits_for_initial_ram_quorum_and_ignores_retired_votes() {
         monsterxt::protocol::State::Candidate
     );
     let beats = p.peer(
-        "b",
-        &new,
+        "c",
         None,
         Rpc::Vote {
-            cid: vote.into(),
+            cid: vote,
             term,
             vote_granted: true,
         },
@@ -107,16 +58,7 @@ fn leader_waits_for_initial_ram_quorum_and_ignores_retired_votes() {
         ready: Some(true),
         ..Default::default()
     };
-    p.peer(
-        "b",
-        &new,
-        Some(p.nonce.clone()),
-        Rpc::Ack {
-            cid: b.cid().unwrap().into(),
-            term,
-            fields: ok.clone(),
-        },
-    );
+    p.ack("b", &b, ok.clone());
     assert_eq!(p.procs[0].store.log.seq, 0);
     p.ack("c", &c, ok);
     assert_eq!(p.procs[0].store.log.seq, 1);
@@ -182,7 +124,7 @@ fn new_leader_announcement_fences_an_attached_run_without_ack() {
     let mut p = Protocol::new(&["a", "b", "c"], Options::default());
     p.leader();
     let rpc = Rpc::Append {
-        cid: nonce("replace"),
+        cid: 99,
         term: 3,
         seq_p: 0,
         commit_seq: 0,
@@ -191,56 +133,37 @@ fn new_leader_announcement_fences_an_attached_run_without_ack() {
         repair_required: false,
         established: false,
     };
-    let out = p.peer("b", &nonce("b"), Some(nonce("b")), rpc);
+    let out = p.peer("b", Some(run_id("b")), rpc);
     assert!(matching(&out, Code::NotLeader));
     assert!(out.iter().all(|o| o.to != "b"));
 }
 #[test]
-fn delayed_nonce_reply_cannot_discover_an_unrelated_startup() {
-    let mut p = Protocol::new(&["a", "b", "c"], Options::default());
-    let out = p.at(400);
-    let ask = rpc(&out, "b", "vote_request");
-    let cid = ask.cid().unwrap().to_owned();
-    assert!(
-        p.peer(
-            "b",
-            &nonce("stale"),
-            None,
-            Rpc::Nonce {
-                cid: nonce("other"),
-                requested_nonce: None
-            }
-        )
-        .is_empty()
-    );
-    p.peer(
-        "b",
-        &nonce("stale"),
-        None,
-        Rpc::Vote {
-            cid: cid.clone(),
-            term: 1,
-            vote_granted: true,
+fn restarted_follower_enters_repair_on_established_append_even_when_repair_required_is_false() {
+    let mut p = Protocol::new(&["b", "a", "c"], Options::default());
+    let run = run_id("a");
+    let out = p.peer(
+        "a",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 10,
+            term: 2,
+            seq_p: 5,
+            commit_seq: 5,
+            repair_required: false,
+            established: true,
+            data: None,
+            repl_cancelled: Some(true),
         },
     );
     assert_eq!(
-        p.status.as_ref().unwrap().state,
-        monsterxt::protocol::State::Candidate
+        p.status.as_ref().unwrap().run.as_deref(),
+        Some(run.as_str())
     );
-    let resent = p.peer(
-        "b",
-        &nonce("b"),
-        None,
-        Rpc::Nonce {
-            cid: cid.clone(),
-            requested_nonce: None,
-        },
-    );
-    assert_eq!(
-        rpc_to(&resent, "b", "vote_request").to_nonce,
-        Some(nonce("b"))
-    );
-    let _ = p.input(Input::Tick);
+    assert!(matches!(
+        rpc(&out, "a", "repair_request"),
+        Rpc::RepairRequest { .. }
+    ));
+    assert!(named(&out, "fence").is_none());
 }
 
 #[test]
@@ -251,23 +174,13 @@ fn retired_startup_cannot_commit_using_a_delayed_data_ack() {
     let proposed = p.append("next");
     let old = rpc(&proposed, "b", "append");
     let other = rpc(&proposed, "c", "append");
-    let replace = nonce("new-b");
-    let challenge = p.peer(
-        "b",
-        &replace,
-        Some(p.nonce.clone()),
-        Rpc::RepairRequest {
-            cid: nonce("restarted"),
-        },
-    );
-    let proof = rpc(&challenge, "b", "nonce_request");
+    let run = p.status.as_ref().unwrap().run.clone();
     p.peer(
         "b",
-        &replace,
-        Some(p.nonce.clone()),
-        Rpc::Nonce {
-            cid: proof.cid().unwrap().into(),
-            requested_nonce: Some(replace.clone()),
+        run,
+        Rpc::RepairRequest {
+            cid: 77,
+            repair_nonce: run_id("new-b"),
         },
     );
     p.ack(
@@ -288,31 +201,6 @@ fn retired_startup_cannot_commit_using_a_delayed_data_ack() {
     );
     assert!(named(&only_one, "execute").is_none());
     assert_eq!(p.status.as_ref().unwrap().commit_seq, 2);
-}
-#[test]
-fn malformed_data_addressed_to_a_previous_startup_gets_discovery_only() {
-    use monsterxt::{Bytes, peer::proto, wire};
-    use prost::Message;
-    let mut p = Protocol::new(&["a", "b", "c"], Options::default());
-    let cid = nonce("bad-body");
-    let id = |s: &str| Bytes::copy_from_slice(&wire::hash(s.as_bytes()));
-    let payload = proto::Peer {
-        to: "a".into(),
-        from: "b".into(),
-        cid: id("bad-body"),
-        member_nonce: id("b"),
-        to_nonce: Some(id("old-a")),
-        run: Some(id("b")),
-        body: Some(proto::peer::Body::Append(proto::Append::default())),
-    }
-    .encode_to_vec();
-    let frame = wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap();
-    let response = p.input(Input::ClusterMessage { frame });
-    assert!(
-        matches!(rpc(&response,"b","nonce"),Rpc::Nonce{cid:id,requested_nonce:Some(n)} if id==cid&&n==nonce("old-a"))
-    );
-    assert!(named(&response, "err").is_none());
-    assert!(p.status.as_ref().unwrap().run.is_none());
 }
 
 #[test]
@@ -338,7 +226,6 @@ fn next_cmd_carries_sync_commit_and_other_peers_get_a_one_way_announcement() {
     let sync = p.send(
         "b",
         Rpc::MonsterOutcome {
-            cid: nonce("outcome"),
             cmd_seq: executed.seq,
             digest,
         },
@@ -368,6 +255,7 @@ fn next_cmd_carries_sync_commit_and_other_peers_get_a_one_way_announcement() {
         rpc(&out, "c", "commit"),
         Rpc::Commit { seq: 2, .. }
     ));
+    assert!(rpc(&out, "c", "commit").cid().is_none());
     // Drop the combined frame. The data retry carries the same commit and CID.
     let retried = p.at(p.now + 30);
     let retry = rpc(&retried, "b", "append");
@@ -388,20 +276,14 @@ fn one_way_commit_waits_for_local_data_and_a_periodic_heartbeat_recovers_its_los
     let mut a = Protocol::new(&["a", "b", "c"], Options::default());
     let mut b = Protocol::new(&["b", "a", "c"], Options::default());
     let beats = a.leader();
-    let run = a.nonce.clone();
-    let deliver = |b: &mut Protocol, message| b.peer("a", &run, Some(run.clone()), message);
-    let challenge = deliver(&mut b, rpc(&beats, "b", "append"));
-    let joined = deliver(
-        &mut b,
-        Rpc::Nonce {
-            cid: rpc(&challenge, "a", "nonce_request").cid().unwrap().into(),
-            requested_nonce: Some(run.clone()),
-        },
-    );
+    let run = a.status.as_ref().unwrap().run.clone().unwrap();
+    let deliver = |b: &mut Protocol, message| b.peer("a", Some(run.clone()), message);
+    let joined = deliver(&mut b, rpc(&beats, "b", "append"));
     assert!(named(&joined, "ack").is_some());
     let cmd = a.append("first");
     let committed = a.commit(&cmd);
     let hint = rpc(&committed, "b", "commit");
+    assert!(hint.cid().is_none());
     // The commit message overtook the data. It cannot acknowledge or execute a missing entry.
     let early = deliver(&mut b, hint.clone());
     assert!(
@@ -412,14 +294,7 @@ fn one_way_commit_waits_for_local_data_and_a_periodic_heartbeat_recovers_its_los
     let stored = deliver(&mut b, rpc(&cmd, "b", "append"));
     assert!(named(&stored, "ack").is_some());
     assert!(named(&stored, "execute").is_none());
-    let wrong_term = deliver(
-        &mut b,
-        Rpc::Commit {
-            cid: nonce("old"),
-            seq: 1,
-            term: 0,
-        },
-    );
+    let wrong_term = deliver(&mut b, Rpc::Commit { seq: 1, term: 0 });
     assert!(named(&wrong_term, "execute").is_none());
     let heartbeat = rpc(&a.at(490), "b", "append");
     assert!(matches!(

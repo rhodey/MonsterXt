@@ -183,11 +183,9 @@ fn remote_payload() -> Bytes {
         "b",
         RpcEnvelope {
             from: "a".into(),
-            member_nonce: "02".repeat(16),
-            to_nonce: Some("03".repeat(16)),
             run: None,
             rpc: Rpc::Vote {
-                cid: "01".repeat(16),
+                cid: 1,
                 term: 1,
                 vote_granted: true,
             },
@@ -222,7 +220,7 @@ fn shutdown_event_payload(kind: EventKind) -> Bytes {
         term: 1,
         seq: 1,
         commit_seq: 1,
-        run: Some("11111111111111111111111111111111".into()),
+        run: Some("1111111111111111".into()),
         followers: vec![],
     };
     let message = match kind {
@@ -568,7 +566,7 @@ async fn event_listener_failure_stops_gate_before_later_listeners_or_outputs() {
                 term: 1,
                 seq: 0,
                 commit_seq: 0,
-                run: Some("11111111111111111111111111111111".into()),
+                run: Some("1111111111111111".into()),
                 followers: vec![],
             };
             let payloads = vec![
@@ -719,7 +717,7 @@ async fn synchronous_listener_and_waiter_registration_sees_queued_incoming_event
                     term: 1,
                     seq,
                     commit_seq: seq,
-                    run: Some("11111111111111111111111111111111".into()),
+                    run: Some("1111111111111111".into()),
                     followers: vec![],
                 };
                 let payloads = vec![Bytes::from(
@@ -872,7 +870,7 @@ async fn apply_watchdog_inherits_twice_append_timeout_and_allows_override() {
                 let execute = monsterxt::protocol::Execute {
                     cid: "execute0000000000000000000000000".into(),
                     tick_count: requests[0].1.tick_count,
-                    run: "run00000000000000000000000000000".into(),
+                    run: "a".repeat(16),
                     seq: 1,
                     entry_hash: [1; 16].into(),
                     items: vec![Bytes::new()],
@@ -961,7 +959,7 @@ async fn malformed_successful_client_result_is_fatal_but_reported_error_is_soft(
                     monsterxt::rpc::ClientReply::Ack {
                         client_id: client_id.clone(),
                         result: Some(monsterxt::protocol::CommandResult {
-                            run: "a".repeat(32),
+                            run: "a".repeat(16),
                             cmd_seq: 1,
                             results: vec![],
                         }),
@@ -1006,7 +1004,7 @@ async fn installation_waits_for_both_db1_owners_then_validates_apply_before_orde
     LocalSet::new().run_until(async {
         for corrupt in [false,true] {
             let mut h=Harness::new();let driver=h.start();h.open().await;h.trigger();let input=h.next_input().await;
-            let cid="install00000000000000000000000000";let run="run00000000000000000000000000000";
+            let cid="install00000000000000000000000000";let run="aaaaaaaaaaaaaaaa";
             let payload:Bytes=wire::encode_payload(&monsterxt::protocol::Envelope {to:"gate".to_string(),message:Value::Map(vec![
                 ("type".into(),"repair_install".into()),("cid".into(),cid.into()),("run".into(),run.into()),("seq".into(),7.into()),
                 ("db1Hash".into(),Value::Binary(vec![1;wire::cmd_bytes()])),("checkpointDigest".into(),Value::Binary(monsterxt::protocol::digest_checkpoint(run,7,&[2;16],&[3;16]).unwrap().as_slice().to_vec())),

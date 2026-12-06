@@ -64,8 +64,7 @@ run, or `null` when closed, outside a run, or before follower initial sync.
 
 ## `RunClock._probe`
 
-Sends a correlated `clock_req` carrying local monotonic `t1` to the leader and
-schedules the next burst or steady-state probe.
+Sends a `clock_req` carrying local monotonic `t1` to the leader (correlating replies by `t1`) and schedules the next burst or steady-state probe.
 
 ### findings
 

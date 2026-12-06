@@ -162,14 +162,12 @@ test('restarted follower installs DB1 and RAM then continues the same run', asyn
     const [firstRun] = await leader.appendBatch([input(4), input(6)])
     await c.settled()
     const id = c.ids.find((peer) => peer !== leader.id)
-    const oldNonce = c.nodes.get(id).procA.memberNonce
     const previousCalls = c.calls.filter((call) => call.id === id).length
     const replacement = await c.restart(id)
     await until(() => !replacement.procA.engine.repairNeeded &&
       replacement.procA.engine.run === firstRun &&
-      c.nodes.get(leader.id).procA.engine.admitted.get(id) === replacement.procA.memberNonce,
+      c.nodes.get(leader.id).procA.engine.admitted.has(id),
     'repaired follower activated')
-    t.notEqual(replacement.procA.memberNonce, oldNonce)
     t.equal(c.calls.filter((call) => call.id === id).length, previousCalls, 'installation does not replay old commands')
     t.deepEqual(replacement.apply.guest.snapshot(), c.nodes.get(leader.id).apply.guest.snapshot())
     const [run, seq, value] = await leader.append(input(5))
@@ -294,7 +292,8 @@ test('retention cancels a lagging follower and fresh repair restores replication
     dropData = false
     const replacement = await c.restart(lagging)
     await until(() => !replacement.procA.engine.repairNeeded &&
-      c.nodes.get(leader.id).procA.engine.admitted.get(lagging) === replacement.procA.memberNonce,
+      replacement.procA.engine.run === leader.run &&
+      c.nodes.get(leader.id).procA.engine.admitted.has(lagging),
       'retention target repaired')
     const [, , value] = await leader.append(input(5))
     t.equal(value.readUInt32LE(), 15)

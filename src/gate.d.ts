@@ -60,7 +60,6 @@ export class Gate extends EventEmitter<GateEvents> {
     opts?: GateOptions | (() => GateOptions),
   )
   id: string
-  memberNonce: string | null
   nodes: string[]
   readonly isOpen: boolean
   tickInterval: number

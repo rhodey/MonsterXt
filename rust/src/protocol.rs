@@ -75,7 +75,7 @@ impl Event {
             || s.commit_seq < -1
             || s.run
                 .as_ref()
-                .is_some_and(|s| !crate::repair::types::is_cid(s))
+                .is_some_and(|s| !crate::repair::types::is_run(s))
             || s.leader.as_ref().is_some_and(|id| !nodes.contains(id))
         {
             return Err(Error::new(Code::RpcIllegal, "event status is illegal"));
@@ -140,7 +140,7 @@ pub struct CommandResult {
 }
 impl CommandResult {
     pub fn validate(&self, count: usize) -> Result<()> {
-        if !crate::repair::types::is_cid(&self.run) || self.cmd_seq < 0 {
+        if !crate::repair::types::is_run(&self.run) || self.cmd_seq < 0 {
             return Err(Error::new(
                 Code::RpcIllegal,
                 "command result fields are illegal",
@@ -175,8 +175,8 @@ pub enum Entry {
     },
     RepairBegin {
         target: String,
-        #[serde(rename = "memberNonce")]
-        member_nonce: String,
+        #[serde(rename = "repairNonce")]
+        repair_nonce: String,
     },
 }
 impl Entry {
@@ -216,9 +216,9 @@ impl Entry {
             }
             Self::RepairBegin {
                 target,
-                member_nonce,
+                repair_nonce,
             } => {
-                if target.is_empty() || !crate::repair::types::is_cid(member_nonce) {
+                if target.is_empty() || !crate::repair::types::is_run(repair_nonce) {
                     return Err(bad("repair marker is corrupt"));
                 }
             }
@@ -254,7 +254,7 @@ pub struct Execute {
 impl Execute {
     pub fn validate(&self) -> Result<()> {
         if !crate::repair::types::is_cid(&self.cid)
-            || !crate::repair::types::is_cid(&self.run)
+            || !crate::repair::types::is_run(&self.run)
             || self.tick_count < 0
             || self.seq < 0
             || self.items.is_empty()

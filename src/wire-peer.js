@@ -2,24 +2,36 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { BinaryReader } from '@bufbuild/protobuf/wire'
 import { PeerSchema, GatePeerSchema } from './proto/peer_pb.js'
 import * as Err from './error.js'
-import { asBuffer } from './util.js'
+import { asBuffer, isRun, isRpcCid } from './util.js'
 
 const bodyCases = new Map(PeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
 const gateBodyCases = new Map(GatePeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
 const GATE_PEER_PREFIX = 0x01
+const REPAIR_NONCE_TYPES = new Set([
+  'repair_request',
+  'repair_status',
+  'repair_read',
+  'repair_installed',
+  'repair_cancel',
+])
 
 function illegal(message) {
   throw new Err.ErrorWithCode(message, Err.RPC_ILLEGAL)
 }
 
-function idBytes(id) {
-  if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) illegal('invalid peer ID')
-  return Buffer.from(id, 'hex')
+function nonce64ToBigInt(id) {
+  if (!isRun(id)) illegal('invalid peer nonce')
+  return BigInt(`0x${id}`)
 }
 
-function idHex(bytes) {
-  if (bytes.length !== 16) illegal('invalid peer ID length')
-  return asBuffer(bytes).toString('hex')
+function bigIntToNonce64(value) {
+  if (typeof value !== 'bigint' || value === 0n) illegal('invalid peer nonce')
+  return value.toString(16).padStart(16, '0')
+}
+
+function rpcCid(value) {
+  if (!isRpcCid(value)) illegal('invalid peer cid')
+  return value
 }
 
 function bodyName(message) {
@@ -38,18 +50,19 @@ function encodePeer({ to, message }) {
   const bodyCase = bodyCases.get(name)
   if (!bodyCase) illegal('unknown peer RPC')
   let value = message
-  if (name === 'nonce' && message.requestedNonce != null) {
-    value = { ...message, requestedNonce: idBytes(message.requestedNonce) }
-  } else if (name === 'append' && message.data) {
+  if (name === 'append' && message.data) {
     value = { ...message, data: message.data.map(record => record.entry) }
   } else if (name === 'cmd_ack') {
     value = { ...message, results: message.results.map(([, bytes]) => bytes) }
+  } else if (REPAIR_NONCE_TYPES.has(name) && message.repairNonce != null) {
+    value = { ...message, repairNonce: nonce64ToBigInt(message.repairNonce) }
   }
 
   const peer = create(PeerSchema, {
-    to, from: message.from, cid: idBytes(message.cid), memberNonce: idBytes(message.memberNonce),
-    toNonce: message.toNonce == null ? undefined : idBytes(message.toNonce),
-    run: message.run == null ? undefined : idBytes(message.run),
+    to,
+    from: message.from,
+    cid: message.cid === undefined ? undefined : rpcCid(message.cid),
+    run: message.run == null ? undefined : nonce64ToBigInt(message.run),
     body: { case: bodyCase, value },
   })
   return asBuffer(toBinary(PeerSchema, peer))
@@ -71,13 +84,11 @@ function isGatePeer(payload) {
 function encodeGatePeer({ to, message }) {
   const bodyCase = gateBodyCases.get(message.type)
   if (!bodyCase) illegal('unknown gate peer RPC')
-  let value = message
-  if (message.type === 'clock_req' || message.type === 'clock_res') {
-    value = { ...message, cid: idBytes(message.cid) }
-  }
   const peer = create(GatePeerSchema, {
-    to, from: message.from, run: idBytes(message.run),
-    body: { case: bodyCase, value },
+    to,
+    from: message.from,
+    run: nonce64ToBigInt(message.run),
+    body: { case: bodyCase, value: message },
   })
   const encoded = toBinary(GatePeerSchema, peer)
   const payload = Buffer.allocUnsafe(encoded.length + 1)
@@ -94,11 +105,9 @@ function decodeGatePeer(payload) {
   const { to, from, body } = peer
   if (!to || !from || !body.case) illegal('invalid gate peer envelope')
   const type = GatePeerSchema.field[body.case].name
-  const message = { type, from, run: idHex(peer.run) }
+  const message = { type, from, run: bigIntToNonce64(peer.run) }
   const { $typeName, ...fields } = body.value
-  if (type === 'clock_req' || type === 'clock_res') {
-    fields.cid = idHex(fields.cid)
-  } else if (type === 'sample') {
+  if (type === 'sample') {
     fields.data = asBuffer(fields.data)
   }
   return { to, message: Object.assign(message, fields) }
@@ -110,7 +119,7 @@ function safeNumber(value) {
   return n
 }
 
-function decodePeer(payload, currentMemberNonce) {
+function decodePeer(payload) {
   let peer
   try { peer = fromBinary(PeerSchema, payload, { readUnknownFields: false }) }
   catch (error) { throw Err.wrapError(error, Err.FRAME_CORRUPT, 'peer message decode ') }
@@ -119,12 +128,12 @@ function decodePeer(payload, currentMemberNonce) {
   const name = PeerSchema.field[body.case].name
   const type = name.endsWith('_ack') ? 'ack' : name
   const message = {
-    type, from, cid: idHex(peer.cid), memberNonce: idHex(peer.memberNonce),
-    toNonce: Object.hasOwn(peer, 'toNonce') ? idHex(peer.toNonce) : null,
-    run: Object.hasOwn(peer, 'run') ? idHex(peer.run) : null,
+    type,
+    from,
+    run: Object.hasOwn(peer, 'run') ? bigIntToNonce64(peer.run) : null,
   }
-  if (currentMemberNonce !== undefined && (message.toNonce !== currentMemberNonce || type === 'nonce_request')) {
-    return { to, message }
+  if (Object.hasOwn(peer, 'cid')) {
+    message.cid = rpcCid(peer.cid)
   }
 
   // The engine uses Buffers for opaque fields and Numbers for sizes and offsets.
@@ -136,7 +145,9 @@ function decodePeer(payload, currentMemberNonce) {
       fields[key] = safeNumber(value)
     }
   }
-  if (type === 'nonce') fields.requestedNonce = fields.requestedNonce ? idHex(fields.requestedNonce) : null
+  if (REPAIR_NONCE_TYPES.has(name) && Object.hasOwn(fields, 'repairNonce')) {
+    fields.repairNonce = bigIntToNonce64(fields.repairNonce)
+  }
   if (type === 'append') {
     if (fields.data.length) fields.data = fields.data.map(entry => ({ entry }))
     else delete fields.data

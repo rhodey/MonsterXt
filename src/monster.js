@@ -606,7 +606,7 @@ class MonsterEngine extends RaftEngine {
     }
     if (this.receiveControl(from, msg)) return
     if (msg.type === 'fwd_cmd') {
-      if (!util.isCid(msg.cid)) {
+      if (!util.isRpcCid(msg.cid)) {
         this.warn(failure(`fwd_cmd from ${from} cid is illegal`, Err.RPC_ILLEGAL))
         return
       }

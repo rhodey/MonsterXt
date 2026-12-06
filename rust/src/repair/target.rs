@@ -60,10 +60,11 @@ pub(crate) struct Target {
     id: u64,
     leader: String,
     run: String,
+    nonce: String,
     seq: Option<i64>,
     deadline: u64,
     timer: TimerId,
-    request: Option<String>,
+    request: Option<u64>,
     retry: Option<TimerId>,
     phase: TargetPhase,
     inventory: Option<Inventory>,
@@ -100,13 +101,17 @@ impl Engine {
         if self.repair.target.is_some() {
             return Ok(());
         }
-        if let Some((prev, r, seq)) = &self.repair.installed
-            && prev == &leader
-            && r == &run
+        if let Some((seq, repair_nonce)) = self
+            .repair
+            .installed
+            .as_ref()
+            .filter(|(prev, r, _, _)| prev == &leader && r == &run)
+            .map(|(_, _, seq, nonce)| (*seq, nonce.clone()))
         {
             let rpc = Rpc::RepairInstalled {
-                cid: self.random.cid(),
-                seq: *seq,
+                cid: self.next_rpc_cid(),
+                seq,
+                repair_nonce,
             };
             self.send(ctx, leader, rpc);
             return Ok(());
@@ -116,10 +121,12 @@ impl Engine {
         let timer =
             ctx.executor
                 .after(timeout, Task::Repair(RepairTask::TargetTimeout { id }), 0)?;
+        let nonce = self.random.nonce();
         self.repair.target = Some(Target {
             id,
             leader,
             run,
+            nonce,
             seq: None,
             deadline: ctx.executor.timems() + timeout,
             timer,
@@ -145,25 +152,28 @@ impl Engine {
         id: u64,
         op: TargetOp,
     ) -> Result<()> {
+        let cid = self.next_rpc_cid();
         let Some(target) = self.repair.target.as_mut().filter(|target| target.id == id) else {
             return Ok(());
         };
         target.retry = None;
-        let cid = self.random.cid();
+        let repair_nonce = target.nonce.clone();
         let rpc = match op {
-            TargetOp::Request => Rpc::RepairRequest { cid: cid.clone() },
+            TargetOp::Request => Rpc::RepairRequest { cid, repair_nonce },
             TargetOp::Status => Rpc::RepairStatus {
-                cid: cid.clone(),
+                cid,
                 seq: target.seq,
+                repair_nonce,
             },
             TargetOp::Confirm => Rpc::RepairInstalled {
-                cid: cid.clone(),
+                cid,
                 seq: target.seq.expect("installed checkpoint"),
+                repair_nonce,
             },
             read => {
                 let (start, count) = target.bounds(read);
                 Rpc::RepairRead {
-                    cid: cid.clone(),
+                    cid,
                     seq: target.seq.expect("target checkpoint"),
                     source: if read == TargetOp::Db1 {
                         RepairSource::Db1
@@ -172,6 +182,7 @@ impl Engine {
                     },
                     start,
                     count,
+                    repair_nonce,
                 }
             }
         };
@@ -268,6 +279,7 @@ impl Engine {
                     target.leader,
                     target.run,
                     target.seq.expect("installed sequence"),
+                    target.nonce,
                 ));
                 self.repair_needed = false;
                 self.reset_election(ctx)?;
@@ -410,8 +422,8 @@ impl Engine {
         }
         let target = self.repair.target.take().unwrap();
         let rpc = Rpc::RepairCancel {
-            cid: self.random.cid(),
             seq: target.seq,
+            repair_nonce: target.nonce,
         };
         self.send(ctx, target.leader, rpc);
         if let Some(retry) = target.retry {

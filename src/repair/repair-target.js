@@ -19,11 +19,16 @@ class RepairTarget {
     if (this.active !== null) { return }
     const engine = this.engine
     if (this.completed?.leader === leader && this.completed.run === message.run) {
-      engine.send(leader, { type: 'repair_installed', seq: this.completed.seq })
+      engine.send(leader, {
+        type: 'repair_installed',
+        seq: this.completed.seq,
+        repairNonce: this.completed.repairNonce,
+      })
       return
     }
     const attempt = {
       leader, run: message.run, seq: null, phase: PHASE_REQUEST,
+      repairNonce: engine.random.nonce(),
       deadline: engine.now + engine.repairOptions.repairTimeout,
       requests: new Set(), retry: null, timer: null,
       db1: [], page: 1, offset: 0, cid: null, stage: null,
@@ -33,11 +38,11 @@ class RepairTarget {
     engine.executor.cancel(engine.electionTimer)
     attempt.timer = engine.executor.after(engine.repairOptions.repairTimeout, () => {
       if (this.active !== attempt) { return }
-      engine.send(leader, { type: 'repair_cancel', seq: attempt.seq })
+      engine.send(leader, { type: 'repair_cancel', seq: attempt.seq, repairNonce: attempt.repairNonce })
       this.close()
       engine.fatal(new Err.ErrorWithCode('repair timeout', Err.REPAIR_TIMEOUT))
     })
-    this.request({ type: 'repair_request' }, reply => {
+    this.request({ type: 'repair_request', repairNonce: attempt.repairNonce }, reply => {
       attempt.seq = reply.seq
       attempt.phase = PHASE_STATUS
       this.status()
@@ -69,7 +74,7 @@ class RepairTarget {
   status() {
     const attempt = this.active
     if (!attempt) { return }
-    this.request({ type: 'repair_status', seq: attempt.seq }, reply => {
+    this.request({ type: 'repair_status', seq: attempt.seq, repairNonce: attempt.repairNonce }, reply => {
       if (!reply.ready) {
         attempt.retry = this.engine.executor.after(this.engine.retryms, () => this.status())
         return
@@ -93,7 +98,7 @@ class RepairTarget {
     const attempt = this.active
     const start = attempt.page
     const count = Math.min(attempt.repairPages, attempt.db1Pages - start + 1)
-    this.request({ type: 'repair_read', seq: attempt.seq, source: 'db1', start, count }, reply => {
+    this.request({ type: 'repair_read', seq: attempt.seq, source: 'db1', start, count, repairNonce: attempt.repairNonce }, reply => {
       if (reply.seq !== attempt.seq || reply.start !== start || !Array.isArray(reply.pages) ||
           reply.pages.length !== count || !reply.pages.every(Buffer.isBuffer)) {
         throw new Err.ErrorWithCode('DB1 repair group is illegal', Err.RPC_ILLEGAL)
@@ -118,7 +123,7 @@ class RepairTarget {
     }
     const start = attempt.offset
     const count = Math.min(attempt.repairPages * 4096, attempt.ramSize - start)
-    this.request({ type: 'repair_read', seq: attempt.seq, source: 'ram', start, count }, reply => {
+    this.request({ type: 'repair_read', seq: attempt.seq, source: 'ram', start, count, repairNonce: attempt.repairNonce }, reply => {
       if (reply.seq !== attempt.seq || reply.start !== start || !Buffer.isBuffer(reply.data) || reply.data.length !== count) {
         throw new Err.ErrorWithCode('RAM repair group is illegal', Err.RPC_ILLEGAL)
       }
@@ -170,9 +175,9 @@ class RepairTarget {
     this.engine.ramHash = reply.ramHash
     const attempt = this.active
     attempt.phase = PHASE_CONFIRM
-    this.request({ type: 'repair_installed', seq: attempt.seq }, () => {
+    this.request({ type: 'repair_installed', seq: attempt.seq, repairNonce: attempt.repairNonce }, () => {
       if (this.active !== attempt) { return }
-      this.completed = { leader: attempt.leader, run: attempt.run, seq: attempt.seq }
+      this.completed = { leader: attempt.leader, run: attempt.run, seq: attempt.seq, repairNonce: attempt.repairNonce }
       this.close()
       this.engine.repairNeeded = false
       this.engine.resetElection()

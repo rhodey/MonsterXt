@@ -20,6 +20,17 @@ class Random {
     }
     return bytes.toString('hex')
   }
+
+  nonce() {
+    const bytes = Buffer.allocUnsafe(8)
+    for (;;) {
+      bytes.writeInt32LE(this.generator.next(), 0)
+      bytes.writeInt32LE(this.generator.next(), 4)
+      if (bytes.readBigUInt64LE(0) !== 0n) {
+        return bytes.toString('hex')
+      }
+    }
+  }
 }
 
 export { Random }

@@ -44,7 +44,7 @@ test('a peer starting after the first vote request can elect the candidate in th
   t.end()
 })
 
-for (const loss of ['request', 'vote', 'nonce']) {
+for (const loss of ['request', 'vote']) {
   test(`vote retransmission recovers a lost ${loss} without advancing the term`, t => {
     const f = engines()
     try {
@@ -52,7 +52,7 @@ for (const loss of ['request', 'vote', 'nonce']) {
       f.drop = ({ from, to, message }) => {
         if (from === 'c' || to === 'c') return true
         const match = loss === 'request'
-          ? from === 'a' && to === 'b' && message.type === 'vote_request' && message.toNonce !== null
+          ? from === 'a' && to === 'b' && message.type === 'vote_request'
           : from === 'b' && to === 'a' && message.type === loss
         if (!dropped && match) { dropped = true; return true }
         return false

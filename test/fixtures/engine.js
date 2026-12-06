@@ -22,7 +22,6 @@ function engines(options = {}, ids = ['a', 'b', 'c']) {
     const proc = {
       id,
       nodes: ids,
-      memberNonce: id.repeat(32),
       store,
       executor: new Executor(),
       random: new Random(Buffer.alloc(16, id.charCodeAt(0))),
@@ -164,10 +163,13 @@ function engines(options = {}, ids = ['a', 'b', 'c']) {
     const old = nodes.get(id)
     old.engine.stop()
     old.proc.store.close()
-    const node = make(id)
     const incarnation = (restarts.get(id) ?? 1) + 1
     restarts.set(id, incarnation)
-    node.proc.memberNonce = node.engine.memberNonce = id.repeat(30) + String(incarnation).padStart(2, '0')
+    const node = make(id)
+    const seed = Buffer.alloc(16, id.charCodeAt(0))
+    seed[0] = (seed[0] + incarnation) & 0xff
+    node.proc.random = node.engine.random = new Random(seed)
+    node.engine.nextCid = BigInt(node.proc.random.int(1, 0xffffffff))
     return node
   }
   fixture.close = () => {

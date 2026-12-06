@@ -38,7 +38,6 @@ class MonsterProc extends EventEmitter {
     this.executor = new Executor()
     this.engine = null
     this.random = null
-    this.memberNonce = null
     this._localSend = localSend
     this._startup = new ProcStartup(this, opts)
     this._outputs = null
@@ -234,7 +233,7 @@ class MonsterProc extends EventEmitter {
       }
       if (this._stopped || this._fenced) { return }
       if (message?.type === 'repair_install' && this.isOpen) {
-        utilm.parseProcRequest(message, this.id, this.nodes, this.memberNonce)
+        utilm.parseProcRequest(message, this.id, this.nodes)
         const target = this.engine.repairTarget.acceptInstall(message)
         this.store.install(Buffer.concat(target.db1), message.run, message.seq, message.digest)
         target.db1 = []
@@ -243,7 +242,7 @@ class MonsterProc extends EventEmitter {
         this._ack(message, { run: message.run, seq: message.seq, digest: message.digest })
         return
       }
-      const parsed = utilm.parseProcRequest(message, this.id, this.nodes, this.memberNonce)
+      const parsed = utilm.parseProcRequest(message, this.id, this.nodes)
       if (this._startup !== null) {
         this._startup.receive(parsed)
       } else {

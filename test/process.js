@@ -88,11 +88,10 @@ test('TCP and Unix workers execute real WASM batches, repair a restart, and star
     await until(() => [...supervisors.values()].every(supervisor => supervisor.gate?.commitSeq >= batchSeq), 'initial batch replication')
     const followerId = ids.find(id => id !== leader.id)
     const previous = runs.get(followerId)
-    const previousNonce = previous.gate.memberNonce
     previous.children.get('procA').kill('SIGKILL')
     const replacement = await until(() => {
       const gate = supervisors.get(followerId).gate
-      return gate?.isOpen && gate.memberNonce !== previousNonce && gate.commitSeq >= batchSeq ? gate : null
+      return gate?.isOpen && gate !== previous.gate && gate.commitSeq >= batchSeq ? gate : null
     }, 'follower repair after process restart', 15_000)
     t.equal(replacement.run, firstRun, 'repaired follower joins the surviving run')
     t.ok(cleaned.includes(previous), 'old worker group and sockets are cleaned up')

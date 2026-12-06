@@ -10,6 +10,9 @@ use monsterxt::{
 fn cid() -> String {
     "a".repeat(32)
 }
+fn run() -> String {
+    "a".repeat(16)
+}
 #[test]
 fn fulfilled_outcomes_encode_binary_and_reject_error_or_scalar_results() -> Result<()> {
     let outcomes = vec![
@@ -33,8 +36,8 @@ fn fulfilled_outcomes_encode_binary_and_reject_error_or_scalar_results() -> Resu
 }
 #[test]
 fn digests_bind_run_sequence_ram_and_ordered_outcomes() -> Result<()> {
-    let run = cid();
-    let other = "b".repeat(32);
+    let run = run();
+    let other = "b".repeat(16);
     let bytes = b"command";
     let h = protocol::digest_entry(&run, 7, bytes)?;
     assert_ne!(h, protocol::digest_entry(&other, 7, bytes)?);
@@ -46,8 +49,8 @@ fn digests_bind_run_sequence_ram_and_ordered_outcomes() -> Result<()> {
     ];
     let digest = protocol::digest_cmd(&run, 7, &[5; 16], &[1; 16], &outcomes)?;
     // Shared vectors with test/hash.js.
-    let command = 0x4a2af266169d7d6ebbca0215b3629d40_u128.to_be_bytes();
-    let checkpoint = 0x570ef2901d36522dafe356b59a12be05_u128.to_be_bytes();
+    let command = 0x65018a0b07f17fd1d07d981c22bee9ff_u128.to_be_bytes();
+    let checkpoint = 0x31978d3009828f98ff1022f742018410_u128.to_be_bytes();
     assert_eq!(digest.as_slice(), &command[..wire::cmd_bytes()]);
     assert_eq!(
         protocol::digest_checkpoint(&run, 7, &[5; 16], &[1; 16])?.as_slice(),
@@ -86,7 +89,7 @@ fn strict_binary_fields_work_for_wire_and_owned_values() -> Result<()> {
     let execute = Execute {
         cid: cid(),
         tick_count: 4,
-        run: cid(),
+        run: run(),
         seq: 2,
         entry_hash: [7; 16].into(),
         items: vec![Bytes::new()],
@@ -147,7 +150,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
     parsed.validate()?;
     let req = RepairApplyRequest::RepairRamStage {
         cid: cid(),
-        run: cid(),
+        run: run(),
         seq: 2,
         checkpoint_digest: [1; 16].into(),
         size: 0,
@@ -184,7 +187,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
 #[test]
 fn peer_envelope_has_one_run_field_and_validates_nonce_and_append_shape() -> Result<()> {
     let rpc = Rpc::Ack {
-        cid: cid(),
+        cid: 1,
         term: 2,
         fields: ReplyFields {
             seq: Some(3),
@@ -194,9 +197,7 @@ fn peer_envelope_has_one_run_field_and_validates_nonce_and_append_shape() -> Res
     };
     let envelope = RpcEnvelope {
         from: "A".into(),
-        member_nonce: cid(),
-        to_nonce: Some(cid()),
-        run: Some(cid()),
+        run: Some(run()),
         rpc,
     };
     let value: Value = wire::decode_payload(&wire::encode_payload(&envelope)?)?;
@@ -212,7 +213,7 @@ fn peer_envelope_has_one_run_field_and_validates_nonce_and_append_shape() -> Res
     let parsed: RpcEnvelope = rmpv::ext::from_value(value).unwrap();
     parsed.validate()?;
     let malformed = Rpc::Append {
-        cid: cid(),
+        cid: 1,
         term: 0,
         seq_p: 0,
         commit_seq: 0,

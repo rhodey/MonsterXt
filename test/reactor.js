@@ -60,11 +60,11 @@ test('WASI SDK C reactor returns uint64 buffers and resumes from independent sna
     const replies = []
     apply = new MonsterApply('a', (to, frame) => replies.push(wire.decodeFrame(frame)), bytes)
     const receive = message => apply.onReceive(wire.encodeFrame(message), 'gate')
-    await receive({ type: 'hello', cid: rpcId('hello'), seed: Buffer.alloc(16, 1), memberNonce: rpcId('nonce') })
+    await receive({ type: 'hello', cid: rpcId('hello'), seed: Buffer.alloc(16, 1) })
     await receive({ type: 'open', cid: rpcId('open') })
     t.deepEqual(replies.at(-1).moduleHash, util.hash(bytes))
     const large = (1n << 53n) + 3n
-    await receive({ type: 'execute', cid: rpcId('execute'), run: rpcId('run'),
+    await receive({ type: 'execute', cid: rpcId('execute'), run: '1111111111111111',
       seq: 1n, tickCount: 1n, entryHash: util.hash(sample).subarray(0, util.CMD_CHK_BYTES), items: [sample, Buffer.alloc(0), encode(large)] })
     t.deepEqual(replies.at(-1).outcomes, [[0, encode(5n)], [0, encode(5n)], [0, encode(large + 5n)]])
   } finally {

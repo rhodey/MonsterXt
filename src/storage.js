@@ -16,12 +16,12 @@ class ProtocolStore {
   load() { return sql.readMeta(this.db) }
 
   saveRun(run) {
-    util.validate(util.schemas.cid, run, 'run', Err.MONSTER_ILLEGAL)
+    util.validate(util.schemas.run, run, 'run', Err.MONSTER_ILLEGAL)
     this.db.prepare('UPDATE monsterft_meta SET run = ? WHERE id = 1').run(run)
   }
 
   resetRun(run) {
-    util.validate(util.schemas.cid, run, 'run', Err.MONSTER_ILLEGAL)
+    util.validate(util.schemas.run, run, 'run', Err.MONSTER_ILLEGAL)
     this.log.trim(-1n)
     this.log.append({ entry: Buffer.alloc(0) })
     this.db.prepare(`UPDATE monsterft_meta SET run = ?, applied_seq = 0,

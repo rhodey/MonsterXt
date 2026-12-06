@@ -1,6 +1,6 @@
 # Cluster RPCs
 
-[peer.proto](../src/proto/peer.proto) defines the `Peer` envelope for protocol RPCs and the separate `GatePeer` envelope for Gate-only run clock and sample traffic, shared by Node and Rust. The public API uses hex for generated IDs. The envelopes carry their 16 bytes. Log entries, command results, sample payloads, and repair data travel as opaque bytes.
+[peer.proto](../src/proto/peer.proto) defines the `Peer` envelope for protocol RPCs and the separate `GatePeer` envelope for Gate-only run clock and sample traffic, shared by Node and Rust. The public API uses hex for generated IDs. `Peer` carries an optional monotonic `uint64` `cid` (omitted on one-way messages) and an 8-byte `fixed64` `run` (and `repair_nonce` on repair control messages); `GatePeer` carries an 8-byte `fixed64` `run` and correlates clock replies by `t1`. Log entries, command results, sample payloads, and repair data travel as opaque bytes.
 
 After editing the schema, run `npm install` and `npm run generate:peer` from the repository root. The Rust generator must be on PATH and can be installed with `cargo install --locked --version 0.5.0 protoc-gen-prost`. Both generated files are checked in.
 
@@ -30,7 +30,7 @@ no findings
 
 ## `decodePeer`
 
-Restores a named engine message, including exact sequences and binary results. Stale recipient nonces supply only the header used by discovery.
+Restores a named engine message, including exact sequences and binary results.
 
 ### findings
 

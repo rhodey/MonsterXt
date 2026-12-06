@@ -63,10 +63,11 @@ test('expected repair request rejections remain peer errors', t => {
     f.input('a', engine => engine.voteSelf())
     f.flush()
     f.submit('a', [1])
+    const repairNonce = '1'.repeat(16)
     const cases = [
-      ['a', { type: 'repair_read', seq: 2n, source: 'ram', start: 0, count: 0 }, Err.RPC_ILLEGAL],
-      ['a', { type: 'repair_status', seq: 2n }, Err.REPAIR_FAILED],
-      ['c', { type: 'repair_request' }, Err.NOT_LEADER],
+      ['a', { type: 'repair_read', seq: 2n, source: 'ram', start: 0, count: 0, repairNonce }, Err.RPC_ILLEGAL],
+      ['a', { type: 'repair_status', seq: 2n, repairNonce }, Err.REPAIR_FAILED],
+      ['c', { type: 'repair_request', repairNonce }, Err.NOT_LEADER],
     ]
     for (const [to, message, expected] of cases) {
       let replyError

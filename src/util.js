@@ -16,6 +16,7 @@ function checksumWidth(name, fallback) {
 const FRAME_CHK_BYTES = checksumWidth('XT_CHK_FRAME', 8)
 const CMD_CHK_BYTES = checksumWidth('XT_CHK_CMD', 16)
 const MAX_INT = 9_223_372_036_854_775_807n
+const MAX_UINT64 = 18_446_744_073_709_551_615n
 
 // Maximum log entries per replication page.
 const DEFAULT_RPC_MAX = 1024
@@ -23,6 +24,8 @@ const DEFAULT_RPC_MAX = 1024
 const DEFAULT_RPC_MAX_BYTES = 67_108_864
 
 const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
+const isRun = (run) => typeof run === 'string' && /^[0-9a-f]{16}$/.test(run) && run !== '0000000000000000'
+const isRpcCid = (cid) => typeof cid === 'bigint' && cid >= 1n && cid <= MAX_UINT64
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
 const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
 const isSeed = (seed) => Buffer.isBuffer(seed) && seed.length === 16 &&
@@ -35,6 +38,8 @@ const isRpc = (msg) => msg !== null && typeof msg === 'object' &&
 const schemas = {
   id: z.string().min(1),
   cid: z.string().min(32),
+  run: z.custom(isRun),
+  rpcCid: z.custom(isRpcCid),
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
@@ -57,28 +62,28 @@ const logSchemas = {
 }
 
 const ack_err = z.looseObject({
-  type: z.enum(['ack', 'err']), cid: schemas.cid, term: schemas.term,
+  type: z.enum(['ack', 'err']), cid: schemas.rpcCid, term: schemas.term,
 })
 const raftSchemas = {
   ack_err,
   voteRequest: z.looseObject({
     type: z.literal('vote_request'), term: schemas.term,
-    cid: schemas.cid,
+    cid: schemas.rpcCid,
   }),
   vote: z.looseObject({
     type: z.literal('vote'), term: schemas.term, voteGranted: z.boolean(),
-    cid: schemas.cid,
+    cid: schemas.rpcCid,
   }),
   commit: z.looseObject({
-    type: z.literal('commit'), cid: schemas.cid, term: schemas.term, seq: schemas.nonnegativeSeq,
+    type: z.literal('commit'), term: schemas.term, seq: schemas.nonnegativeSeq,
   }),
   append: z.looseObject({
     type: z.literal('append'),
-    cid: schemas.cid,
+    cid: schemas.rpcCid,
     term: schemas.term,
     seqP: schemas.seq,
     commitSeq: schemas.seq,
-    run: schemas.cid,
+    run: schemas.run,
     repairRequired: z.boolean(),
     established: z.boolean(),
     data: z
@@ -90,10 +95,8 @@ const raftSchemas = {
 }
 const peerSchema = z.looseObject({
   from: schemas.id,
-  memberNonce: schemas.cid,
-  toNonce: schemas.cid.nullable(),
   type: z.string(),
-  run: schemas.cid.nullable()
+  run: schemas.run.nullable()
 })
 
 function normalizeRaftOptions(opts = {}) {
@@ -178,7 +181,7 @@ function validate(schema, value, label, code = Err.RPC_ILLEGAL) {
 }
 
 export {
-  isCid, isTerm, isSeq, isSeed,
+  isCid, isRun, isRpcCid, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, peerSchema, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,

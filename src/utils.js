@@ -4,7 +4,7 @@ import * as util from './util.js'
 import { digestEntry } from './utilm.js'
 
 const metaFields = z.looseObject({
-  run: util.schemas.cid.nullable(),
+  run: util.schemas.run.nullable(),
   pending_cmd_seq: util.schemas.nonnegativeSeq.nullable(),
   repair_state: z.literal([
     BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_QUORUM),
@@ -15,7 +15,7 @@ const initialMetaSchema = metaFields.extend({
   applied_seq: z.literal(-1n), applied_entry_hash: z.null(), applied_local_digest: z.null(),
 })
 const appliedMetaSchema = metaFields.extend({
-  run: util.schemas.cid,
+  run: util.schemas.run,
   applied_seq: util.schemas.nonnegativeSeq,
   applied_entry_hash: util.schemas.digest, applied_local_digest: util.schemas.digest,
 })

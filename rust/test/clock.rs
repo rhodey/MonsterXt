@@ -19,9 +19,8 @@ use std::{
 use support::owners::Cluster;
 use tokio::task::LocalSet;
 
-const RUN1: &str = "11111111111111111111111111111111";
-const RUN2: &str = "22222222222222222222222222222222";
-const CID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const RUN1: &str = "1111111111111111";
+const RUN2: &str = "2222222222222222";
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
     hex.as_bytes()
@@ -200,12 +199,9 @@ fn gate_peer_wire_matches_node_vectors_byte_for_byte() {
                 to: "a".into(),
                 from: "b".into(),
                 run: RUN1.into(),
-                body: GateRpc::ClockReq {
-                    cid: CID.into(),
-                    t1: 123_456_789,
-                },
+                body: GateRpc::ClockReq { t1: 123_456_789 },
             },
-            "010a01611201621a101111111111111111111111111111111122170a10aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa10959aef3a",
+            "010a0161120162191111111111111111220508959aef3a",
         ),
         (
             GateEnvelope {
@@ -213,13 +209,12 @@ fn gate_peer_wire_matches_node_vectors_byte_for_byte() {
                 from: "a".into(),
                 run: RUN1.into(),
                 body: GateRpc::ClockRes {
-                    cid: CID.into(),
                     t1: 100,
                     t2: 200,
                     t3: 250,
                 },
             },
-            "010a01621201611a10111111111111111111111111111111112a1a0a10aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa106418c80120fa01",
+            "010a01621201611911111111111111112a08086410c80118fa01",
         ),
         (
             GateEnvelope {
@@ -231,7 +226,7 @@ fn gate_peer_wire_matches_node_vectors_byte_for_byte() {
                     data: Bytes::from_static(&[1, 2, 3]),
                 },
             },
-            "010a01611201621a1011111111111111111111111111111111320b08b1d1f9d6031203010203",
+            "010a0161120162191111111111111111320b08b1d1f9d6031203010203",
         ),
         (
             GateEnvelope {
@@ -243,7 +238,7 @@ fn gate_peer_wire_matches_node_vectors_byte_for_byte() {
                     data: Bytes::new(),
                 },
             },
-            "010a01611201621a101111111111111111111111111111111132020800",
+            "010a016112016219111111111111111132020800",
         ),
     ];
 

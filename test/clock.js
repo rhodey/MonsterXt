@@ -7,8 +7,8 @@ import * as wirePeer from '../src/wire-peer.js'
 import { cluster, until, pause } from './helper.js'
 
 const noop = () => {}
-const RUN1 = '1'.repeat(32)
-const RUN2 = '2'.repeat(32)
+const RUN1 = '1'.repeat(16)
+const RUN2 = '2'.repeat(16)
 
 function makeClockHarness({
   leaderMonoStart = 5_000_000_000n,
@@ -128,10 +128,9 @@ test('clock option validation and zero-pair disabling', t => {
 })
 
 test('wire-peer round trips GatePeer clock_req, clock_res, sample with 0x01 prefix', t => {
-  const cid = '1'.repeat(32)
   const cases = [
-    { to: 'a', message: { type: 'clock_req', from: 'b', run: RUN1, cid, t1: 123_456_789n } },
-    { to: 'b', message: { type: 'clock_res', from: 'a', run: RUN1, cid, t1: 100n, t2: 200n, t3: 250n } },
+    { to: 'a', message: { type: 'clock_req', from: 'b', run: RUN1, t1: 123_456_789n } },
+    { to: 'b', message: { type: 'clock_res', from: 'a', run: RUN1, t1: 100n, t2: 200n, t3: 250n } },
     { to: 'a', message: { type: 'sample', from: 'b', run: RUN1, timestamp: 987_654_321n, data: Buffer.from([1, 2, 3]) } },
     { to: 'a', message: { type: 'sample', from: 'b', run: RUN1, timestamp: 0n, data: Buffer.alloc(0) } },
   ]
@@ -145,8 +144,7 @@ test('wire-peer round trips GatePeer clock_req, clock_res, sample with 0x01 pref
   const raftPayload = wirePeer.encodePeer({
     to: 'a',
     message: {
-      type: 'vote_request', from: 'b', cid, memberNonce: 'a'.repeat(32),
-      toNonce: null, run: RUN1, term: 1n,
+      type: 'vote_request', from: 'b', cid: 1n, run: RUN1, term: 1n,
     },
   })
   t.equal(wirePeer.isGatePeer(raftPayload), false, 'isGatePeer false for raft RPC')

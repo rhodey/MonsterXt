@@ -5,7 +5,7 @@ Trivial helpers are omitted; nested callbacks are covered by their enclosing fun
 
 ## `schemas / logSchemas / raftSchemas / peerSchema`
 
-Define primitive fields, log records, Raft messages, and startup-addressed peer envelopes.
+Define primitive fields (including 8-byte hex runs/nonces and monotonic peer RPC `cid`s), log records, Raft messages, and peer envelopes.
 
 ### findings
 

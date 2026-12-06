@@ -6,7 +6,7 @@ use monsterxt::{
 };
 use rusqlite::params;
 fn run() -> String {
-    "a".repeat(32)
+    "a".repeat(16)
 }
 fn checkpoint() -> Result<ProtocolStore> {
     let mut store = ProtocolStore::new(32)?;
@@ -14,7 +14,7 @@ fn checkpoint() -> Result<ProtocolStore> {
     store.reset_run(&run())?;
     let entry = Entry::RepairBegin {
         target: "C".into(),
-        member_nonce: "c".repeat(32),
+        repair_nonce: "c".repeat(16),
     }
     .encode()?;
     store.log.append(
@@ -51,7 +51,7 @@ fn new_run_and_receipt_progress_preserve_election_state() -> Result<()> {
         copy_apply_into(store.db()?, &receipt).unwrap_err().code,
         Some(Code::SqliteError)
     );
-    store.reset_run(&"b".repeat(32))?;
+    store.reset_run(&"b".repeat(16))?;
     assert_eq!(store.load()?.pending_cmd_seq, None);
     assert_eq!(store.log.seq, 0);
     Ok(())
@@ -90,7 +90,7 @@ fn invalid_images_never_replace_the_live_connection() -> Result<()> {
     let digest = wire::Digest::from(wire::hash(&image));
     let mut target = ProtocolStore::new(8)?;
     target.open()?;
-    target.reset_run(&"b".repeat(32))?;
+    target.reset_run(&"b".repeat(16))?;
     let before = target.load()?;
     assert_eq!(
         target
@@ -102,7 +102,7 @@ fn invalid_images_never_replace_the_live_connection() -> Result<()> {
     assert_eq!(target.load()?, before);
     assert_eq!(
         target
-            .install(&image, &"b".repeat(32), 1, &digest)
+            .install(&image, &"b".repeat(16), 1, &digest)
             .unwrap_err()
             .code,
         Some(Code::RepairFailed)

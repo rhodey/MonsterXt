@@ -93,11 +93,11 @@ Determines whether the leader’s captured RAM image has quorum agreement.
 
 ## `admitRepair`
 
-Admits one target startup under an unchanged total repair deadline; competing attempts receive `REPAIR_BUSY`. Expiry reports `REPAIR_TIMEOUT`: fatal after the marker is appended until checkpoint agreement, otherwise a warning.
+Admits one repair attempt (keyed by `repairNonce`) under an unchanged total repair deadline, resetting the target's replication progress and cancelling in-flight replication requests; competing attempts receive `REPAIR_BUSY`. Expiry reports `REPAIR_TIMEOUT`: fatal after the marker is appended until checkpoint agreement, otherwise a warning.
 
 ### findings
 
-- **Accepted:** a first request arriving after target expiry can still start donor work while that startup remains the known peer. Donor expiry or run change releases it; the expired target cannot install.
+- **Accepted:** a first request arriving after target expiry can still start donor work for that `repairNonce`. Donor expiry or run change releases it; the expired target cannot install.
 
 ## `requireDonor`
 
@@ -133,7 +133,7 @@ no findings
 
 ## `receiveControl`
 
-Handles repair admission, voting, transfer, cancellation, and installed confirmations. Target deadline cancellation before checkpoint agreement raises `REPAIR_TIMEOUT`.
+Handles repair admission, voting, transfer, one-way cancellation, and installed confirmations. Target deadline cancellation before checkpoint agreement raises `REPAIR_TIMEOUT`.
 
 ### findings
 

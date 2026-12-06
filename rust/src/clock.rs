@@ -1,7 +1,6 @@
 //! Run-relative monotonic nanosecond clock synchronization and leader sample buffering.
 use crate::{
     error::{Code, Error, Result},
-    gate::random_id,
     peer::{self, GateEnvelope, GateRpc},
     protocol::{State, Status},
     wire,
@@ -98,7 +97,7 @@ pub struct RunClock {
     skew_ref: Option<SamplePoint>,
     last_skew_update_t: Option<i128>,
     window: VecDeque<SamplePoint>,
-    pending: VecDeque<(String, u64)>,
+    pending: VecDeque<u64>,
     probe_delay: Duration,
     burst_remaining: usize,
 
@@ -291,13 +290,12 @@ impl RunClock {
         let Some(leader) = self.leader.clone() else {
             return Ok(None);
         };
-        let cid = random_id()?;
         let t1 = (self.mono)();
         if self.pending.len() >= MAX_PENDING_PROBES {
             self.pending.pop_front();
         }
-        self.pending.push_back((cid.clone(), t1));
-        let outbound = self.encode_frame(&leader, GateRpc::ClockReq { cid, t1 })?;
+        self.pending.push_back(t1);
+        let outbound = self.encode_frame(&leader, GateRpc::ClockReq { t1 })?;
         let delay = if self.burst_remaining > 1 {
             self.burst_remaining -= 1;
             BURST_INTERVAL.min(self.clock_sync_interval)
@@ -309,7 +307,7 @@ impl RunClock {
         Ok(Some((outbound, delay)))
     }
 
-    fn on_clock_req(&mut self, from: &str, cid: String, t1: u64) -> ReceiveAction {
+    fn on_clock_req(&mut self, from: &str, t1: u64) -> ReceiveAction {
         let Ok(Some(t2)) = self.now(true) else {
             return ReceiveAction::default();
         };
@@ -319,7 +317,7 @@ impl RunClock {
         let Ok(Some(t3)) = self.now(true) else {
             return ReceiveAction::default();
         };
-        match self.encode_frame(from, GateRpc::ClockRes { cid, t1, t2, t3 }) {
+        match self.encode_frame(from, GateRpc::ClockRes { t1, t2, t3 }) {
             Ok(outbound) => ReceiveAction {
                 outbound: Some(outbound),
                 ..Default::default()
@@ -331,7 +329,7 @@ impl RunClock {
         }
     }
 
-    fn on_clock_res(&mut self, from: &str, cid: &str, t1: u64, t2: u64, t3: u64) -> Option<String> {
+    fn on_clock_res(&mut self, from: &str, t1: u64, t2: u64, t3: u64) -> Option<String> {
         let t4 = (self.mono)();
         if self.role != Some(State::Follower) || self.leader.as_deref() != Some(from) {
             return None;
@@ -339,7 +337,7 @@ impl RunClock {
         let index = self
             .pending
             .iter()
-            .position(|(pending_cid, pending_t1)| pending_cid == cid && *pending_t1 == t1)?;
+            .position(|pending_t1| *pending_t1 == t1)?;
         self.pending.remove(index);
         if t4 < t1 || t3 < t2 {
             return None;
@@ -479,9 +477,9 @@ impl RunClock {
             return ReceiveAction::default();
         }
         match envelope.body {
-            GateRpc::ClockReq { cid, t1 } => self.on_clock_req(&envelope.from, cid, t1),
-            GateRpc::ClockRes { cid, t1, t2, t3 } => ReceiveAction {
-                ready_run: self.on_clock_res(&envelope.from, &cid, t1, t2, t3),
+            GateRpc::ClockReq { t1 } => self.on_clock_req(&envelope.from, t1),
+            GateRpc::ClockRes { t1, t2, t3 } => ReceiveAction {
+                ready_run: self.on_clock_res(&envelope.from, t1, t2, t3),
                 ..Default::default()
             },
             GateRpc::Sample { timestamp, data } => {

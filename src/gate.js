@@ -83,7 +83,6 @@ class Gate extends EventEmitter {
     this._tickQueued = false
     this._tickTimer = null
     this._seed = null
-    this.memberNonce = null
     this.run = null
     this._installWork = null
     this._clock = new RunClock({
@@ -331,7 +330,7 @@ class Gate extends EventEmitter {
   async _hello(to) {
     while (!this._stopped) {
       try {
-        const message = { type: 'hello', seed: this._seed, memberNonce: this.memberNonce }
+        const message = { type: 'hello', seed: this._seed }
         const reply = await this._request(to, message)
         this._helloDone.add(to)
         return reply
@@ -541,7 +540,6 @@ class Gate extends EventEmitter {
     if (this._stopped) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
     if (this._openWork !== null) { return this._openWork }
     this._opening = true
-    this.memberNonce = crypto.randomBytes(16).toString('hex')
     do { this._seed = crypto.randomBytes(16) } while (this._seed.every((byte) => byte === 0))
     this._openWork = (async () => {
       const hellos = await Promise.all(COMPONENTS.map((to) => this._hello(to)))

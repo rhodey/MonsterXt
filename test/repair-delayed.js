@@ -11,8 +11,7 @@ test('a delayed repair instruction repeats confirmation without reinstalling an 
     opts: { repairTimeout: 500 },
     transport({ from, to, message, frame }) {
       if (from === target && message.type === 'repair_installed') { confirmations++ }
-      if (to === target && message.type === 'append' && message.repairRequired &&
-          message.toNonce === c.nodes.get(target).gate.memberNonce) {
+      if (to === target && message.type === 'append' && message.repairRequired) {
         delayed ??= Buffer.from(frame)
       }
     },
