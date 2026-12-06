@@ -51,7 +51,7 @@ for (const sample of [1n, 2n]) {
 }
 ```
 
-[wasm/step.c](wasm/step.c) implements a rolling average with an `8` item window and
+[wasm/step.c](wasm/step.c) implements a rolling sum with an `8` item window and
 so append `1` then `2` gives `3`. `send(to, frame)` and `localSend(to, frame)`
 allow MonsterXt to be transport agnostic. send must be ordered but is allowed to be
 lossy. localSend must be ordered and reliable. frame is Buffer for both. See
