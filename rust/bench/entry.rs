@@ -6,7 +6,7 @@ mod workload;
 
 use monsterxt::{
     error::Result,
-    gate::{EventKind, Gate, GateEvent},
+    gate::{EventKind, Gate, GateEvent, GateOptions},
     protocol::State,
     supervisor::{Supervisor, SupervisorOptions},
 };
@@ -115,9 +115,25 @@ async fn member() -> Result<()> {
             wasm.display()
         )));
     }
+    let gate_options = match env::var("MONSTERXT_CLOCK").as_deref() {
+        Ok("0") => GateOptions {
+            max_samples: 0,
+            clock_sync_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        _ => GateOptions::default(),
+    };
     let mut terminate = signal(SignalKind::terminate())?;
     let (supervisor, mut driver) = Supervisor::new(
-        move || setup::setup(id.clone(), wasm.clone(), "example2", 31400),
+        move || {
+            setup::setup_with_options(
+                id.clone(),
+                wasm.clone(),
+                "example2",
+                31400,
+                gate_options.clone(),
+            )
+        },
         SupervisorOptions::default(),
     )?;
     driver

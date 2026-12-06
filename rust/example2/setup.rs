@@ -3,7 +3,7 @@ use super::common;
 use futures_util::FutureExt;
 use monsterxt::{
     error::{Code, Error, Result},
-    gate::Gate,
+    gate::{Gate, GateOptions},
     local::{COMPONENTS, SendFrame},
     net::{
         ipc::{IpcEndpoint, IpcNamespace, IpcOptions, cleanup_namespace},
@@ -53,11 +53,30 @@ fn peers(default_port: u16) -> Result<BTreeMap<String, TcpPeer>> {
 }
 
 // Build one supervision attempt. A restart gets fresh transports and a fresh Gate.
+#[allow(dead_code)]
 pub async fn setup(
     id: String,
     wasm_path: PathBuf,
     binary_prefix: &str,
     default_port: u16,
+) -> Result<Setup> {
+    setup_with_options(
+        id,
+        wasm_path,
+        binary_prefix,
+        default_port,
+        GateOptions::default(),
+    )
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn setup_with_options(
+    id: String,
+    wasm_path: PathBuf,
+    binary_prefix: &str,
+    default_port: u16,
+    gate_options: GateOptions,
 ) -> Result<Setup> {
     // A new namespace and new endpoints belong exclusively to this attempt.
     let directory = tempfile::Builder::new().prefix("mxt-").tempdir_in("/tmp")?;
@@ -158,7 +177,7 @@ pub async fn setup(
 
         let nodes = common::NODES.iter().map(|id| (*id).to_owned()).collect();
 
-        let (gate, mut driver) = Gate::new(&id, nodes, send, local_send, Default::default())?;
+        let (gate, mut driver) = Gate::new(&id, nodes, send, local_send, gate_options)?;
 
         let diagnostic_id = id.clone();
         driver.diagnostics().on_error(move |error| {

@@ -134,12 +134,23 @@ onboard: they're running the flight control loop on Xt.
 
 ### Rust benchmarks
 
-| Batch size | Latency (p95 ms) | Throughput (CMD/s) |
+#### Latency (p95)
+
+| Batch size | Clock off | Clock on |
 | ---: | ---: | ---: |
-| 1 | 0.365 | 3,800 |
-| 256 | 0.928 | 305,864 |
-| 512 | 1.455 | 360,188 |
-| 1024 | 2.496 | 402,192 |
+| 1 | 0.371ms | 0.373ms |
+| 256 | 0.939ms | 0.941ms |
+| 512 | 1.487ms | 1.476ms |
+| 1024 | 2.587ms | 2.572ms |
+
+#### Throughput
+
+| Batch size | Clock off | Clock on |
+| ---: | ---: | ---: |
+| 1 | 3,731/s | 3,708/s |
+| 256 | 302,955/s | 302,568/s |
+| 512 | 353,425/s | 356,181/s |
+| 1024 | 390,449/s | 393,901/s |
 
 ### Collaborations
 
@@ -150,7 +161,7 @@ Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.5.1`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.6.0`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype:
 
 ```sh

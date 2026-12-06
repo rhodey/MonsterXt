@@ -8,13 +8,115 @@ use crate::{
     rpc::{RepairSource, ReplyFields, Rpc, RpcEnvelope},
     wire::{self, Digest},
 };
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
 
 pub mod proto {
     include!("proto/monsterxt.rs");
 }
 use proto::peer::Body;
+
+pub const GATE_PEER_PREFIX: u8 = 0x01;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateEnvelope {
+    pub to: String,
+    pub from: String,
+    pub run: String,
+    pub body: GateRpc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateRpc {
+    ClockReq {
+        cid: String,
+        t1: u64,
+    },
+    ClockRes {
+        cid: String,
+        t1: u64,
+        t2: u64,
+        t3: u64,
+    },
+    Sample {
+        timestamp: u64,
+        data: Bytes,
+    },
+}
+
+pub fn is_gate_peer(payload: &[u8]) -> bool {
+    payload.first().copied() == Some(GATE_PEER_PREFIX)
+}
+
+pub fn encode_gate_peer(envelope: &GateEnvelope) -> Result<Bytes> {
+    if envelope.to.is_empty() || envelope.from.is_empty() {
+        return Err(illegal("gate envelope"));
+    }
+    let body = match &envelope.body {
+        GateRpc::ClockReq { cid, t1 } => proto::gate_peer::Body::ClockReq(proto::ClockReq {
+            cid: binary_id(cid)?,
+            t1: Some(*t1),
+        }),
+        GateRpc::ClockRes { cid, t1, t2, t3 } => {
+            proto::gate_peer::Body::ClockRes(proto::ClockRes {
+                cid: binary_id(cid)?,
+                t1: Some(*t1),
+                t2: Some(*t2),
+                t3: Some(*t3),
+            })
+        }
+        GateRpc::Sample { timestamp, data } => proto::gate_peer::Body::Sample(proto::Sample {
+            timestamp: Some(*timestamp),
+            data: data.clone(),
+        }),
+    };
+    let message = proto::GatePeer {
+        to: envelope.to.clone(),
+        from: envelope.from.clone(),
+        run: binary_id(&envelope.run)?,
+        body: Some(body),
+    };
+    let mut buf = BytesMut::with_capacity(1 + message.encoded_len());
+    buf.put_u8(GATE_PEER_PREFIX);
+    message
+        .encode(&mut buf)
+        .map_err(|e| Error::new(Code::RpcIllegal, format!("gate peer encode {e}")))?;
+    Ok(buf.freeze())
+}
+
+pub fn decode_gate_peer(payload: &[u8]) -> Result<GateEnvelope> {
+    if !is_gate_peer(payload) {
+        return Err(illegal("gate peer prefix"));
+    }
+    let peer = proto::GatePeer::decode(&payload[1..])
+        .map_err(|e| Error::new(Code::FrameCorrupt, format!("gate peer message decode {e}")))?;
+    if peer.to.is_empty() || peer.from.is_empty() {
+        return Err(illegal("gate envelope"));
+    }
+    let run = hex_id(peer.run)?;
+    let body = match required(peer.body, "gate body")? {
+        proto::gate_peer::Body::ClockReq(v) => GateRpc::ClockReq {
+            cid: hex_id(v.cid)?,
+            t1: required(v.t1, "clock_req t1")?,
+        },
+        proto::gate_peer::Body::ClockRes(v) => GateRpc::ClockRes {
+            cid: hex_id(v.cid)?,
+            t1: required(v.t1, "clock_res t1")?,
+            t2: required(v.t2, "clock_res t2")?,
+            t3: required(v.t3, "clock_res t3")?,
+        },
+        proto::gate_peer::Body::Sample(v) => GateRpc::Sample {
+            timestamp: required(v.timestamp, "sample timestamp")?,
+            data: v.data,
+        },
+    };
+    Ok(GateEnvelope {
+        to: peer.to,
+        from: peer.from,
+        run,
+        body,
+    })
+}
 
 fn illegal(field: &str) -> Error {
     Error::new(Code::RpcIllegal, format!("peer {field} is illegal"))

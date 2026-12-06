@@ -271,4 +271,54 @@ pub struct RepairRamAck {
     #[prost(bytes="bytes", tag="4")]
     pub data: ::prost::bytes::Bytes,
 }
+/// Gate-only cluster message. Prefixed with a single 0x01 byte on the wire
+/// (under the transport checksum) so it never collides with a Peer protobuf tag.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GatePeer {
+    #[prost(string, tag="1")]
+    pub to: ::prost::alloc::string::String,
+    #[prost(string, tag="2")]
+    pub from: ::prost::alloc::string::String,
+    #[prost(bytes="bytes", tag="3")]
+    pub run: ::prost::bytes::Bytes,
+    #[prost(oneof="gate_peer::Body", tags="4, 5, 6")]
+    pub body: ::core::option::Option<gate_peer::Body>,
+}
+/// Nested message and enum types in `GatePeer`.
+pub mod gate_peer {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Body {
+        #[prost(message, tag="4")]
+        ClockReq(super::ClockReq),
+        #[prost(message, tag="5")]
+        ClockRes(super::ClockRes),
+        #[prost(message, tag="6")]
+        Sample(super::Sample),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClockReq {
+    #[prost(bytes="bytes", tag="1")]
+    pub cid: ::prost::bytes::Bytes,
+    #[prost(uint64, optional, tag="2")]
+    pub t1: ::core::option::Option<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClockRes {
+    #[prost(bytes="bytes", tag="1")]
+    pub cid: ::prost::bytes::Bytes,
+    #[prost(uint64, optional, tag="2")]
+    pub t1: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag="3")]
+    pub t2: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag="4")]
+    pub t3: ::core::option::Option<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Sample {
+    #[prost(uint64, optional, tag="1")]
+    pub timestamp: ::core::option::Option<u64>,
+    #[prost(bytes="bytes", tag="2")]
+    pub data: ::prost::bytes::Bytes,
+}
 // @@protoc_insertion_point(module)

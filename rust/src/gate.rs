@@ -1,6 +1,9 @@
 //! Gate orders inputs and releases only outputs committed by both Procs.
 use crate::{
     Value,
+    clock::{
+        DEFAULT_CLOCK_SYNC_INTERVAL, DEFAULT_MAX_SAMPLES, RunClock, SampleEntry, StatusAction,
+    },
     diagnostics::{Diagnostics, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
@@ -34,6 +37,8 @@ pub struct GateOptions {
     pub local_timeout: Duration,
     pub apply_timeout: Option<Duration>,
     pub mailbox_capacity: usize,
+    pub max_samples: usize,
+    pub clock_sync_interval: Duration,
 }
 impl Default for GateOptions {
     fn default() -> Self {
@@ -42,6 +47,8 @@ impl Default for GateOptions {
             local_timeout: Duration::from_millis(1000),
             apply_timeout: None,
             mailbox_capacity: 1024,
+            max_samples: DEFAULT_MAX_SAMPLES,
+            clock_sync_interval: DEFAULT_CLOCK_SYNC_INTERVAL,
         }
     }
 }
@@ -121,6 +128,8 @@ enum Command {
     Listen(EventKind, Listener),
     Wait(EventKind, Condition, Reply<GateEvent>),
     Leader(Reply<()>),
+    Warn(Error),
+    Fatal(Error),
 }
 /// Gate mailbox entries contain a local component role or `None` for a cluster frame.
 pub type GateMessage = (Bytes, Option<String>);
@@ -132,6 +141,8 @@ pub struct Gate {
     commands: mpsc::Sender<Command>,
     incoming: mpsc::Sender<GateMessage>,
     view: Rc<RefCell<View>>,
+    clock: Rc<RefCell<RunClock>>,
+    send: Rc<RefCell<SendFrame>>,
 }
 impl Gate {
     pub fn new(
@@ -156,6 +167,13 @@ impl Gate {
                 "Gate timeouts and mailbox capacity must be positive",
             ));
         }
+        let clock = Rc::new(RefCell::new(RunClock::new(
+            id.clone(),
+            nodes.clone(),
+            options.max_samples,
+            options.clock_sync_interval,
+        )?));
+        let send = Rc::new(RefCell::new(send));
         let (commands, command_rx) = mpsc::channel(options.mailbox_capacity);
         let (incoming, incoming_rx) = mpsc::channel(options.mailbox_capacity);
         let view = Rc::new(RefCell::new(View {
@@ -180,6 +198,8 @@ impl Gate {
             commands,
             incoming,
             view: view.clone(),
+            clock: clock.clone(),
+            send: send.clone(),
         };
         let runner = GateRunner {
             id,
@@ -188,6 +208,8 @@ impl Gate {
             local_send,
             options,
             view,
+            clock,
+            next_clock_probe: None,
             commands: command_rx,
             incoming: incoming_rx,
             diagnostics: Diagnostics::default(),
@@ -237,6 +259,41 @@ impl Gate {
     }
     pub fn status(&self) -> Status {
         self.view.borrow().status.clone()
+    }
+    pub fn run(&self) -> Option<String> {
+        self.view.borrow().status.run.clone()
+    }
+    pub fn now(&self) -> Result<Option<u64>> {
+        self.clock.borrow_mut().now(self.is_open())
+    }
+    pub fn sample(&self, data: Bytes) -> Result<Option<u64>> {
+        let (timestamp, outbound, warning) =
+            self.clock.borrow_mut().sample(data, self.is_open())?;
+        if let Some(warning) = warning {
+            let _ = self.commands.try_send(Command::Warn(warning));
+        }
+        if let Some(outbound) = outbound {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                (self.send.borrow_mut())(&outbound.to, outbound.frame)
+            }));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = self.commands.try_send(Command::Warn(
+                        error.with_code(Code::SendError).context("send "),
+                    ));
+                }
+                Err(panic) => {
+                    let _ = self.commands.try_send(Command::Fatal(
+                        panic_error(panic).with_code(Code::SendError),
+                    ));
+                }
+            }
+        }
+        Ok(timestamp)
+    }
+    pub fn samples(&self) -> Result<Option<(String, Vec<SampleEntry>)>> {
+        self.clock.borrow_mut().samples(self.is_open())
     }
     pub fn wait_stopped(&self) -> impl Future<Output = Error> + use<> {
         let view = self.view.clone();
@@ -405,10 +462,12 @@ struct Installation {
 pub struct GateRunner {
     id: String,
     nodes: Vec<String>,
-    send: SendFrame,
+    send: Rc<RefCell<SendFrame>>,
     local_send: SendFrame,
     options: GateOptions,
     view: Rc<RefCell<View>>,
+    clock: Rc<RefCell<RunClock>>,
+    next_clock_probe: Option<Instant>,
     commands: mpsc::Receiver<Command>,
     incoming: mpsc::Receiver<GateMessage>,
     diagnostics: Diagnostics,
@@ -455,6 +514,7 @@ impl GateRunner {
                 .map(|p| p.deadline)
                 .chain(self.clients.values().filter_map(|client| client.deadline))
                 .chain(self.next_tick)
+                .chain(self.next_clock_probe)
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
             let result = tokio::select! {
@@ -497,6 +557,8 @@ impl GateRunner {
             v.notify.notify_waiters();
         }
         self.next_tick = None;
+        self.next_clock_probe = None;
+        self.clock.borrow_mut().reset();
         self.installation = None;
         self.requests.clear();
         self.queue.clear();
@@ -678,6 +740,12 @@ impl GateRunner {
                     self.leader_waiters.push(reply);
                 }
             }
+            Command::Warn(error) => {
+                if self.view.borrow().open && !self.stopped() {
+                    self.warning(error)?;
+                }
+            }
+            Command::Fatal(error) => return Err(error),
         }
         Ok(())
     }
@@ -874,6 +942,19 @@ impl GateRunner {
             }
             self.next_tick = Some(now + self.options.tick_interval);
         }
+        if self
+            .next_clock_probe
+            .is_some_and(|deadline| deadline <= now)
+            && !self.stopped()
+        {
+            let probe = self.clock.borrow_mut().probe()?;
+            if let Some((outbound, delay)) = probe {
+                self.next_clock_probe = Some(now + delay);
+                self.send_cluster(&outbound.to, outbound.frame)?;
+            } else {
+                self.next_clock_probe = None;
+            }
+        }
         Ok(())
     }
     fn pump(&mut self) -> Result<()> {
@@ -927,8 +1008,19 @@ impl GateRunner {
         if self.stopped() || self.stage == Stage::Idle {
             return Ok(());
         }
-        if let Err(error) = wire::verify_frame(&frame) {
-            return self.warning(error.context("cluster frame: "));
+        let payload = match wire::verify_frame(&frame) {
+            Ok(payload) => payload,
+            Err(error) => return self.warning(error.context("cluster frame: ")),
+        };
+        if crate::peer::is_gate_peer(payload) {
+            let (outbound, warning) = self.clock.borrow_mut().on_receive(payload);
+            if let Some(error) = warning {
+                self.warning(error)?;
+            }
+            if let Some(outbound) = outbound {
+                self.send_cluster(&outbound.to, outbound.frame)?;
+            }
+            return Ok(());
         }
         if self.queue.len() < self.options.mailbox_capacity {
             self.enqueue(Input::ClusterMessage { frame })?;
@@ -1223,6 +1315,14 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn send_cluster(&mut self, to: &str, frame: Bytes) -> Result<()> {
+        let result = catch_unwind(AssertUnwindSafe(|| (self.send.borrow_mut())(to, frame)));
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => self.warning(error.with_code(Code::SendError).context("send ")),
+            Err(panic) => Err(panic_error(panic).with_code(Code::SendError)),
+        }
+    }
     fn release(&mut self, payload: Bytes, hash: Bytes) -> Result<()> {
         if let Some(to) = crate::peer::destination(&payload)? {
             if to == self.id || !self.nodes.iter().any(|node| node == to) {
@@ -1232,11 +1332,7 @@ impl GateRunner {
                 ));
             }
             let frame = wire::frame_payload(&payload, &hash)?;
-            return match catch_unwind(AssertUnwindSafe(|| (self.send)(to, frame))) {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => self.warning(error.with_code(Code::SendError).context("send ")),
-                Err(panic) => Err(panic_error(panic).with_code(Code::SendError)),
-            };
+            return self.send_cluster(to, frame);
         }
         let envelope: Envelope<Value> = wire::decode_payload(&payload)?;
         let kind = local::kind(&envelope.message)?.to_owned();
@@ -1274,7 +1370,9 @@ impl GateRunner {
             } else {
                 let event: Event = local::decode_value(envelope.message)?;
                 event.validate(&self.nodes, &self.id)?;
-                self.view.borrow_mut().status = event.status().clone();
+                let status = event.status().clone();
+                self.view.borrow_mut().status = status.clone();
+                let clock_action = self.clock.borrow_mut().on_status(&status)?;
                 let event = match event {
                     Event::Change { status } => GateEvent::Change(status),
                     Event::Commit { seq, .. } => GateEvent::Commit(seq),
@@ -1298,6 +1396,16 @@ impl GateRunner {
                 };
                 let is_change = matches!(event, GateEvent::Change(_));
                 self.emit(event)?;
+                if !self.stopped() {
+                    match clock_action {
+                        StatusAction::Unchanged => {}
+                        StatusAction::Cleared => self.next_clock_probe = None,
+                        StatusAction::Probe { outbound, delay } => {
+                            self.next_clock_probe = Some(Instant::now() + delay);
+                            self.send_cluster(&outbound.to, outbound.frame)?;
+                        }
+                    }
+                }
                 if !is_change {
                     return Ok(());
                 }

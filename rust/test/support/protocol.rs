@@ -449,9 +449,12 @@ pub mod owners {
             let from = id.to_string();
             let filter = self.filter.clone();
             let send: SendFrame = Box::new(move |to, frame| {
-                let envelope = monsterxt::peer::decode(wire::verify_frame(&frame)?)?;
-                if !(filter.borrow_mut())(&from, to, &envelope.message.rpc) {
-                    return Ok(());
+                let payload = wire::verify_frame(&frame)?;
+                if !monsterxt::peer::is_gate_peer(payload) {
+                    let envelope = monsterxt::peer::decode(payload)?;
+                    if !(filter.borrow_mut())(&from, to, &envelope.message.rpc) {
+                        return Ok(());
+                    }
                 }
                 if let Some(gate) = routes.borrow().get(to) {
                     gate.on_receive(frame, None)?

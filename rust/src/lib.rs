@@ -1,6 +1,7 @@
 //! Replicated, restartable WASM execution with two independent local protocol owners.
 pub mod apply;
 mod binary;
+pub mod clock;
 pub mod diagnostics;
 pub mod engine;
 pub mod error;
