@@ -24,7 +24,7 @@ for each trial. See `python3 bench/local.py --help` for options.
 
 ## Results
 
-December 6, 2026. MonsterXt 0.5.0 (`3eadc0b`), Rust 1.94.0, Amazon Linux 2023. All three
+December 6, 2026. MonsterXt 0.5.0 (`baacf07`), Rust 1.94.0, Amazon Linux 2023. All three
 members ran on one AWS `c8g.4xlarge` (16 Graviton4 vCPUs, 32 GiB), using
 loopback TCP between members and shmem-ipc within each member.
 
