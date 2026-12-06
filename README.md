@@ -80,13 +80,13 @@ uint8_t *output_buffer(void);
 
 ```js
 const [run, seq, value] = await node.append(buffer)
-const [batchRun, batchSeq, values] = await node.appendBatch(buffers)
+const [batchRun, batchSeq, batchValues] = await node.appendBatch(buffers)
 ```
 
 Commands (buffers) may be appended through any node (gate). Run identifies a
 unique sequence starting at 1. Seq increments for every append or appendBatch.
 Batches share a Seq and idx is used for inner-batch identity. Value is the output
-buffer and values is an array of output buffers.
+buffer and batchValues is an array of output buffers.
 
 Useful public state includes `.id`, `.state`, and `.isOpen`. Public events include `change`, `warn`, and `error`.
 
