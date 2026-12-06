@@ -108,34 +108,40 @@ class RunClock {
   }
 
   onStatus(status) {
-    if (!this.enabled) { return }
+    if (!this.enabled) { return { readyRun: null, shouldProbe: false } }
     if (status.run === null) {
       this.reset()
-      return
+      return { readyRun: null, shouldProbe: false }
     }
     if (status.state === LEADER) {
-      if (this.role === LEADER && this.run === status.run) { return }
+      if (this.role === LEADER && this.run === status.run) {
+        return { readyRun: null, shouldProbe: false }
+      }
       this.reset()
       this.role = LEADER
       this.run = status.run
       this.leader = this.id
       this._runOrigin = this._mono()
       this._lastNow = 0n
-      return
+      return { readyRun: status.run, shouldProbe: false }
     }
     if (status.state === FOLLOWER && status.leader !== null) {
       if (this.role === FOLLOWER && this.run === status.run && this.leader === status.leader) {
-        return
+        return { readyRun: null, shouldProbe: false }
       }
       this.reset()
       this.role = FOLLOWER
       this.run = status.run
       this.leader = status.leader
       this._burstRemaining = BURST_COUNT
-      this._probe()
-      return
+      return { readyRun: null, shouldProbe: true }
     }
     this.reset()
+    return { readyRun: null, shouldProbe: false }
+  }
+
+  startProbe() {
+    this._probe()
   }
 
   _evalFollower(mono) {
@@ -219,18 +225,18 @@ class RunClock {
 
   _onClockRes(msg) {
     const t4 = this._mono()
-    if (this.role !== FOLLOWER || msg.run !== this.run || msg.from !== this.leader) { return }
+    if (this.role !== FOLLOWER || msg.run !== this.run || msg.from !== this.leader) { return null }
     if (typeof msg.t1 !== 'bigint' || typeof msg.t2 !== 'bigint' || typeof msg.t3 !== 'bigint') {
       this._warn(rpcIllegal('clock_res timestamps are illegal'))
-      return
+      return null
     }
     const sentT1 = this._pending.get(msg.cid)
-    if (sentT1 === undefined || sentT1 !== msg.t1) { return }
+    if (sentT1 === undefined || sentT1 !== msg.t1) { return null }
     this._pending.delete(msg.cid)
-    if (t4 < msg.t1 || msg.t3 < msg.t2) { return }
+    if (t4 < msg.t1 || msg.t3 < msg.t2) { return null }
 
     const rtt = (t4 - msg.t1) - (msg.t3 - msg.t2)
-    if (rtt < 0n) { return }
+    if (rtt < 0n) { return null }
     const offset = ((msg.t2 - msg.t1) + (msg.t3 - t4)) / 2n
 
     this._window.push({ t: t4, offset, rtt })
@@ -252,7 +258,7 @@ class RunClock {
       this._lastNow = target
       this._ratePpb = this._skewPpb
       this._synced = true
-      return
+      return this.run
     }
 
     const current = this._evalFollower(t4)
@@ -264,7 +270,7 @@ class RunClock {
       this._baseRun = target
       this._lastNow = target
       this._ratePpb = this._skewPpb
-      return
+      return null
     }
 
     this._baseRun = anchorRun
@@ -273,6 +279,7 @@ class RunClock {
     const slewTau = tauNs > MIN_SLEW_TAU_NS ? tauNs : MIN_SLEW_TAU_NS
     const slewPpb = clamp((phaseErr * SCALE) / slewTau, -MAX_SLEW_PPB, MAX_SLEW_PPB)
     this._ratePpb = clamp(this._skewPpb + slewPpb, -MAX_SLEW_PPB, MAX_SLEW_PPB)
+    return null
   }
 
   _updateSkew(best) {
@@ -312,23 +319,24 @@ class RunClock {
   }
 
   onReceive(payload) {
-    if (!this.enabled) { return }
+    if (!this.enabled) { return null }
     let decoded
     try {
       decoded = wirePeer.decodeGatePeer(payload)
     } catch (err) {
       this._warn(Err.wrapError(err, null, 'cluster frame: '))
-      return
+      return null
     }
     const { to, message } = decoded
     if (to !== this.id || !this.nodes.includes(message.from) || message.from === this.id) {
       this._warn(rpcIllegal('gate peer frame has invalid routing'))
-      return
+      return null
     }
-    if (message.run !== this.run) { return }
+    if (message.run !== this.run) { return null }
     if (message.type === 'clock_req') { this._onClockReq(message) }
-    else if (message.type === 'clock_res') { this._onClockRes(message) }
+    else if (message.type === 'clock_res') { return this._onClockRes(message) }
     else if (message.type === 'sample') { this._onSample(message) }
+    return null
   }
 
   sample(data, isOpen = true) {

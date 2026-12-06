@@ -55,10 +55,16 @@ function makeClockHarness({
     const payload = wire.verifyFrame(req.frame)
     clocks[req.to].onReceive(payload)
     const res = sent.shift()
-    if (!res) return { req, res: null }
+    if (!res) return { req, res: null, readyRun: null }
     simTime += returnDelayNs
-    clocks[res.to].onReceive(wire.verifyFrame(res.frame))
-    return { req, res }
+    const readyRun = clocks[res.to].onReceive(wire.verifyFrame(res.frame))
+    return { req, res, readyRun }
+  }
+
+  const adopt = (id, status) => {
+    const action = clocks[id].onStatus(status)
+    if (action.shouldProbe) { clocks[id].startProbe() }
+    return action
   }
 
   const fireNextTimer = (id) => {
@@ -79,6 +85,7 @@ function makeClockHarness({
     timers,
     advance(ns) { simTime += ns },
     deliverOne,
+    adopt,
     fireNextTimer,
     leaderTrueNow() { return clocks.a.now(true) },
   }
@@ -111,7 +118,13 @@ test('clock option validation and zero-pair disabling', t => {
   t.throws(() => disabled.sample(), (err) => err.code === Err.ARGUMENT_ILLEGAL, 'disabled sample() with no args throws')
   t.throws(() => disabled.sample(Buffer.from('x')), (err) => err.code === Err.ARGUMENT_ILLEGAL, 'disabled sample(buf) throws')
   t.throws(() => disabled.samples(), (err) => err.code === Err.ARGUMENT_ILLEGAL, 'disabled samples() throws')
-  t.end()
+  disabled.awaitEvent('clock').then(
+    () => t.fail('disabled awaitEvent(clock) must reject'),
+    (err) => {
+      t.equal(err.code, Err.ARGUMENT_ILLEGAL, 'disabled awaitEvent(clock) rejects with ARGUMENT_ILLEGAL')
+      t.end()
+    },
+  )
 })
 
 test('wire-peer round trips GatePeer clock_req, clock_res, sample with 0x01 prefix', t => {
@@ -144,16 +157,19 @@ test('wire-peer round trips GatePeer clock_req, clock_res, sample with 0x01 pref
 
 test('RunClock min-RTT filter rejects asymmetric queueing spikes and stays strictly monotonic', t => {
   const h = makeClockHarness()
-  h.clocks.a.onStatus({ state: 'leader', leader: 'a', run: RUN1 })
+  t.deepEqual(h.adopt('a', { state: 'leader', leader: 'a', run: RUN1 }),
+    { readyRun: RUN1, shouldProbe: false }, 'leader reports readyRun immediately')
   t.equal(h.clocks.a.now(true), 0n, 'leader starts at t = 0')
 
   h.advance(10_000_000n) // 10ms into run
-  h.clocks.b.onStatus({ state: 'follower', leader: 'a', run: RUN1 })
+  t.deepEqual(h.adopt('b', { state: 'follower', leader: 'a', run: RUN1 }),
+    { readyRun: null, shouldProbe: true }, 'follower defers readyRun until first ClockRes')
   t.equal(h.clocks.b.now(true), null, 'follower now() is null before first probe reply')
   t.equal(h.clocks.b.sample(Buffer.from('early'), true), null, 'follower sample() drops before sync')
 
   // First probe: clean symmetric 100us RTT.
-  h.deliverOne(50_000n, 50_000n)
+  const first = h.deliverOne(50_000n, 50_000n)
+  t.equal(first.readyRun, RUN1, 'first ClockRes signals readyRun')
   const afterFirst = h.clocks.b.now(true)
   const leaderNow1 = h.leaderTrueNow()
   t.ok(afterFirst !== null, 'follower synced after first reply')
@@ -166,11 +182,8 @@ test('RunClock min-RTT filter rejects asymmetric queueing spikes and stays stric
     h.advance(25_000_000n)
     delays.push(h.fireNextTimer('b'))
     // Inject a massive 10ms asymmetric outbound spike on probe 2: min-RTT window should ignore it.
-    if (i === 1) {
-      h.deliverOne(10_000_000n, 50_000n)
-    } else {
-      h.deliverOne(50_000n, 50_000n)
-    }
+    const reply = i === 1 ? h.deliverOne(10_000_000n, 50_000n) : h.deliverOne(50_000n, 50_000n)
+    t.equal(reply.readyRun, null, `subsequent probe ${i} does not re-emit readyRun`)
   }
   t.deepEqual(delays, [25, 25, 25, 25, 500, 500], 'burst schedule transitions to steady clockSyncInterval')
 
@@ -183,9 +196,9 @@ test('RunClock min-RTT filter rejects asymmetric queueing spikes and stays stric
 
   // Force an initial overestimate (asymmetric outbound delay on fresh run), then correct with symmetric probes:
   // verify follower now() NEVER moves backward while slewing down.
-  h.clocks.a.onStatus({ state: 'leader', leader: 'a', run: RUN2 })
+  h.adopt('a', { state: 'leader', leader: 'a', run: RUN2 })
   h.advance(5_000_000n)
-  h.clocks.b.onStatus({ state: 'follower', leader: 'a', run: RUN2 })
+  h.adopt('b', { state: 'follower', leader: 'a', run: RUN2 })
   // Asymmetric 4ms outbound / 0 return puts initial estimate ~2ms ahead of leader.
   h.deliverOne(4_000_000n, 0n)
   let prev = h.clocks.b.now(true)
@@ -202,14 +215,25 @@ test('RunClock min-RTT filter rejects asymmetric queueing spikes and stays stric
   }
   const finalErr = prev > h.leaderTrueNow() ? prev - h.leaderTrueNow() : h.leaderTrueNow() - prev
   t.ok(finalErr < 100_000n, `slewed back into tight sync without going backward (err=${finalErr}ns)`)
+
+  // A delayed ClockRes arriving after run/leader returns to null must NOT fire readyRun.
+  h.adopt('a', { state: 'leader', leader: 'a', run: RUN1 })
+  h.adopt('b', { state: 'follower', leader: 'a', run: RUN1 })
+  const req = h.sent.shift()
+  h.clocks.a.onReceive(wire.verifyFrame(req.frame))
+  const delayedRes = h.sent.shift()
+  h.adopt('b', { state: 'follower', leader: null, run: null })
+  t.equal(h.clocks.b.onReceive(wire.verifyFrame(delayedRes.frame)), null,
+    'delayed ClockRes after run/leader cleared does not signal readyRun')
+  t.equal(h.clocks.b.now(true), null, 'follower clock stays null after reset')
   t.end()
 })
 
 test('RunClock estimates oscillator skew and stays accurate across long intervals', t => {
   // Follower crystal runs +100 ppm fast (gains 100us per second relative to leader).
   const h = makeClockHarness({ followerSkewPpm: 100n, clockSyncInterval: 500 })
-  h.clocks.a.onStatus({ state: 'leader', leader: 'a', run: RUN1 })
-  h.clocks.b.onStatus({ state: 'follower', leader: 'a', run: RUN1 })
+  h.adopt('a', { state: 'leader', leader: 'a', run: RUN1 })
+  h.adopt('b', { state: 'follower', leader: 'a', run: RUN1 })
   h.deliverOne(50_000n, 50_000n)
 
   // Run 12 seconds of periodic probes so skew estimation converges.
@@ -230,8 +254,8 @@ test('RunClock estimates oscillator skew and stays accurate across long interval
 
 test('RunClock sample queue caps at maxSamples, drops oldest with warn, and sorts by timestamp', t => {
   const h = makeClockHarness({ maxSamples: 3, clockSyncInterval: 500 })
-  h.clocks.a.onStatus({ state: 'leader', leader: 'a', run: RUN1 })
-  h.clocks.b.onStatus({ state: 'follower', leader: 'a', run: RUN1 })
+  h.adopt('a', { state: 'leader', leader: 'a', run: RUN1 })
+  h.adopt('b', { state: 'follower', leader: 'a', run: RUN1 })
   h.deliverOne(50_000n, 50_000n)
 
   // Follower captures a sample at t=10ms, holds in flight; leader samples at t=20ms and t=30ms.
@@ -367,10 +391,68 @@ test('cluster with clock sampling disabled sends no clock traffic and rejects AP
       t.throws(() => gate.now(), (err) => err.code === Err.ARGUMENT_ILLEGAL)
       t.throws(() => gate.sample(Buffer.alloc(0)), (err) => err.code === Err.ARGUMENT_ILLEGAL)
       t.throws(() => gate.samples(), (err) => err.code === Err.ARGUMENT_ILLEGAL)
+      const waitErr = await gate.awaitEvent('clock').catch((err) => err)
+      t.equal(waitErr.code, Err.ARGUMENT_ILLEGAL, 'open disabled gate rejects awaitEvent(clock)')
     }
     t.equal(c.errors.length, 0)
   } finally {
     await c.close()
+  }
+  t.end()
+})
+
+test('clock event fires once per run with ready now(), works with awaitEvent, and does not fire if stopped during change', async t => {
+  const c = cluster({ opts: { clockSyncInterval: 40 } })
+  try {
+    const clockEvents = new Map(c.ids.map((id) => [id, []]))
+    for (const gate of c.gates()) {
+      gate.on('clock', (run) => {
+        clockEvents.get(gate.id).push({ run, now: gate.now(), leader: gate.leader, gateRun: gate.run })
+      })
+    }
+    await c.open()
+    const leader = c.leader()
+    const followers = c.gates().filter((g) => g !== leader)
+
+    for (const gate of [leader, ...followers]) {
+      const readyRun = gate.now() !== null ? gate.run : await gate.awaitEvent('clock')
+      t.equal(readyRun, leader.run, `${gate.id} clock ready for active run`)
+      t.ok(typeof gate.now() === 'bigint', `${gate.id} now() is ready`)
+    }
+
+    // Let multiple steady-state probes run and confirm clock fired exactly once per member.
+    await pause(120)
+    for (const gate of c.gates()) {
+      const seen = clockEvents.get(gate.id)
+      t.equal(seen.length, 1, `${gate.id} emitted clock exactly once for run`)
+      t.equal(seen[0].run, leader.run)
+      t.equal(seen[0].gateRun, leader.run)
+      t.ok(seen[0].leader !== null, `${gate.id} had a leader when clock fired`)
+      t.ok(typeof seen[0].now === 'bigint', `${gate.id} had non-null now() inside clock listener`)
+    }
+    t.equal(c.errors.length, 0)
+  } finally {
+    await c.close()
+  }
+
+  // If a change listener stops Gate right as it becomes leader, clock must NOT fire.
+  const c2 = cluster()
+  try {
+    let clockFiredAfterStop = false
+    for (const gate of c2.gates()) {
+      gate.on('change', (status) => {
+        if (status.state === 'leader') { gate.stop() }
+      })
+      gate.on('clock', () => {
+        if (!gate.isOpen) { clockFiredAfterStop = true }
+      })
+    }
+    await Promise.all(c2.gates().map((g) => g.open()))
+    await until(() => c2.gates().some((g) => !g.isOpen), 'leader stopped inside change listener')
+    await pause(30)
+    t.equal(clockFiredAfterStop, false, 'clock never fires after Gate stops inside change listener')
+  } finally {
+    await c2.close()
   }
   t.end()
 })

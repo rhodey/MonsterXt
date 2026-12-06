@@ -122,13 +122,19 @@ class Gate extends EventEmitter {
     } catch (err) { this._sendFailure(err) }
   }
 
+  _emitClock(run) {
+    if (!this.isOpen || run === null || this.run !== run || this.leader === null) { return }
+    if (this._clock.now(true) === null) { return }
+    this._emitSafe('clock', run)
+  }
+
   _emitEvent(value) {
     utilm.validateEvent(value, this.nodes, this.id)
     const { status, ...message } = value
     for (const key of ['state', 'leader', 'term', 'seq', 'commitSeq', 'followers', 'run']) {
       this[key] = status[key]
     }
-    this._clock.onStatus(status)
+    const { readyRun, shouldProbe } = this._clock.onStatus(status)
     if (message.type === 'change') {
       this._emitSafe('change', status)
     } else if (message.type === 'commit') {
@@ -136,6 +142,8 @@ class Gate extends EventEmitter {
     } else {
       this._emitSafe(message.type, message)
     }
+    if (shouldProbe && this.isOpen) { this._clock.startProbe() }
+    if (readyRun !== null) { this._emitClock(readyRun) }
   }
 
   _clientResult(message) {
@@ -216,6 +224,9 @@ class Gate extends EventEmitter {
   }
 
   awaitEvent(type, matches = () => true) {
+    if (type === 'clock' && !this._clock.enabled) {
+      return Promise.reject(illegal('clock and sampling are disabled'))
+    }
     const isClose = type === 'close'
     if (!isClose && !this.isOpen) {
       return Promise.reject(this._shutdownError ?? nodeClosed())
@@ -493,7 +504,8 @@ class Gate extends EventEmitter {
       return
     }
     if (wirePeer.isGatePeer(payload)) {
-      this._clock.onReceive(payload)
+      const readyRun = this._clock.onReceive(payload)
+      if (readyRun !== null) { this._emitClock(readyRun) }
       return
     }
     this._enqueue({ type: 'cluster_message', frame })

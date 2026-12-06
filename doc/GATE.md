@@ -19,6 +19,15 @@ Delivers Gate events and handles listener failures.
 
 no findings
 
+## `_emitClock`
+
+Emits the `clock` event once per run only while Gate is open and still has the
+matching active run, a known leader, and a ready clock.
+
+### findings
+
+no findings
+
 ## `_emitEvent`
 
 Publishes agreed protocol events with the corresponding node status.

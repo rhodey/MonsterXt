@@ -47,6 +47,7 @@ export interface GateEvents extends DiagnosticEvents {
   commit: [seq: bigint]
   cmd: [event: CmdEvent]
   sync: [event: SyncEvent]
+  clock: [run: string]
 }
 
 /** Commands and successful results are application-encoded Buffers. */

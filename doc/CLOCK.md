@@ -33,8 +33,18 @@ no findings
 
 ## `RunClock.onStatus`
 
-Anchors `t = 0` on leader run adoption, starts burst-then-steady probing on
-follower run adoption, and resets on leadership loss or run exit.
+Anchors `t = 0` on leader run adoption (returning `readyRun`), prepares
+burst-then-steady probing on follower run adoption (returning `shouldProbe`),
+and resets on leadership loss or run exit.
+
+### findings
+
+no findings
+
+## `RunClock.startProbe`
+
+Triggers the initial follower clock probe after Gate finishes publishing the
+status event.
 
 ### findings
 
@@ -73,7 +83,7 @@ no findings
 
 Completes the four-timestamp exchange at `t4`, updates the min-RTT sliding
 window and skew estimate, and re-anchors the follower virtual clock without
-stepping backward.
+stepping backward. Returns the active `run` once when initial sync completes.
 
 ### findings
 
@@ -110,7 +120,8 @@ Validates and buffers an incoming follower sample for the active run.
 ## `RunClock.onReceive`
 
 Decodes and dispatches Gate-only `clock_req`, `clock_res`, and `sample` frames
-for the active run, ignoring them when disabled.
+for the active run, ignoring them when disabled. Returns the active `run` when
+a follower completes its initial sync.
 
 ### findings
 
