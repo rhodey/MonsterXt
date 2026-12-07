@@ -192,6 +192,28 @@ static void reset_state(void) {
     state.last_out.mode = state.mode;
 }
 
+static void box_limits(
+    float *start_floor_ft,
+    float *start_ceil_ft,
+    float *hard_floor_ft,
+    float *hard_ceil_ft,
+    float *center_ft
+) {
+    if (state.aircraft == AIRCRAFT_F14) {
+        *start_floor_ft = 7000.0f;
+        *start_ceil_ft = 12000.0f;
+        *hard_floor_ft = 4500.0f;
+        *hard_ceil_ft = 18000.0f;
+        *center_ft = 9000.0f;
+    } else {
+        *start_floor_ft = 2800.0f;
+        *start_ceil_ft = 5000.0f;
+        *hard_floor_ft = 1800.0f;
+        *hard_ceil_ft = 7000.0f;
+        *center_ft = 4000.0f;
+    }
+}
+
 static void handle_command(const struct command_input *cmd) {
     if (cmd->mission_seq <= state.last_mission_seq) {
         return;
@@ -199,8 +221,13 @@ static void handle_command(const struct command_input *cmd) {
     state.last_mission_seq = cmd->mission_seq;
     state.aircraft = (cmd->aircraft == AIRCRAFT_F14) ? AIRCRAFT_F14 : AIRCRAFT_C172;
 
+    float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
+    box_limits(&start_floor, &start_ceil, &hard_floor, &hard_ceil, &center_ft);
+
     if (cmd->target_alt_ft > 0.0f) {
-        state.target_alt_ft = cmd->target_alt_ft;
+        state.target_alt_ft = clampf(cmd->target_alt_ft, start_floor, start_ceil);
+    } else if (state.target_alt_ft <= 0.0f || state.target_alt_ft < start_floor || state.target_alt_ft > start_ceil) {
+        state.target_alt_ft = center_ft;
     }
     if (cmd->target_ias_kt > 0.0f) {
         state.target_ias_kt = cmd->target_ias_kt;
@@ -303,14 +330,15 @@ static float speed_throttle(const struct imu_sample *s, float dt, float target_i
     float stall_ias = is_f14 ? 175.0f : 65.0f;
     float overspeed_ias = is_f14 ? 450.0f : 140.0f;
 
+    float min_thr = is_f14 ? 0.02f : 0.20f;
     if (s->ias_kt > overspeed_ias) {
         state.ias_int = 0.0f;
-        return 0.15f;
+        return min_thr;
     }
 
     float ias_err = target_ias - s->ias_kt;
     state.ias_int = clampf(state.ias_int + ias_err * dt, -60.0f, 60.0f);
-    float thr = clampf(base_thr + kp * ias_err + ki * state.ias_int, 0.15f, 1.0f);
+    float thr = clampf(base_thr + kp * ias_err + ki * state.ias_int, min_thr, 1.0f);
     if (s->ias_kt < stall_ias) {
         thr = 1.0f;
     }
@@ -329,8 +357,11 @@ static void fly_stabilized(
     int is_f14 = (state.aircraft == AIRCRAFT_F14);
     float stall_low = is_f14 ? 160.0f : 58.0f;
     float stall_high = is_f14 ? 185.0f : 68.0f;
-    float max_vsi = is_f14 ? 2000.0f : 500.0f;
+    float max_vsi = is_f14 ? 6500.0f : 600.0f;
+    float alt_kp = is_f14 ? 3.0f : 2.0f;
     float trim_pitch = is_f14 ? 2.0f : 1.5f;
+    float min_pitch = is_f14 ? -18.0f : -10.0f;
+    float max_pitch = is_f14 ? 22.0f : 12.0f;
     float vsi_kp = is_f14 ? 0.0045f : 0.008f;
     float vsi_ki = is_f14 ? 0.0012f : 0.002f;
     float max_p = is_f14 ? 65.0f : 45.0f;
@@ -352,16 +383,16 @@ static void fly_stabilized(
         state.vsi_int *= 0.95f;
     } else {
         float alt_err = state.target_alt_ft - s->alt_ft;
-        float target_vsi = clampf(alt_err * 2.0f, -max_vsi, max_vsi);
+        float target_vsi = clampf(alt_err * alt_kp, -max_vsi, max_vsi);
         float vsi_err = target_vsi - s->vsi_fpm;
-        state.vsi_int = clampf(state.vsi_int + vsi_err * dt, -400.0f, 400.0f);
+        state.vsi_int = clampf(state.vsi_int + vsi_err * dt, -500.0f, 500.0f);
 
         float bank_rad = clampf(s->roll_deg, -50.0f, 50.0f) * (3.14159265f / 180.0f);
         float bank_ff = (is_f14 ? 3.5f : 2.0f) * (1.0f / cosf(bank_rad) - 1.0f);
         target_pitch_deg = clampf(
             trim_pitch + vsi_kp * vsi_err + vsi_ki * state.vsi_int + bank_ff,
-            -12.0f,
-            15.0f
+            min_pitch,
+            max_pitch
         );
     }
 
@@ -397,7 +428,7 @@ static void fly_aerobatic(
         float entry_thr = (s->pitch_deg < -12.0f) ? 0.30f
             : ((state.mode == MODE_LOOP) ? 1.0f : 0.92f);
         float min_ias = (state.aircraft == AIRCRAFT_F14)
-            ? ((state.mode == MODE_LOOP) ? 340.0f : 280.0f)
+            ? ((state.mode == MODE_LOOP) ? 310.0f : 260.0f)
             : 95.0f;
 
         /* Safety altitude floor before starting a loop */
@@ -491,14 +522,28 @@ static void handle_sensor(const struct sensor_input *in) {
     float dt = clampf(in->dt_s, 0.005f, 0.25f);
     struct imu_sample s = vote_samples(in);
 
+    float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
+    box_limits(&start_floor, &start_ceil, &hard_floor, &hard_ceil, &center_ft);
+
     if (!state.initialized) {
         state.initialized = 1u;
         if (state.target_alt_ft <= 0.0f) {
-            float min_alt = (state.aircraft == AIRCRAFT_F14) ? 3500.0f : 1500.0f;
-            state.target_alt_ft = clampf(s.alt_ft, min_alt, 35000.0f);
+            state.target_alt_ft = center_ft;
         }
         if (state.mode == MODE_LEVEL_HOLD && state.target_hdg_deg == 0.0f) {
             state.target_hdg_deg = s.heading_deg;
+        }
+    }
+
+    /* Two-band altitude guard: stunts may only start inside [start_floor, start_ceil],
+       and once executing are allowed to finish inside [hard_floor, hard_ceil]. */
+    if (state.mode != MODE_ORBIT && state.mode != MODE_LEVEL_HOLD) {
+        int outside_start = (s.alt_ft < start_floor || s.alt_ft > start_ceil);
+        int outside_hard = (s.alt_ft < hard_floor || s.alt_ft > hard_ceil);
+        if ((state.phase == PHASE_ENTRY && outside_start) || outside_hard) {
+            state.mode = state.return_mode;
+            state.phase = PHASE_IDLE;
+            state.maneuver_timer = 0.0f;
         }
     }
 
