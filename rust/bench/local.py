@@ -41,6 +41,7 @@ async def request(process, **message):
 async def trial(binary, args, batch_size, window):
     members = {}
     env = dict(os.environ, MONSTERXT_BASE_PORT=str(args.base_port))
+    env.setdefault("MONSTERXT_APPEND_TIMEOUT", "1000")
     if args.no_clock:
         env["MONSTERXT_CLOCK"] = "0"
     else:

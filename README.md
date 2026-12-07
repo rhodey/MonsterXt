@@ -150,10 +150,10 @@ onboard: they're running the flight control loop on Xt.
 
 | Batch size | Latency (p95 ms) | Throughput (CMD/s) |
 | ---: | ---: | ---: |
-| 1 | 0.373 | 3,708 |
-| 256 | 0.941 | 302,568 |
-| 512 | 1.476 | 356,181 |
-| 1024 | 2.572 | 393,901 |
+| 1 | 0.356 | 3,784 |
+| 256 | 0.918 | 303,143 |
+| 512 | 1.467 | 347,394 |
+| 1024 | 2.542 | 390,727 |
 
 ### Collaborations
 

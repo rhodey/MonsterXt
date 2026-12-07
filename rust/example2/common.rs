@@ -77,6 +77,16 @@ pub fn send_error(error: std::io::Error) -> Error {
     Error::new(Code::SendError, error.to_string())
 }
 
+pub fn proc_options() -> Result<monsterxt::proc::Options> {
+    let mut options = monsterxt::proc::Options::default();
+    if let Ok(value) = std::env::var("MONSTERXT_APPEND_TIMEOUT") {
+        options.protocol.append_timeout = value
+            .parse()
+            .map_err(|_| Error::new(Code::ArgumentIllegal, "invalid MONSTERXT_APPEND_TIMEOUT"))?;
+    }
+    Ok(options)
+}
+
 pub fn command() -> Bytes {
     Bytes::copy_from_slice(&1u64.to_le_bytes())
 }
