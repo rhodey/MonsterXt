@@ -6,12 +6,44 @@ use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 pub const INPUT_KIND_SENSOR: u32 = 1;
 pub const INPUT_KIND_COMMAND: u32 = 2;
 
+pub const AIRCRAFT_C172: u32 = 0;
+pub const AIRCRAFT_F14: u32 = 1;
+
 pub const MODE_LEVEL_HOLD: u32 = 0;
 pub const MODE_ORBIT: u32 = 1;
+pub const MODE_AILERON_ROLL: u32 = 2;
+pub const MODE_BARREL_ROLL: u32 = 3;
+pub const MODE_LOOP: u32 = 4;
+
+pub const PHASE_IDLE: u32 = 0;
+pub const PHASE_ENTRY: u32 = 1;
+pub const PHASE_EXEC: u32 = 2;
+pub const PHASE_RECOVER: u32 = 3;
 
 const SENSOR_INPUT_SIZE: usize = 124;
 const COMMAND_INPUT_SIZE: usize = 32;
 const CONTROL_OUTPUT_SIZE: usize = 32;
+
+pub fn mode_name(mode: u32) -> &'static str {
+    match mode {
+        MODE_LEVEL_HOLD => "LEVEL",
+        MODE_ORBIT => "ORBIT",
+        MODE_AILERON_ROLL => "ROLL",
+        MODE_BARREL_ROLL => "BARREL",
+        MODE_LOOP => "LOOP",
+        _ => "?",
+    }
+}
+
+pub fn phase_name(phase: u32) -> &'static str {
+    match phase {
+        PHASE_IDLE => "IDLE",
+        PHASE_ENTRY => "ENTRY",
+        PHASE_EXEC => "EXEC",
+        PHASE_RECOVER => "RECOV",
+        _ => "?",
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImuSample {
@@ -76,6 +108,7 @@ pub fn encode_sensor_input(dt_s: f32, samples: &[ImuSample]) -> [u8; SENSOR_INPU
 }
 
 pub fn encode_command_input(
+    aircraft: u32,
     mode: u32,
     mission_seq: u64,
     target_alt_ft: f32,
@@ -89,6 +122,7 @@ pub fn encode_command_input(
     buf[16..20].copy_from_slice(&target_alt_ft.to_le_bytes());
     buf[20..24].copy_from_slice(&target_ias_kt.to_le_bytes());
     buf[24..28].copy_from_slice(&param_deg.to_le_bytes());
+    buf[28..32].copy_from_slice(&aircraft.to_le_bytes());
     buf
 }
 
@@ -193,13 +227,21 @@ impl AutopilotWasm {
 
     pub fn send_command(
         &mut self,
+        aircraft: u32,
         mode: u32,
         mission_seq: u64,
         target_alt_ft: f32,
         target_ias_kt: f32,
         param_deg: f32,
     ) -> io::Result<ControlOutput> {
-        let bytes = encode_command_input(mode, mission_seq, target_alt_ft, target_ias_kt, param_deg);
+        let bytes = encode_command_input(
+            aircraft,
+            mode,
+            mission_seq,
+            target_alt_ft,
+            target_ias_kt,
+            param_deg,
+        );
         self.step_raw(&bytes)
     }
 
@@ -221,10 +263,9 @@ mod tests {
     #[test]
     fn stall_recovery_and_triplex_median_voting() {
         let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        ap.send_command(MODE_ORBIT, 1, 4000.0, 100.0, 20.0)
+        ap.send_command(AIRCRAFT_C172, MODE_ORBIT, 1, 4000.0, 100.0, 20.0)
             .expect("set orbit command");
 
-        // Low-airspeed stall protection should push nose down slightly and command full throttle.
         let low_speed = ImuSample {
             roll_deg: 0.0,
             pitch_deg: 2.0,
@@ -235,9 +276,12 @@ mod tests {
         };
         let out = ap.step_sensor(0.05, &[low_speed]).expect("step low speed");
         assert_eq!(out.throttle, 1.0);
-        assert!(out.pitch < 0.0, "expected nose-down pitch recovery, got {}", out.pitch);
+        assert!(
+            out.pitch < 0.0,
+            "expected nose-down pitch recovery, got {}",
+            out.pitch
+        );
 
-        // Normal cruise with 3 IMUs where IMU #2 has a wild +90 deg roll spike: median must ignore it.
         let good = ImuSample {
             roll_deg: 20.0,
             pitch_deg: 1.5,
@@ -259,5 +303,65 @@ mod tests {
             "triplex median should ignore single-IMU roll spike, got roll={}",
             out_clean.roll
         );
+    }
+
+    #[test]
+    fn f14_aerobatic_maneuvers_complete_and_return_to_orbit() {
+        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        ap.send_command(AIRCRAFT_F14, MODE_ORBIT, 1, 8000.0, 350.0, 25.0)
+            .expect("init f14 orbit");
+
+        // Trigger aileron roll and feed synthetic roll-rate response until completion.
+        ap.send_command(AIRCRAFT_F14, MODE_AILERON_ROLL, 2, 0.0, 0.0, 1.0)
+            .expect("command roll");
+        let entry = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: 8.0,
+            ias_kt: 350.0,
+            alt_ft: 8000.0,
+            ..Default::default()
+        };
+        let out = ap.step_sensor(0.05, &[entry]).expect("entry -> exec");
+        assert_eq!(out.phase, PHASE_EXEC);
+
+        let rolling = ImuSample {
+            roll_rate_dps: 140.0,
+            ..entry
+        };
+        let mut last = out;
+        for _ in 0..60 {
+            last = ap.step_sensor(0.05, &[rolling]).expect("roll exec");
+            if last.phase == PHASE_RECOVER {
+                break;
+            }
+        }
+        assert_eq!(last.phase, PHASE_RECOVER);
+
+        // Trigger vertical loop and verify body-rate pitch completion without gimbal issues.
+        ap.send_command(AIRCRAFT_F14, MODE_LOOP, 3, 0.0, 0.0, 1.0)
+            .expect("command loop");
+        let loop_entry = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: 2.0,
+            ias_kt: 360.0,
+            alt_ft: 8000.0,
+            ..Default::default()
+        };
+        let out = ap.step_sensor(0.05, &[loop_entry]).expect("loop entry");
+        assert_eq!(out.phase, PHASE_EXEC);
+        assert_eq!(out.throttle, 1.0);
+
+        let looping = ImuSample {
+            pitch_rate_dps: 22.0,
+            ..loop_entry
+        };
+        let mut last = out;
+        for _ in 0..350 {
+            last = ap.step_sensor(0.05, &[looping]).expect("loop exec");
+            if last.phase == PHASE_RECOVER {
+                break;
+            }
+        }
+        assert_eq!(last.phase, PHASE_RECOVER);
     }
 }

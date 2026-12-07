@@ -11,16 +11,25 @@
  *   uint8_t *output_buffer(void);
  *
  * Pure deterministic C11, fixed linear memory, zero heap allocation.
+ * Supports Cessna 172 (POC) and F-14 Tomcat (aerobatics).
  */
 
 #define INPUT_KIND_SENSOR  1u
 #define INPUT_KIND_COMMAND 2u
 
-#define MODE_LEVEL_HOLD  0u
-#define MODE_ORBIT       1u
+#define AIRCRAFT_C172 0u
+#define AIRCRAFT_F14  1u
+
+#define MODE_LEVEL_HOLD   0u
+#define MODE_ORBIT        1u
 #define MODE_AILERON_ROLL 2u
-#define MODE_BARREL_ROLL 3u
-#define MODE_LOOP        4u
+#define MODE_BARREL_ROLL  3u
+#define MODE_LOOP         4u
+
+#define PHASE_IDLE    0u
+#define PHASE_ENTRY   1u
+#define PHASE_EXEC    2u
+#define PHASE_RECOVER 3u
 
 #define MAX_SAMPLES 3u
 
@@ -49,9 +58,9 @@ struct command_input {
     uint32_t mode;
     uint64_t mission_seq;
     float target_alt_ft;   /* <= 0 keeps current target */
-    float target_ias_kt;   /* <= 0 keeps current target */
-    float param_deg;       /* heading (LEVEL_HOLD) or bank angle (ORBIT) */
-    float _pad;
+    float target_ias_kt;   /* <= 0 keeps aircraft default */
+    float param_deg;       /* heading (LEVEL), bank (ORBIT), or roll dir (+/-1) */
+    uint32_t aircraft;     /* AIRCRAFT_C172 or AIRCRAFT_F14 */
 };
 
 struct control_output {
@@ -66,7 +75,9 @@ struct control_output {
 
 struct ap_state {
     uint32_t initialized;
+    uint32_t aircraft;
     uint32_t mode;
+    uint32_t return_mode;
     uint32_t phase;
     uint64_t last_mission_seq;
 
@@ -75,13 +86,18 @@ struct ap_state {
     float target_hdg_deg;
     float orbit_bank_deg;
 
+    /* Aerobatic maneuver tracking (body-rate integration avoids gimbal lock) */
+    float maneuver_dir;      /* +1.0 right, -1.0 left */
+    float maneuver_accum;    /* integrated roll or pitch degrees */
+    float maneuver_timer;    /* seconds in current phase */
+    float entry_alt_ft;
+
     /* PID integrators (part of consensus-checked WASM linear memory) */
     float roll_rate_int;
     float pitch_rate_int;
     float vsi_int;
     float ias_int;
 
-    /* Last voted control output */
     struct control_output last_out;
 };
 
@@ -101,6 +117,10 @@ static float clampf(float x, float lo, float hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
+}
+
+static float fabsf_local(float x) {
+    return x < 0.0f ? -x : x;
 }
 
 static float wrap180(float deg) {
@@ -124,7 +144,6 @@ static struct imu_sample vote_samples(const struct sensor_input *in) {
         struct imu_sample out;
         out.roll_deg = median3(a->roll_deg, b->roll_deg, c->roll_deg);
         out.pitch_deg = median3(a->pitch_deg, b->pitch_deg, c->pitch_deg);
-        /* Wrap-safe heading median anchored on sample a */
         float db = wrap180(b->heading_deg - a->heading_deg);
         float dc = wrap180(c->heading_deg - a->heading_deg);
         float h = a->heading_deg + median3(0.0f, db, dc);
@@ -162,9 +181,13 @@ static struct imu_sample vote_samples(const struct sensor_input *in) {
 
 static void reset_state(void) {
     memset(&state, 0, sizeof(state));
+    state.aircraft = AIRCRAFT_C172;
     state.mode = MODE_ORBIT;
+    state.return_mode = MODE_ORBIT;
+    state.phase = PHASE_IDLE;
     state.target_ias_kt = 100.0f;
     state.orbit_bank_deg = 20.0f;
+    state.maneuver_dir = 1.0f;
     state.last_out.throttle = 0.75f;
     state.last_out.mode = state.mode;
 }
@@ -174,22 +197,271 @@ static void handle_command(const struct command_input *cmd) {
         return;
     }
     state.last_mission_seq = cmd->mission_seq;
-    state.mode = cmd->mode;
-    state.phase = 0u;
+    state.aircraft = (cmd->aircraft == AIRCRAFT_F14) ? AIRCRAFT_F14 : AIRCRAFT_C172;
+
     if (cmd->target_alt_ft > 0.0f) {
         state.target_alt_ft = cmd->target_alt_ft;
     }
     if (cmd->target_ias_kt > 0.0f) {
         state.target_ias_kt = cmd->target_ias_kt;
+    } else if (state.aircraft == AIRCRAFT_F14 && state.target_ias_kt < 200.0f) {
+        state.target_ias_kt = 350.0f;
     }
+
+    state.mode = cmd->mode;
+    state.maneuver_accum = 0.0f;
+    state.maneuver_timer = 0.0f;
+
     if (cmd->mode == MODE_LEVEL_HOLD) {
+        state.return_mode = MODE_LEVEL_HOLD;
+        state.phase = PHASE_IDLE;
         state.target_hdg_deg = cmd->param_deg;
-    } else if (cmd->mode == MODE_ORBIT && cmd->param_deg != 0.0f) {
-        state.orbit_bank_deg = clampf(cmd->param_deg, -35.0f, 35.0f);
+    } else if (cmd->mode == MODE_ORBIT) {
+        state.return_mode = MODE_ORBIT;
+        state.phase = PHASE_IDLE;
+        if (cmd->param_deg != 0.0f) {
+            float limit = (state.aircraft == AIRCRAFT_F14) ? 45.0f : 35.0f;
+            state.orbit_bank_deg = clampf(cmd->param_deg, -limit, limit);
+        } else if (state.aircraft == AIRCRAFT_F14) {
+            state.orbit_bank_deg = 25.0f;
+        }
+    } else {
+        /* Aerobatic maneuver: start in ENTRY phase and return to return_mode after */
+        state.phase = PHASE_ENTRY;
+        state.maneuver_dir = (cmd->param_deg < 0.0f) ? -1.0f : 1.0f;
+        state.roll_rate_int = 0.0f;
+        state.pitch_rate_int = 0.0f;
     }
+
     state.last_out.mode = state.mode;
     state.last_out.phase = state.phase;
     state.last_out.mission_seq = state.last_mission_seq;
+}
+
+/* Inner-loop body-rate controller with aircraft-specific dynamic-pressure scaling */
+static void rate_controller(
+    const struct imu_sample *s,
+    float dt,
+    float target_p,
+    float target_q,
+    float target_r,
+    float *out_roll,
+    float *out_pitch,
+    float *out_yaw
+) {
+    float kp_p, ki_p, kp_q, ki_q, kp_r;
+    float max_roll, max_pitch, max_yaw;
+
+    if (state.aircraft == AIRCRAFT_F14) {
+        float v = clampf(s->ias_kt, 180.0f, 520.0f);
+        float q_scale = clampf((350.0f / v) * (350.0f / v), 0.45f, 2.0f);
+        kp_p = 0.0045f * q_scale;
+        ki_p = 0.0012f * q_scale;
+        kp_q = 0.014f * q_scale;
+        ki_q = 0.005f * q_scale;
+        kp_r = 0.008f * q_scale;
+        max_roll = 0.85f;
+        max_pitch = 0.85f;
+        max_yaw = 0.35f;
+    } else {
+        kp_p = 0.014f;
+        ki_p = 0.004f;
+        kp_q = 0.025f;
+        ki_q = 0.012f;
+        kp_r = 0.012f;
+        max_roll = 0.70f;
+        max_pitch = 0.70f;
+        max_yaw = 0.35f;
+    }
+
+    float p_err = target_p - s->roll_rate_dps;
+    state.roll_rate_int = clampf(state.roll_rate_int + p_err * dt, -35.0f, 35.0f);
+    *out_roll = clampf(kp_p * p_err + ki_p * state.roll_rate_int, -max_roll, max_roll);
+
+    float q_err = target_q - s->pitch_rate_dps;
+    state.pitch_rate_int = clampf(state.pitch_rate_int + q_err * dt, -30.0f, 30.0f);
+    *out_pitch = clampf(kp_q * q_err + ki_q * state.pitch_rate_int, -max_pitch, max_pitch);
+
+    *out_yaw = clampf(kp_r * (target_r - s->yaw_rate_dps), -max_yaw, max_yaw);
+}
+
+static float coordinated_yaw_rate(const struct imu_sample *s) {
+    float tas_mps = clampf(s->ias_kt * 0.514444f, 25.0f, 350.0f);
+    float phi_rad = clampf(s->roll_deg, -50.0f, 50.0f) * (3.14159265f / 180.0f);
+    return clampf(
+        (9.80665f * tanf(phi_rad) / tas_mps) * (180.0f / 3.14159265f),
+        -15.0f,
+        15.0f
+    );
+}
+
+static float speed_throttle(const struct imu_sample *s, float dt, float target_ias) {
+    float is_f14 = (state.aircraft == AIRCRAFT_F14) ? 1.0f : 0.0f;
+    float base_thr = is_f14 > 0.5f ? 0.62f : 0.72f;
+    float kp = is_f14 > 0.5f ? 0.012f : 0.030f;
+    float ki = is_f14 > 0.5f ? 0.002f : 0.006f;
+    float stall_ias = is_f14 > 0.5f ? 175.0f : 65.0f;
+
+    float ias_err = target_ias - s->ias_kt;
+    state.ias_int = clampf(state.ias_int + ias_err * dt, -60.0f, 60.0f);
+    float thr = clampf(base_thr + kp * ias_err + ki * state.ias_int, 0.15f, 1.0f);
+    if (s->ias_kt < stall_ias) {
+        thr = 1.0f;
+    }
+    return thr;
+}
+
+static void fly_stabilized(
+    const struct imu_sample *s,
+    float dt,
+    float target_bank_deg,
+    float *out_roll,
+    float *out_pitch,
+    float *out_yaw,
+    float *out_thr
+) {
+    int is_f14 = (state.aircraft == AIRCRAFT_F14);
+    float stall_low = is_f14 ? 160.0f : 58.0f;
+    float stall_high = is_f14 ? 185.0f : 68.0f;
+    float max_vsi = is_f14 ? 2000.0f : 500.0f;
+    float trim_pitch = is_f14 ? 2.0f : 1.5f;
+    float vsi_kp = is_f14 ? 0.0045f : 0.008f;
+    float vsi_ki = is_f14 ? 0.0012f : 0.002f;
+    float max_p = is_f14 ? 65.0f : 45.0f;
+    float max_q = is_f14 ? 25.0f : 20.0f;
+
+    if (s->ias_kt < stall_high) {
+        target_bank_deg = 0.0f;
+    }
+
+    float roll_err = target_bank_deg - s->roll_deg;
+    float target_p = clampf(1.5f * roll_err, -max_p, max_p);
+
+    float target_pitch_deg;
+    if (s->ias_kt < stall_low) {
+        target_pitch_deg = -4.0f;
+        state.vsi_int = 0.0f;
+    } else if (s->ias_kt < stall_high) {
+        target_pitch_deg = 0.0f;
+        state.vsi_int *= 0.95f;
+    } else {
+        float alt_err = state.target_alt_ft - s->alt_ft;
+        float target_vsi = clampf(alt_err * 2.0f, -max_vsi, max_vsi);
+        float vsi_err = target_vsi - s->vsi_fpm;
+        state.vsi_int = clampf(state.vsi_int + vsi_err * dt, -400.0f, 400.0f);
+
+        float bank_rad = clampf(s->roll_deg, -50.0f, 50.0f) * (3.14159265f / 180.0f);
+        float bank_ff = (is_f14 ? 3.5f : 2.0f) * (1.0f / cosf(bank_rad) - 1.0f);
+        target_pitch_deg = clampf(
+            trim_pitch + vsi_kp * vsi_err + vsi_ki * state.vsi_int + bank_ff,
+            -12.0f,
+            15.0f
+        );
+    }
+
+    float pitch_err = target_pitch_deg - s->pitch_deg;
+    float target_q = clampf(1.5f * pitch_err, -max_q, max_q);
+    float target_r = coordinated_yaw_rate(s);
+
+    rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
+    *out_thr = speed_throttle(s, dt, state.target_ias_kt);
+}
+
+static void fly_aerobatic(
+    const struct imu_sample *s,
+    float dt,
+    float *out_roll,
+    float *out_pitch,
+    float *out_yaw,
+    float *out_thr
+) {
+    state.maneuver_timer += dt;
+
+    if (state.phase == PHASE_ENTRY) {
+        /* Level wings, set entry pitch & energy before executing maneuver */
+        float entry_pitch = (state.mode == MODE_LOOP) ? 2.0f : 10.0f;
+        float entry_thr = (state.mode == MODE_LOOP) ? 1.0f : 0.92f;
+        float min_ias = (state.aircraft == AIRCRAFT_F14)
+            ? ((state.mode == MODE_LOOP) ? 340.0f : 280.0f)
+            : 95.0f;
+
+        /* Safety altitude floor before starting a loop */
+        if (state.mode == MODE_LOOP && s->alt_ft < 3500.0f) {
+            entry_pitch = 10.0f;
+        }
+
+        float target_p = clampf(2.0f * (0.0f - s->roll_deg), -60.0f, 60.0f);
+        float target_q = clampf(1.8f * (entry_pitch - s->pitch_deg), -20.0f, 20.0f);
+        rate_controller(s, dt, target_p, target_q, 0.0f, out_roll, out_pitch, out_yaw);
+        *out_thr = entry_thr;
+
+        int wings_level = fabsf_local(s->roll_deg) < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f;
+        int pitch_ok = (state.mode == MODE_LOOP)
+            ? (s->pitch_deg > -5.0f && s->alt_ft >= 3200.0f)
+            : (s->pitch_deg >= 6.0f);
+        int speed_ok = s->ias_kt >= min_ias;
+
+        if ((wings_level && pitch_ok && speed_ok) || state.maneuver_timer > 5.0f) {
+            state.phase = PHASE_EXEC;
+            state.maneuver_accum = 0.0f;
+            state.maneuver_timer = 0.0f;
+            state.entry_alt_ft = s->alt_ft;
+            state.roll_rate_int = 0.0f;
+            state.pitch_rate_int = 0.0f;
+        }
+        return;
+    }
+
+    if (state.phase == PHASE_EXEC) {
+        float target_p = 0.0f;
+        float target_q = 0.0f;
+        float target_r = 0.0f;
+        float thr = 0.95f;
+        float done_deg = 335.0f;
+
+        if (state.mode == MODE_AILERON_ROLL) {
+            target_p = state.maneuver_dir * ((state.aircraft == AIRCRAFT_F14) ? 140.0f : 70.0f);
+            target_q = 0.0f;
+            thr = 0.92f;
+            state.maneuver_accum += fabsf_local(s->roll_rate_dps) * dt;
+            done_deg = 335.0f;
+        } else if (state.mode == MODE_BARREL_ROLL) {
+            /* Coordinated helical roll + positive pitch keeps positive G around the corkscrew */
+            target_p = state.maneuver_dir * ((state.aircraft == AIRCRAFT_F14) ? 65.0f : 40.0f);
+            target_q = (state.aircraft == AIRCRAFT_F14) ? 14.0f : 10.0f;
+            thr = 0.95f;
+            state.maneuver_accum += fabsf_local(s->roll_rate_dps) * dt;
+            done_deg = 335.0f;
+        } else {
+            /* MODE_LOOP: body-rate pull-up straight over the top with zero gimbal-lock issues */
+            target_p = 0.0f;
+            target_q = (state.aircraft == AIRCRAFT_F14) ? 22.0f : 15.0f;
+            thr = (state.maneuver_accum < 200.0f) ? 1.0f : 0.45f;
+            state.maneuver_accum += s->pitch_rate_dps * dt;
+            done_deg = 340.0f;
+        }
+
+        rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
+        *out_thr = thr;
+
+        float max_time = (state.mode == MODE_LOOP) ? 28.0f : 12.0f;
+        if (state.maneuver_accum >= done_deg || state.maneuver_timer > max_time) {
+            state.phase = PHASE_RECOVER;
+            state.maneuver_timer = 0.0f;
+            state.vsi_int = 0.0f;
+        }
+        return;
+    }
+
+    /* PHASE_RECOVER: level wings & smoothly return to return_mode */
+    fly_stabilized(s, dt, 0.0f, out_roll, out_pitch, out_yaw, out_thr);
+    if ((fabsf_local(s->roll_deg) < 10.0f && fabsf_local(s->pitch_deg) < 12.0f
+         && state.maneuver_timer > 1.5f)
+        || state.maneuver_timer > 5.0f) {
+        state.mode = state.return_mode;
+        state.phase = PHASE_IDLE;
+        state.maneuver_timer = 0.0f;
+    }
 }
 
 static void handle_sensor(const struct sensor_input *in) {
@@ -202,85 +474,33 @@ static void handle_sensor(const struct sensor_input *in) {
     if (!state.initialized) {
         state.initialized = 1u;
         if (state.target_alt_ft <= 0.0f) {
-            state.target_alt_ft = clampf(s.alt_ft, 1500.0f, 15000.0f);
+            float min_alt = (state.aircraft == AIRCRAFT_F14) ? 3500.0f : 1500.0f;
+            state.target_alt_ft = clampf(s.alt_ft, min_alt, 35000.0f);
         }
         if (state.mode == MODE_LEVEL_HOLD && state.target_hdg_deg == 0.0f) {
             state.target_hdg_deg = s.heading_deg;
         }
     }
 
-    /* 1. Lateral target bank angle */
-    float target_bank_deg = 0.0f;
+    float roll = 0.0f;
+    float pitch = 0.0f;
+    float yaw = 0.0f;
+    float throttle = 0.75f;
+
     if (state.mode == MODE_ORBIT) {
-        /* Keep wings level while recovering from near-stall speed */
-        if (s.ias_kt < 65.0f) {
-            target_bank_deg = 0.0f;
-        } else {
-            target_bank_deg = state.orbit_bank_deg;
-        }
-    } else {
+        fly_stabilized(&s, dt, state.orbit_bank_deg, &roll, &pitch, &yaw, &throttle);
+    } else if (state.mode == MODE_LEVEL_HOLD) {
         float hdg_err = wrap180(state.target_hdg_deg - s.heading_deg);
-        target_bank_deg = clampf(1.2f * hdg_err, -25.0f, 25.0f);
-        if (s.ias_kt < 65.0f) {
-            target_bank_deg = 0.0f;
-        }
-    }
-
-    /* 2. Roll attitude -> roll rate -> aileron */
-    float roll_err = target_bank_deg - s.roll_deg;
-    float target_p = clampf(1.5f * roll_err, -45.0f, 45.0f);
-    float p_err = target_p - s.roll_rate_dps;
-    state.roll_rate_int = clampf(state.roll_rate_int + p_err * dt, -30.0f, 30.0f);
-    float aileron = clampf(0.014f * p_err + 0.004f * state.roll_rate_int, -0.7f, 0.7f);
-
-    /* 3. Altitude -> vertical speed -> pitch angle -> pitch rate -> elevator */
-    float target_pitch_deg;
-    if (s.ias_kt < 58.0f) {
-        /* Stall protection: lower nose to regain flying airspeed */
-        target_pitch_deg = -4.0f;
-        state.vsi_int = 0.0f;
-    } else if (s.ias_kt < 68.0f) {
-        /* Transition band: gentle nose level while accelerating */
-        target_pitch_deg = 0.0f;
-        state.vsi_int *= 0.95f;
+        float max_b = (state.aircraft == AIRCRAFT_F14) ? 35.0f : 25.0f;
+        float bank = clampf(1.2f * hdg_err, -max_b, max_b);
+        fly_stabilized(&s, dt, bank, &roll, &pitch, &yaw, &throttle);
     } else {
-        float alt_err = state.target_alt_ft - s.alt_ft;
-        float target_vsi = clampf(alt_err * 2.0f, -500.0f, 500.0f);
-        float vsi_err = target_vsi - s.vsi_fpm;
-        state.vsi_int = clampf(state.vsi_int + vsi_err * dt, -400.0f, 400.0f);
-
-        float bank_rad = clampf(s.roll_deg, -45.0f, 45.0f) * (3.14159265f / 180.0f);
-        float bank_ff = 2.0f * (1.0f / cosf(bank_rad) - 1.0f);
-        target_pitch_deg = clampf(
-            1.5f + 0.008f * vsi_err + 0.002f * state.vsi_int + bank_ff,
-            -10.0f,
-            12.0f
-        );
+        fly_aerobatic(&s, dt, &roll, &pitch, &yaw, &throttle);
     }
 
-    float pitch_err = target_pitch_deg - s.pitch_deg;
-    float target_q = clampf(1.5f * pitch_err, -20.0f, 20.0f);
-    float q_err = target_q - s.pitch_rate_dps;
-    state.pitch_rate_int = clampf(state.pitch_rate_int + q_err * dt, -25.0f, 25.0f);
-    float elevator = clampf(0.025f * q_err + 0.012f * state.pitch_rate_int, -0.7f, 0.7f);
-
-    /* 4. Turn coordinator + yaw damper */
-    float tas_mps = clampf(s.ias_kt * 0.514444f, 25.0f, 350.0f);
-    float phi_rad = clampf(s.roll_deg, -45.0f, 45.0f) * (3.14159265f / 180.0f);
-    float target_r = clampf((9.80665f * tanf(phi_rad) / tas_mps) * (180.0f / 3.14159265f), -15.0f, 15.0f);
-    float rudder = clampf(0.012f * (target_r - s.yaw_rate_dps), -0.35f, 0.35f);
-
-    /* 5. Airspeed -> throttle */
-    float ias_err = state.target_ias_kt - s.ias_kt;
-    state.ias_int = clampf(state.ias_int + ias_err * dt, -40.0f, 50.0f);
-    float throttle = clampf(0.72f + 0.03f * ias_err + 0.006f * state.ias_int, 0.20f, 1.0f);
-    if (s.ias_kt < 65.0f) {
-        throttle = 1.0f;
-    }
-
-    state.last_out.roll = aileron;
-    state.last_out.pitch = elevator;
-    state.last_out.yaw = rudder;
+    state.last_out.roll = roll;
+    state.last_out.pitch = pitch;
+    state.last_out.yaw = yaw;
     state.last_out.throttle = throttle;
     state.last_out.mode = state.mode;
     state.last_out.phase = state.phase;
