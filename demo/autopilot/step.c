@@ -296,11 +296,17 @@ static float coordinated_yaw_rate(const struct imu_sample *s) {
 }
 
 static float speed_throttle(const struct imu_sample *s, float dt, float target_ias) {
-    float is_f14 = (state.aircraft == AIRCRAFT_F14) ? 1.0f : 0.0f;
-    float base_thr = is_f14 > 0.5f ? 0.62f : 0.72f;
-    float kp = is_f14 > 0.5f ? 0.012f : 0.030f;
-    float ki = is_f14 > 0.5f ? 0.002f : 0.006f;
-    float stall_ias = is_f14 > 0.5f ? 175.0f : 65.0f;
+    int is_f14 = (state.aircraft == AIRCRAFT_F14);
+    float base_thr = is_f14 ? 0.62f : 0.72f;
+    float kp = is_f14 ? 0.012f : 0.030f;
+    float ki = is_f14 ? 0.002f : 0.006f;
+    float stall_ias = is_f14 ? 175.0f : 65.0f;
+    float overspeed_ias = is_f14 ? 450.0f : 140.0f;
+
+    if (s->ias_kt > overspeed_ias) {
+        state.ias_int = 0.0f;
+        return 0.15f;
+    }
 
     float ias_err = target_ias - s->ias_kt;
     state.ias_int = clampf(state.ias_int + ias_err * dt, -60.0f, 60.0f);
@@ -375,12 +381,21 @@ static void fly_aerobatic(
     float *out_yaw,
     float *out_thr
 ) {
+    float overspeed_ias = (state.aircraft == AIRCRAFT_F14) ? 450.0f : 140.0f;
     state.maneuver_timer += dt;
+
+    /* Overspeed safety: abort any active stunt and recover to level/orbit */
+    if (s->ias_kt > overspeed_ias && state.phase != PHASE_RECOVER) {
+        state.phase = PHASE_RECOVER;
+        state.maneuver_timer = 0.0f;
+        state.vsi_int = 0.0f;
+    }
 
     if (state.phase == PHASE_ENTRY) {
         /* Level wings, set entry pitch & energy before executing maneuver */
         float entry_pitch = (state.mode == MODE_LOOP) ? 2.0f : 10.0f;
-        float entry_thr = (state.mode == MODE_LOOP) ? 1.0f : 0.92f;
+        float entry_thr = (s->pitch_deg < -12.0f) ? 0.30f
+            : ((state.mode == MODE_LOOP) ? 1.0f : 0.92f);
         float min_ias = (state.aircraft == AIRCRAFT_F14)
             ? ((state.mode == MODE_LOOP) ? 340.0f : 280.0f)
             : 95.0f;
@@ -401,13 +416,18 @@ static void fly_aerobatic(
             : (s->pitch_deg >= 6.0f);
         int speed_ok = s->ias_kt >= min_ias;
 
-        if ((wings_level && pitch_ok && speed_ok) || state.maneuver_timer > 5.0f) {
+        if (wings_level && pitch_ok && speed_ok) {
             state.phase = PHASE_EXEC;
             state.maneuver_accum = 0.0f;
             state.maneuver_timer = 0.0f;
             state.entry_alt_ft = s->alt_ft;
             state.roll_rate_int = 0.0f;
             state.pitch_rate_int = 0.0f;
+        } else if (state.maneuver_timer > 6.0f) {
+            /* Never force a stunt from an unstabilized attitude; abort safely back to orbit */
+            state.mode = state.return_mode;
+            state.phase = PHASE_IDLE;
+            state.maneuver_timer = 0.0f;
         }
         return;
     }

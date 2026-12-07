@@ -9,7 +9,7 @@ use monsterxt_demo_bridge::{
 };
 use std::collections::BTreeMap;
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -56,6 +56,7 @@ fn usage() -> ! {
            --bank DEG              Orbit bank angle in degrees (default 20 c172, 25 f14)\n\
            --hdg DEG               Target heading in degrees for --mode level (default 0 = hold current)\n\
            --chaos                 Enable automated live fault injection in --cluster mode\n\
+           --strict-timeouts       Use tight Pi defaults (100ms election) instead of laptop timeouts\n\
            --external-nodes        Connect to already-running xt-node instances instead of spawning locally"
     );
     std::process::exit(2);
@@ -75,7 +76,7 @@ fn node_sim_addr(id: &str) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-fn spawn_xt_node(id: &str, wasm_path: &Path) -> io::Result<Child> {
+fn spawn_xt_node(id: &str, wasm_path: &Path, laptop_timeouts: bool) -> io::Result<Child> {
     let exe = env::current_exe()?;
     let bin_dir = exe
         .parent()
@@ -88,23 +89,26 @@ fn spawn_xt_node(id: &str, wasm_path: &Path) -> io::Result<Child> {
         ));
     }
     let sim_bind = node_sim_addr(id).to_string();
-    Command::new(xt_node)
-        .args([
-            "--id",
-            id,
-            "--wasm",
-            &wasm_path.to_string_lossy(),
-            "--peers",
-            DEFAULT_PEERS,
-            "--sim-bind",
-            &sim_bind,
-            "--sim-addr",
-            BRIDGE_UDP_BIND,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
+    let mut cmd = Command::new(xt_node);
+    cmd.args([
+        "--id",
+        id,
+        "--wasm",
+        &wasm_path.to_string_lossy(),
+        "--peers",
+        DEFAULT_PEERS,
+        "--sim-bind",
+        &sim_bind,
+        "--sim-addr",
+        BRIDGE_UDP_BIND,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::inherit())
+    .stderr(Stdio::inherit());
+    if laptop_timeouts {
+        cmd.env("MONSTERXT_LAPTOP_TIMEOUTS", "1");
+    }
+    cmd.spawn()
 }
 
 fn stop_child(mut child: Child) {
@@ -160,6 +164,7 @@ fn run_cluster_mode(
     bank: f32,
     hdg_deg: f32,
     chaos: bool,
+    laptop_timeouts: bool,
     external_nodes: bool,
 ) -> io::Result<()> {
     let sim_sock = UdpSocket::bind(BRIDGE_UDP_BIND)?;
@@ -167,9 +172,12 @@ fn run_cluster_mode(
 
     let mut children: BTreeMap<String, Child> = BTreeMap::new();
     if !external_nodes {
-        println!("Launching 3 local MonsterXt nodes (1, 2, 3)...");
+        println!(
+            "Launching 3 local MonsterXt nodes (1, 2, 3, timeouts={})...",
+            if laptop_timeouts { "laptop" } else { "strict" }
+        );
         for id in NODE_IDS {
-            children.insert(id.to_string(), spawn_xt_node(id, wasm_path)?);
+            children.insert(id.to_string(), spawn_xt_node(id, wasm_path, laptop_timeouts)?);
         }
     }
 
@@ -189,7 +197,7 @@ fn run_cluster_mode(
         param_deg: base_param,
     };
 
-    let initial_maneuver_cmd = if initial_mode != MODE_ORBIT && initial_mode != MODE_LEVEL_HOLD {
+    let mut initial_maneuver_cmd = if initial_mode != MODE_ORBIT && initial_mode != MODE_LEVEL_HOLD {
         mission_seq += 1;
         Some(SimToNode::Command {
             aircraft,
@@ -236,8 +244,10 @@ fn run_cluster_mode(
     let mut controls_applied: u64 = 0;
     let mut active_leader: Option<String> = None;
     let mut active_run: Option<String> = None;
+    let mut active_followers: Vec<String> = Vec::new();
     let mut last_control: Option<(String, i64, u64, u32, ControlOutput)> = None;
-    let mut active_cmd = initial_maneuver_cmd.clone();
+    let mut last_control_at: Option<Instant> = None;
+    let mut neutral_sent = false;
 
     // Chaos Director state
     let mut next_chaos_at: Option<Instant> = None;
@@ -250,13 +260,10 @@ fn run_cluster_mode(
     while !STOP.load(Ordering::Relaxed) && total.is_none_or(|limit| start.elapsed() < limit) {
         let now = Instant::now();
 
-        // Periodically rebroadcast base/active RF commands so restarted/newly elected leaders stay synced.
+        // Periodically rebroadcast base RF command so newly elected leaders stay synced to safe orbit/level.
         if now.duration_since(last_cmd_broadcast) >= Duration::from_secs(2) {
             last_cmd_broadcast = now;
             broadcast_to_nodes(&sim_sock, &base_cmd);
-            if let Some(cmd) = &active_cmd {
-                broadcast_to_nodes(&sim_sock, cmd);
-            }
         }
 
         // Respawn any killed local node when its outage window ends.
@@ -269,7 +276,8 @@ fn run_cluster_mode(
                 println!(
                     "\n[CHAOS] >>> RESTARTING node {id} (watch automatic online repair!) <<<\n"
                 );
-                if let Ok(child) = spawn_xt_node(&id, wasm_path) {
+                let _ = io::stdout().flush();
+                if let Ok(child) = spawn_xt_node(&id, wasm_path, laptop_timeouts) {
                     children.insert(id, child);
                 }
             }
@@ -280,6 +288,7 @@ fn run_cluster_mode(
             && now >= until
         {
             println!("\n[CHAOS] >>> IMU sensor on node {id} restored to normal <<<\n");
+            let _ = io::stdout().flush();
             corrupt_imu_node = None;
         }
 
@@ -300,6 +309,8 @@ fn run_cluster_mode(
                     controls_applied += 1;
                     active_leader = Some(from.clone());
                     active_run = Some(run);
+                    last_control_at = Some(now);
+                    neutral_sent = false;
                     if !state.paused {
                         xp.set_yoke(output.roll, output.pitch, output.yaw)?;
                         xp.set_throttle(output.throttle)?;
@@ -318,9 +329,12 @@ fn run_cluster_mode(
                     if node_state == "leader" {
                         let changed = active_leader.as_deref() != Some(from.as_str())
                             || active_run != run;
+                        let followers_changed = active_followers != followers;
                         active_leader = Some(from.clone());
                         active_run = run.clone();
+                        active_followers = followers.clone();
                         if changed {
+                            show_idle_since = None;
                             println!(
                                 "[CLUSTER] NEW LEADER node={} run={} followers={:?} clock={}",
                                 from,
@@ -328,10 +342,17 @@ fn run_cluster_mode(
                                 followers,
                                 if clock_ready { "ready" } else { "syncing" }
                             );
+                            let _ = io::stdout().flush();
                             broadcast_to_nodes(&sim_sock, &base_cmd);
-                            if let Some(cmd) = &active_cmd {
-                                broadcast_to_nodes(&sim_sock, cmd);
+                            if let Some(cmd) = initial_maneuver_cmd.take() {
+                                broadcast_to_nodes(&sim_sock, &cmd);
                             }
+                        } else if followers_changed {
+                            println!(
+                                "[CLUSTER] FOLLOWERS leader={} followers={:?}",
+                                from, followers
+                            );
+                            let _ = io::stdout().flush();
                         }
                     } else if let Some(l) = leader
                         && active_leader.is_none()
@@ -346,14 +367,36 @@ fn run_cluster_mode(
                     agree,
                     disagree,
                 } => {
+                    let tag = if !disagree.is_empty() {
+                        "DISAGREEMENT"
+                    } else if agree.len() < 3 {
+                        "QUORUM 2/3"
+                    } else {
+                        "QUORUM 3/3 RESTORED"
+                    };
                     println!(
-                        "\n[CLUSTER] *** SYNC ALERT (via node {from}) seq={cmd_seq} quorum={quorum} agree={agree:?} DISAGREE={disagree:?} ***\n"
+                        "\n[CLUSTER] *** SYNC {tag} (via node {from}) seq={cmd_seq} quorum={quorum} agree={agree:?} disagree={disagree:?} ***\n"
                     );
+                    let _ = io::stdout().flush();
                 }
                 NodeToSim::Fault { from, kind, detail } => {
                     println!("[CLUSTER] FAULT node={from} kind={kind}: {detail}");
+                    let _ = io::stdout().flush();
                 }
             }
+        }
+
+        // If no fresh cluster Control packet has arrived for >500ms while flying, center stick safely
+        // instead of holding a stale aerobatic deflection during leader election.
+        let control_fresh = last_control_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500));
+        if !state.paused && !control_fresh && last_control_at.is_some() && !neutral_sent {
+            neutral_sent = true;
+            active_leader = None;
+            let _ = xp.set_yoke(0.0, 0.0, 0.0);
+            let _ = xp.set_throttle(0.60);
+            println!("[CLUSTER] NO FRESH CONTROL (>500ms) — centering stick while cluster elects");
+            let _ = io::stdout().flush();
         }
 
         // Receive one X-Plane telemetry frame and fan out 3 independent IMU streams to the 3 Xt nodes.
@@ -392,8 +435,11 @@ fn run_cluster_mode(
                     send_to_node(&sim_sock, id, &SimToNode::Imu { tick, dt_s, sample });
                 }
 
-                // Airshow maneuver scheduler over multi-drop RF.
-                if show && let Some((_, _, _, _, out)) = &last_control {
+                // Airshow maneuver scheduler over multi-drop RF (only when cluster control is fresh).
+                if show
+                    && control_fresh
+                    && let Some((_, _, _, _, out)) = &last_control
+                {
                     if out.phase == PHASE_IDLE {
                         let idle_start = *show_idle_since.get_or_insert(now);
                         if now.duration_since(idle_start) >= Duration::from_secs(6) {
@@ -411,6 +457,7 @@ fn run_cluster_mode(
                                 mode_name(next_mode),
                                 dir
                             );
+                            let _ = io::stdout().flush();
                             let cmd = SimToNode::Command {
                                 aircraft,
                                 mode: next_mode,
@@ -420,7 +467,6 @@ fn run_cluster_mode(
                                 param_deg: dir,
                             };
                             broadcast_to_nodes(&sim_sock, &cmd);
-                            active_cmd = Some(cmd);
                             show_idle_since = None;
                         }
                     } else {
@@ -428,8 +474,15 @@ fn run_cluster_mode(
                     }
                 }
 
-                // Chaos Director fault rotation (runs every 14s once flying on an elected leader).
-                if chaos && active_leader.is_some() && respawn_node.is_none() {
+                // Chaos Director fault rotation: only inject when all 3 nodes are healthy in quorum.
+                let cluster_healthy = control_fresh
+                    && active_leader.is_some()
+                    && respawn_node.is_none()
+                    && corrupt_imu_node.is_none()
+                    && last_control
+                        .as_ref()
+                        .is_some_and(|(_, _, _, scount, _)| *scount == 3);
+                if chaos && cluster_healthy {
                     let scheduled = *next_chaos_at.get_or_insert(now + Duration::from_secs(10));
                     if now >= scheduled {
                         let fault = chaos_step % 4;
@@ -478,12 +531,15 @@ fn run_cluster_mode(
                             }
                             _ => {}
                         }
+                        let _ = io::stdout().flush();
                     }
                 }
 
                 if last_print.elapsed() >= Duration::from_millis(300) {
                     last_print = now;
-                    if let Some((ref ldr, seq, lat_us, scount, out)) = last_control {
+                    if control_fresh
+                        && let Some((ref ldr, seq, lat_us, scount, out)) = last_control
+                    {
                         println!(
                             "L={} seq={:<5} imu={}/3 xt={:4.1}ms {:6}/{:5} | roll={:+6.1}° pitch={:+6.1}° IAS={:5.1}kt ALT={:6.0}ft | cmd=({:+.2},{:+.2},{:+.2}) thr={:.2}",
                             ldr,
@@ -503,12 +559,14 @@ fn run_cluster_mode(
                         );
                     } else {
                         println!(
-                            "LIVE (awaiting cluster leader...) pkt={} IAS={:5.1}kt ALT={:6.0}ft",
-                            packets,
+                            "NO LEADER (neutral stick) | roll={:+6.1}° pitch={:+6.1}° IAS={:5.1}kt ALT={:6.0}ft",
+                            state.roll_deg,
+                            state.pitch_deg,
                             state.ias_kt,
-                            state.alt_ft()
+                            state.alt_ft(),
                         );
                     }
+                    let _ = io::stdout().flush();
                 }
             }
             Ok(_) => {}
@@ -545,6 +603,7 @@ fn main() -> io::Result<()> {
     let mut fly = false;
     let mut cluster = false;
     let mut chaos = false;
+    let mut laptop_timeouts = true;
     let mut external_nodes = false;
     let mut wasm_path = default_wasm_path();
     let mut aircraft = AIRCRAFT_C172;
@@ -577,6 +636,7 @@ fn main() -> io::Result<()> {
             "--fly" => fly = true,
             "--cluster" => cluster = true,
             "--chaos" => chaos = true,
+            "--strict-timeouts" => laptop_timeouts = false,
             "--external-nodes" => external_nodes = true,
             "--wasm" => wasm_path = PathBuf::from(args.next().unwrap_or_else(|| usage())),
             "--aircraft" => match args.next().as_deref() {
@@ -668,6 +728,7 @@ fn main() -> io::Result<()> {
             bank,
             hdg_deg,
             chaos,
+            laptop_timeouts,
             external_nodes,
         );
     }

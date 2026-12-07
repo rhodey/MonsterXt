@@ -159,13 +159,35 @@ impl Guest for FaultableGuest {
     }
 }
 
+fn laptop_timeouts_enabled() -> bool {
+    env::var_os("MONSTERXT_LAPTOP_TIMEOUTS").is_some()
+}
+
+fn proc_options() -> monsterxt::proc::Options {
+    let mut opts = monsterxt::proc::Options::default();
+    if laptop_timeouts_enabled() {
+        opts.protocol.election_timeout = 400;
+        opts.protocol.append_timeout = 500;
+        opts.local_timeout = Duration::from_millis(800);
+    }
+    opts
+}
+
+fn gate_options() -> GateOptions {
+    let mut opts = GateOptions::default();
+    if laptop_timeouts_enabled() {
+        opts.local_timeout = Duration::from_millis(800);
+    }
+    opts
+}
+
 async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     let parent = parent_lifetime(&args)?;
     let mut ipc = child_endpoint(&args, &args.role)?;
     let sender = ipc.sender();
     let local_send: SendFrame = Box::new(move |_, frame| sender.send(frame).map_err(send_error));
     let nodes = NODES.iter().map(|id| (*id).to_owned()).collect();
-    let mut proc = Proc::new(role, &args.id, nodes, local_send, Default::default())?;
+    let mut proc = Proc::new(role, &args.id, nodes, local_send, proc_options())?;
 
     let id = args.id.clone();
     let role_name = args.role.clone();
@@ -380,7 +402,7 @@ async fn setup_attempt(
             s.send(frame).map_err(send_error)
         });
         let nodes = NODES.iter().map(|n| (*n).to_owned()).collect();
-        let (gate, mut driver) = Gate::new(&id, nodes, send, local_send, GateOptions::default())?;
+        let (gate, mut driver) = Gate::new(&id, nodes, send, local_send, gate_options())?;
         let diag_id = id.clone();
         driver
             .diagnostics()
@@ -823,10 +845,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 continue;
             };
 
-            // On a fresh run (e.g., after leader election), re-apply base orbit/level config first.
+            // On a fresh run (e.g., after leader election), re-apply ONLY base orbit/level config
+            // so the aircraft stabilizes cleanly before accepting any new aerobatic stunt.
             if last_applied_run.as_deref() != Some(active_run.as_str()) {
                 last_applied_run = Some(active_run.clone());
                 last_applied_seq = 0;
+                *loop_latest_cmd.borrow_mut() = None;
                 let base = loop_base_cmd.borrow().clone();
                 if let Some(base) = base {
                     let bytes = encode_command_input(
