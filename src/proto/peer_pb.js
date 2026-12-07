@@ -8,7 +8,7 @@ import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
  * Describes the file peer.proto.
  */
 export const file_peer = /*@__PURE__*/
-  fileDesc("CgpwZWVyLnByb3RvEgltb25zdGVyeHQi+QkKBFBlZXISCgoCdG8YASABKAkSDAoEZnJvbRgCIAEoCRILCgNjaWQYAyABKAwSFAoMbWVtYmVyX25vbmNlGAQgASgMEhUKCHRvX25vbmNlGAUgASgMSAGIAQESEAoDcnVuGAYgASgMSAKIAQESIwoGYXBwZW5kGAcgASgLMhEubW9uc3Rlcnh0LkFwcGVuZEgAEioKCmFwcGVuZF9hY2sYCCABKAsyFC5tb25zdGVyeHQuQXBwZW5kQWNrSAASNAoPbW9uc3Rlcl9vdXRjb21lGAkgASgLMhkubW9uc3Rlcnh0Lk1vbnN0ZXJPdXRjb21lSAASJAoHZndkX2NtZBgKIAEoCzIRLm1vbnN0ZXJ4dC5Gd2RDbWRIABIkCgdjbWRfYWNrGAsgASgLMhEubW9uc3Rlcnh0LkNtZEFja0gAEi4KDHZvdGVfcmVxdWVzdBgMIAEoCzIWLm1vbnN0ZXJ4dC5Wb3RlUmVxdWVzdEgAEh8KBHZvdGUYDSABKAsyDy5tb25zdGVyeHQuVm90ZUgAEiQKA2VychgOIAEoCzIVLm1vbnN0ZXJ4dC5FcnJvclJlcGx5SAASQwoXbW9uc3Rlcl9vdXRjb21lX3JlcXVlc3QYDyABKAsyIC5tb25zdGVyeHQuTW9uc3Rlck91dGNvbWVSZXF1ZXN0SAASLgoMbW9uc3Rlcl90cmFwGBAgASgLMhYubW9uc3Rlcnh0Lk1vbnN0ZXJUcmFwSAASMAoNbm9uY2VfcmVxdWVzdBgRIAEoCzIXLm1vbnN0ZXJ4dC5Ob25jZVJlcXVlc3RIABIhCgVub25jZRgSIAEoCzIQLm1vbnN0ZXJ4dC5Ob25jZUgAEh0KA2FjaxgTIAEoCzIOLm1vbnN0ZXJ4dC5BY2tIABIyCg5yZXBhaXJfcmVxdWVzdBgUIAEoCzIYLm1vbnN0ZXJ4dC5SZXBhaXJSZXF1ZXN0SAASMAoNcmVwYWlyX3N0YXR1cxgVIAEoCzIXLm1vbnN0ZXJ4dC5SZXBhaXJTdGF0dXNIABIwCg1yZXBhaXJfcmVwb3J0GBYgASgLMhcubW9uc3Rlcnh0LlJlcGFpclJlcG9ydEgAEiwKC3JlcGFpcl9yZWFkGBcgASgLMhUubW9uc3Rlcnh0LlJlcGFpclJlYWRIABI2ChByZXBhaXJfaW5zdGFsbGVkGBggASgLMhoubW9uc3Rlcnh0LlJlcGFpckluc3RhbGxlZEgAEjAKDXJlcGFpcl9jYW5jZWwYGSABKAsyFy5tb25zdGVyeHQuUmVwYWlyQ2FuY2VsSAASPQoUcmVwYWlyX2ludmVudG9yeV9hY2sYGiABKAsyHS5tb25zdGVyeHQuUmVwYWlySW52ZW50b3J5QWNrSAASNQoQcmVwYWlyX3BhZ2VzX2FjaxgbIAEoCzIZLm1vbnN0ZXJ4dC5SZXBhaXJQYWdlc0Fja0gAEjEKDnJlcGFpcl9yYW1fYWNrGBwgASgLMhcubW9uc3Rlcnh0LlJlcGFpclJhbUFja0gAEj0KFHJlcGFpcl9pbnN0YWxsZWRfYWNrGB0gASgLMh0ubW9uc3Rlcnh0LlJlcGFpckluc3RhbGxlZEFja0gAEiMKBmNvbW1pdBgeIAEoCzIRLm1vbnN0ZXJ4dC5Db21taXRIAEIGCgRib2R5QgsKCV90b19ub25jZUIGCgRfcnVuIg4KDE5vbmNlUmVxdWVzdCI5CgVOb25jZRIcCg9yZXF1ZXN0ZWRfbm9uY2UYASABKAxIAIgBAUISChBfcmVxdWVzdGVkX25vbmNlIikKC1ZvdGVSZXF1ZXN0EhEKBHRlcm0YASABKANIAIgBAUIHCgVfdGVybSJOCgRWb3RlEhEKBHRlcm0YASABKANIAIgBARIZCgx2b3RlX2dyYW50ZWQYAiABKAhIAYgBAUIHCgVfdGVybUIPCg1fdm90ZV9ncmFudGVkIoQCCgZBcHBlbmQSEQoEdGVybRgBIAEoA0gAiAEBEhIKBXNlcV9wGAIgASgSSAGIAQESFwoKY29tbWl0X3NlcRgDIAEoEkgCiAEBEhwKD3JlcGFpcl9yZXF1aXJlZBgEIAEoCEgDiAEBEhgKC2VzdGFibGlzaGVkGAUgASgISASIAQESGwoOcmVwbF9jYW5jZWxsZWQYBiABKAhIBYgBARIMCgRkYXRhGAcgAygMQgcKBV90ZXJtQggKBl9zZXFfcEINCgtfY29tbWl0X3NlcUISChBfcmVwYWlyX3JlcXVpcmVkQg4KDF9lc3RhYmxpc2hlZEIRCg9fcmVwbF9jYW5jZWxsZWQiPgoGQ29tbWl0EhEKBHRlcm0YASABKANIAIgBARIQCgNzZXEYAiABKANIAYgBAUIHCgVfdGVybUIGCgRfc2VxIl8KCUFwcGVuZEFjaxIRCgR0ZXJtGAEgASgDSACIAQESEAoDc2VxGAIgASgSSAGIAQESEgoFcmVhZHkYAyABKAhIAogBAUIHCgVfdGVybUIGCgRfc2VxQggKBl9yZWFkeSIhCgNBY2sSEQoEdGVybRgBIAEoA0gAiAEBQgcKBV90ZXJtIrkBCgpFcnJvclJlcGx5EhEKBHRlcm0YASABKANIAIgBARIPCgdtZXNzYWdlGAIgASgJEhEKBGNvZGUYAyABKANIAYgBARIVCghzcWxfY29kZRgEIAEoBUgCiAEBEhQKB2xvZ19zZXEYBSABKBJIA4gBARISCgVzdGFjaxgGIAEoCUgEiAEBQgcKBV90ZXJtQgcKBV9jb2RlQgsKCV9zcWxfY29kZUIKCghfbG9nX3NlcUIICgZfc3RhY2siMwoGRndkQ21kEhEKBHRlcm0YASABKANIAIgBARINCgVpdGVtcxgCIAMoDEIHCgVfdGVybSJXCgZDbWRBY2sSEQoEdGVybRgBIAEoA0gAiAEBEhQKB2NtZF9zZXEYAiABKANIAYgBARIPCgdyZXN1bHRzGAMgAygMQgcKBV90ZXJtQgoKCF9jbWRfc2VxIkIKDk1vbnN0ZXJPdXRjb21lEhQKB2NtZF9zZXEYASABKANIAIgBARIOCgZkaWdlc3QYAiABKAxCCgoIX2NtZF9zZXEiOQoVTW9uc3Rlck91dGNvbWVSZXF1ZXN0EhQKB2NtZF9zZXEYASABKANIAIgBAUIKCghfY21kX3NlcSIvCgtNb25zdGVyVHJhcBIUCgdjbWRfc2VxGAEgASgDSACIAQFCCgoIX2NtZF9zZXEiDwoNUmVwYWlyUmVxdWVzdCIoCgxSZXBhaXJTdGF0dXMSEAoDc2VxGAEgASgDSACIAQFCBgoEX3NlcSJDCgxSZXBhaXJSZXBvcnQSEAoDc2VxGAEgASgDSACIAQESGQoRY2hlY2twb2ludF9kaWdlc3QYAiABKAxCBgoEX3NlcSJUCgpSZXBhaXJSZWFkEhAKA3NlcRgBIAEoA0gAiAEBEg4KBnNvdXJjZRgCIAEoCRINCgVzdGFydBgDIAEoBBINCgVjb3VudBgEIAEoBEIGCgRfc2VxIisKD1JlcGFpckluc3RhbGxlZBIQCgNzZXEYASABKANIAIgBAUIGCgRfc2VxIigKDFJlcGFpckNhbmNlbBIQCgNzZXEYASABKANIAIgBAUIGCgRfc2VxIkoKElJlcGFpckluc3RhbGxlZEFjaxIRCgR0ZXJtGAEgASgDSACIAQESEAoDc2VxGAIgASgDSAGIAQFCBwoFX3Rlcm1CBgoEX3NlcSKyAQoSUmVwYWlySW52ZW50b3J5QWNrEhEKBHRlcm0YASABKANIAIgBARIQCgNzZXEYAiABKANIAYgBARIZChFjaGVja3BvaW50X2RpZ2VzdBgDIAEoDBIQCghkYjFfaGFzaBgEIAEoDBIRCglkYjFfcGFnZXMYBSABKA0SEAoIcmFtX3NpemUYBiABKAQSFAoMcmVwYWlyX3BhZ2VzGAcgASgEQgcKBV90ZXJtQgYKBF9zZXEimAEKDlJlcGFpclBhZ2VzQWNrEhEKBHRlcm0YASABKANIAIgBARIQCgNzZXEYAiABKANIAYgBARINCgVzdGFydBgDIAEoDRINCgVwYWdlcxgEIAMoDBISCgpwYWdlX2NvdW50GAUgASgNEhMKBmRpZ2VzdBgGIAEoDEgCiAEBQgcKBV90ZXJtQgYKBF9zZXFCCQoHX2RpZ2VzdCJhCgxSZXBhaXJSYW1BY2sSEQoEdGVybRgBIAEoA0gAiAEBEhAKA3NlcRgCIAEoA0gBiAEBEg0KBXN0YXJ0GAMgASgEEgwKBGRhdGEYBCABKAxCBwoFX3Rlcm1CBgoEX3NlcWIGcHJvdG8z");
+  fileDesc("CgpwZWVyLnByb3RvEgltb25zdGVyeHQi9wgKBFBlZXISCgoCdG8YASABKAkSDAoEZnJvbRgCIAEoCRIQCgNjaWQYAyABKARIAYgBARIQCgNydW4YBCABKAZIAogBARIjCgZhcHBlbmQYBSABKAsyES5tb25zdGVyeHQuQXBwZW5kSAASKgoKYXBwZW5kX2FjaxgGIAEoCzIULm1vbnN0ZXJ4dC5BcHBlbmRBY2tIABI0Cg9tb25zdGVyX291dGNvbWUYByABKAsyGS5tb25zdGVyeHQuTW9uc3Rlck91dGNvbWVIABIkCgdmd2RfY21kGAggASgLMhEubW9uc3Rlcnh0LkZ3ZENtZEgAEiQKB2NtZF9hY2sYCSABKAsyES5tb25zdGVyeHQuQ21kQWNrSAASLgoMdm90ZV9yZXF1ZXN0GAogASgLMhYubW9uc3Rlcnh0LlZvdGVSZXF1ZXN0SAASHwoEdm90ZRgLIAEoCzIPLm1vbnN0ZXJ4dC5Wb3RlSAASJAoDZXJyGAwgASgLMhUubW9uc3Rlcnh0LkVycm9yUmVwbHlIABJDChdtb25zdGVyX291dGNvbWVfcmVxdWVzdBgNIAEoCzIgLm1vbnN0ZXJ4dC5Nb25zdGVyT3V0Y29tZVJlcXVlc3RIABIuCgxtb25zdGVyX3RyYXAYDiABKAsyFi5tb25zdGVyeHQuTW9uc3RlclRyYXBIABIdCgNhY2sYDyABKAsyDi5tb25zdGVyeHQuQWNrSAASMgoOcmVwYWlyX3JlcXVlc3QYECABKAsyGC5tb25zdGVyeHQuUmVwYWlyUmVxdWVzdEgAEjAKDXJlcGFpcl9zdGF0dXMYESABKAsyFy5tb25zdGVyeHQuUmVwYWlyU3RhdHVzSAASMAoNcmVwYWlyX3JlcG9ydBgSIAEoCzIXLm1vbnN0ZXJ4dC5SZXBhaXJSZXBvcnRIABIsCgtyZXBhaXJfcmVhZBgTIAEoCzIVLm1vbnN0ZXJ4dC5SZXBhaXJSZWFkSAASNgoQcmVwYWlyX2luc3RhbGxlZBgUIAEoCzIaLm1vbnN0ZXJ4dC5SZXBhaXJJbnN0YWxsZWRIABIwCg1yZXBhaXJfY2FuY2VsGBUgASgLMhcubW9uc3Rlcnh0LlJlcGFpckNhbmNlbEgAEj0KFHJlcGFpcl9pbnZlbnRvcnlfYWNrGBYgASgLMh0ubW9uc3Rlcnh0LlJlcGFpckludmVudG9yeUFja0gAEjUKEHJlcGFpcl9wYWdlc19hY2sYFyABKAsyGS5tb25zdGVyeHQuUmVwYWlyUGFnZXNBY2tIABIxCg5yZXBhaXJfcmFtX2FjaxgYIAEoCzIXLm1vbnN0ZXJ4dC5SZXBhaXJSYW1BY2tIABI9ChRyZXBhaXJfaW5zdGFsbGVkX2FjaxgZIAEoCzIdLm1vbnN0ZXJ4dC5SZXBhaXJJbnN0YWxsZWRBY2tIABIjCgZjb21taXQYGiABKAsyES5tb25zdGVyeHQuQ29tbWl0SABCBgoEYm9keUIGCgRfY2lkQgYKBF9ydW4iKQoLVm90ZVJlcXVlc3QSEQoEdGVybRgBIAEoA0gAiAEBQgcKBV90ZXJtIk4KBFZvdGUSEQoEdGVybRgBIAEoA0gAiAEBEhkKDHZvdGVfZ3JhbnRlZBgCIAEoCEgBiAEBQgcKBV90ZXJtQg8KDV92b3RlX2dyYW50ZWQihAIKBkFwcGVuZBIRCgR0ZXJtGAEgASgDSACIAQESEgoFc2VxX3AYAiABKBJIAYgBARIXCgpjb21taXRfc2VxGAMgASgSSAKIAQESHAoPcmVwYWlyX3JlcXVpcmVkGAQgASgISAOIAQESGAoLZXN0YWJsaXNoZWQYBSABKAhIBIgBARIbCg5yZXBsX2NhbmNlbGxlZBgGIAEoCEgFiAEBEgwKBGRhdGEYByADKAxCBwoFX3Rlcm1CCAoGX3NlcV9wQg0KC19jb21taXRfc2VxQhIKEF9yZXBhaXJfcmVxdWlyZWRCDgoMX2VzdGFibGlzaGVkQhEKD19yZXBsX2NhbmNlbGxlZCI+CgZDb21taXQSEQoEdGVybRgBIAEoA0gAiAEBEhAKA3NlcRgCIAEoA0gBiAEBQgcKBV90ZXJtQgYKBF9zZXEiXwoJQXBwZW5kQWNrEhEKBHRlcm0YASABKANIAIgBARIQCgNzZXEYAiABKBJIAYgBARISCgVyZWFkeRgDIAEoCEgCiAEBQgcKBV90ZXJtQgYKBF9zZXFCCAoGX3JlYWR5IiEKA0FjaxIRCgR0ZXJtGAEgASgDSACIAQFCBwoFX3Rlcm0iuQEKCkVycm9yUmVwbHkSEQoEdGVybRgBIAEoA0gAiAEBEg8KB21lc3NhZ2UYAiAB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");
 
 /**
  * Describes the message monsterxt.Peer.
@@ -18,170 +18,184 @@ export const PeerSchema = /*@__PURE__*/
   messageDesc(file_peer, 0);
 
 /**
- * Describes the message monsterxt.NonceRequest.
- * Use `create(NonceRequestSchema)` to create a new message.
- */
-export const NonceRequestSchema = /*@__PURE__*/
-  messageDesc(file_peer, 1);
-
-/**
- * Describes the message monsterxt.Nonce.
- * Use `create(NonceSchema)` to create a new message.
- */
-export const NonceSchema = /*@__PURE__*/
-  messageDesc(file_peer, 2);
-
-/**
  * Describes the message monsterxt.VoteRequest.
  * Use `create(VoteRequestSchema)` to create a new message.
  */
 export const VoteRequestSchema = /*@__PURE__*/
-  messageDesc(file_peer, 3);
+  messageDesc(file_peer, 1);
 
 /**
  * Describes the message monsterxt.Vote.
  * Use `create(VoteSchema)` to create a new message.
  */
 export const VoteSchema = /*@__PURE__*/
-  messageDesc(file_peer, 4);
+  messageDesc(file_peer, 2);
 
 /**
  * Describes the message monsterxt.Append.
  * Use `create(AppendSchema)` to create a new message.
  */
 export const AppendSchema = /*@__PURE__*/
-  messageDesc(file_peer, 5);
+  messageDesc(file_peer, 3);
 
 /**
  * Describes the message monsterxt.Commit.
  * Use `create(CommitSchema)` to create a new message.
  */
 export const CommitSchema = /*@__PURE__*/
-  messageDesc(file_peer, 6);
+  messageDesc(file_peer, 4);
 
 /**
  * Describes the message monsterxt.AppendAck.
  * Use `create(AppendAckSchema)` to create a new message.
  */
 export const AppendAckSchema = /*@__PURE__*/
-  messageDesc(file_peer, 7);
+  messageDesc(file_peer, 5);
 
 /**
  * Describes the message monsterxt.Ack.
  * Use `create(AckSchema)` to create a new message.
  */
 export const AckSchema = /*@__PURE__*/
-  messageDesc(file_peer, 8);
+  messageDesc(file_peer, 6);
 
 /**
  * Describes the message monsterxt.ErrorReply.
  * Use `create(ErrorReplySchema)` to create a new message.
  */
 export const ErrorReplySchema = /*@__PURE__*/
-  messageDesc(file_peer, 9);
+  messageDesc(file_peer, 7);
 
 /**
  * Describes the message monsterxt.FwdCmd.
  * Use `create(FwdCmdSchema)` to create a new message.
  */
 export const FwdCmdSchema = /*@__PURE__*/
-  messageDesc(file_peer, 10);
+  messageDesc(file_peer, 8);
 
 /**
  * Describes the message monsterxt.CmdAck.
  * Use `create(CmdAckSchema)` to create a new message.
  */
 export const CmdAckSchema = /*@__PURE__*/
-  messageDesc(file_peer, 11);
+  messageDesc(file_peer, 9);
 
 /**
  * Describes the message monsterxt.MonsterOutcome.
  * Use `create(MonsterOutcomeSchema)` to create a new message.
  */
 export const MonsterOutcomeSchema = /*@__PURE__*/
-  messageDesc(file_peer, 12);
+  messageDesc(file_peer, 10);
 
 /**
  * Describes the message monsterxt.MonsterOutcomeRequest.
  * Use `create(MonsterOutcomeRequestSchema)` to create a new message.
  */
 export const MonsterOutcomeRequestSchema = /*@__PURE__*/
-  messageDesc(file_peer, 13);
+  messageDesc(file_peer, 11);
 
 /**
  * Describes the message monsterxt.MonsterTrap.
  * Use `create(MonsterTrapSchema)` to create a new message.
  */
 export const MonsterTrapSchema = /*@__PURE__*/
-  messageDesc(file_peer, 14);
+  messageDesc(file_peer, 12);
 
 /**
  * Describes the message monsterxt.RepairRequest.
  * Use `create(RepairRequestSchema)` to create a new message.
  */
 export const RepairRequestSchema = /*@__PURE__*/
-  messageDesc(file_peer, 15);
+  messageDesc(file_peer, 13);
 
 /**
  * Describes the message monsterxt.RepairStatus.
  * Use `create(RepairStatusSchema)` to create a new message.
  */
 export const RepairStatusSchema = /*@__PURE__*/
-  messageDesc(file_peer, 16);
+  messageDesc(file_peer, 14);
 
 /**
  * Describes the message monsterxt.RepairReport.
  * Use `create(RepairReportSchema)` to create a new message.
  */
 export const RepairReportSchema = /*@__PURE__*/
-  messageDesc(file_peer, 17);
+  messageDesc(file_peer, 15);
 
 /**
  * Describes the message monsterxt.RepairRead.
  * Use `create(RepairReadSchema)` to create a new message.
  */
 export const RepairReadSchema = /*@__PURE__*/
-  messageDesc(file_peer, 18);
+  messageDesc(file_peer, 16);
 
 /**
  * Describes the message monsterxt.RepairInstalled.
  * Use `create(RepairInstalledSchema)` to create a new message.
  */
 export const RepairInstalledSchema = /*@__PURE__*/
-  messageDesc(file_peer, 19);
+  messageDesc(file_peer, 17);
 
 /**
  * Describes the message monsterxt.RepairCancel.
  * Use `create(RepairCancelSchema)` to create a new message.
  */
 export const RepairCancelSchema = /*@__PURE__*/
-  messageDesc(file_peer, 20);
+  messageDesc(file_peer, 18);
 
 /**
  * Describes the message monsterxt.RepairInstalledAck.
  * Use `create(RepairInstalledAckSchema)` to create a new message.
  */
 export const RepairInstalledAckSchema = /*@__PURE__*/
-  messageDesc(file_peer, 21);
+  messageDesc(file_peer, 19);
 
 /**
  * Describes the message monsterxt.RepairInventoryAck.
  * Use `create(RepairInventoryAckSchema)` to create a new message.
  */
 export const RepairInventoryAckSchema = /*@__PURE__*/
-  messageDesc(file_peer, 22);
+  messageDesc(file_peer, 20);
 
 /**
  * Describes the message monsterxt.RepairPagesAck.
  * Use `create(RepairPagesAckSchema)` to create a new message.
  */
 export const RepairPagesAckSchema = /*@__PURE__*/
-  messageDesc(file_peer, 23);
+  messageDesc(file_peer, 21);
 
 /**
  * Describes the message monsterxt.RepairRamAck.
  * Use `create(RepairRamAckSchema)` to create a new message.
  */
 export const RepairRamAckSchema = /*@__PURE__*/
+  messageDesc(file_peer, 22);
+
+/**
+ * Describes the message monsterxt.GatePeer.
+ * Use `create(GatePeerSchema)` to create a new message.
+ */
+export const GatePeerSchema = /*@__PURE__*/
+  messageDesc(file_peer, 23);
+
+/**
+ * Describes the message monsterxt.ClockReq.
+ * Use `create(ClockReqSchema)` to create a new message.
+ */
+export const ClockReqSchema = /*@__PURE__*/
   messageDesc(file_peer, 24);
+
+/**
+ * Describes the message monsterxt.ClockRes.
+ * Use `create(ClockResSchema)` to create a new message.
+ */
+export const ClockResSchema = /*@__PURE__*/
+  messageDesc(file_peer, 25);
+
+/**
+ * Describes the message monsterxt.Sample.
+ * Use `create(SampleSchema)` to create a new message.
+ */
+export const SampleSchema = /*@__PURE__*/
+  messageDesc(file_peer, 26);
 

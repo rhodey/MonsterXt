@@ -27,14 +27,6 @@ Hashes the command context, final RAM hash, and all ordered result bytes.
 
 - **Accepted agreement contract:** all result bytes, including application error codes, must match across members.
 
-## `outcomesPublic`
-
-Converts wire outcome tuples into public fulfilled results.
-
-### findings
-
-no findings
-
 ## `normalizeKeepOptions`
 
 Validates retention limits or selects disabled retention.

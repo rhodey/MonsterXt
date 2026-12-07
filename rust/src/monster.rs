@@ -283,12 +283,10 @@ impl Engine {
         if self.state == State::Leader {
             self.remember_report(ctx, self.id.clone(), command.digest);
         } else if let Some(leader) = &self.leader {
-            let cid = self.random.cid();
             self.send(
                 ctx,
                 leader.clone(),
                 Rpc::MonsterOutcome {
-                    cid,
                     cmd_seq: command.seq,
                     digest: command.digest,
                 },
@@ -428,12 +426,7 @@ impl Engine {
         let seq = command.cmd_seq;
         for to in self.nodes.clone() {
             if to != self.id && !self.reports.contains_key(&to) {
-                let cid = self.random.cid();
-                self.send(
-                    ctx,
-                    to.clone(),
-                    Rpc::MonsterOutcomeRequest { cmd_seq: seq, cid },
-                );
+                self.send(ctx, to.clone(), Rpc::MonsterOutcomeRequest { cmd_seq: seq });
             }
         }
     }
@@ -600,11 +593,11 @@ impl Engine {
                     .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
                 if let Entry::RepairBegin {
                     target,
-                    member_nonce,
+                    repair_nonce,
                 } = &entry
                 {
                     entry.validate(&self.nodes, self.quorum, seq)?;
-                    return self.apply_repair_begin(ctx, seq, hash, target, member_nonce);
+                    return self.apply_repair_begin(ctx, seq, hash, target, repair_nonce);
                 }
                 if matches!(entry, Entry::Cmd { .. }) {
                     self.repair.report = None;
@@ -661,7 +654,6 @@ impl Engine {
             && let Some(leader) = self.leader.clone()
         {
             let rpc = Rpc::MonsterTrap {
-                cid: self.random.cid(),
                 cmd_seq: pending.seq,
             };
             self.send(ctx, leader, rpc);
@@ -736,8 +728,7 @@ impl Engine {
         items: Vec<Bytes>,
     ) -> Result<()> {
         let mut request = CommandRequest {
-            to: "gate".into(),
-            call_id: client_id,
+            target: CallTarget::Local(client_id),
             items,
             replied: false,
         };
@@ -762,7 +753,7 @@ impl Engine {
             self.pump_leader(ctx)?;
         } else {
             let to = self.leader.clone().expect("leader checked");
-            let cid = self.random.cid();
+            let cid = self.next_rpc_cid();
             let message = Rpc::FwdCmd {
                 cid,
                 term: self.term,
@@ -788,8 +779,7 @@ impl Engine {
         match message {
             Rpc::FwdCmd { cid, term, items } => {
                 let mut request = CommandRequest {
-                    to: from,
-                    call_id: cid,
+                    target: CallTarget::Remote { to: from, cid },
                     items,
                     replied: false,
                 };
@@ -811,23 +801,19 @@ impl Engine {
                 self.commands.push_back(request);
                 self.pump_leader(ctx)?;
             }
-            Rpc::MonsterOutcomeRequest { cmd_seq, .. } => {
+            Rpc::MonsterOutcomeRequest { cmd_seq } => {
                 if let Some(command) = self.pending_command.as_ref().filter(|c| c.seq == cmd_seq) {
-                    let cid = self.random.cid();
                     self.send(
                         ctx,
                         from,
                         Rpc::MonsterOutcome {
-                            cid,
                             cmd_seq,
                             digest: command.digest,
                         },
                     );
                 }
             }
-            Rpc::MonsterOutcome {
-                cmd_seq, digest, ..
-            } => {
+            Rpc::MonsterOutcome { cmd_seq, digest } => {
                 if self.state == State::Leader
                     && (self
                         .pending_command
@@ -841,7 +827,7 @@ impl Engine {
                     self.remember_report(ctx, from, digest);
                 }
             }
-            Rpc::MonsterTrap { cmd_seq, .. } => {
+            Rpc::MonsterTrap { cmd_seq } => {
                 if self.state == State::Leader
                     && self
                         .leader_command

@@ -36,8 +36,8 @@ impl Default for TcpOptions {
     fn default() -> Self {
         Self {
             bind_host: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            reconnect_delay: Duration::from_millis(250),
-            connect_timeout: Duration::from_secs(5),
+            reconnect_delay: Duration::from_millis(25),
+            connect_timeout: Duration::from_millis(500),
             frames: FrameOptions::default(),
             inbound_bytes: tcp::MAX_QUEUED_BYTES,
             inbound_messages: 64,

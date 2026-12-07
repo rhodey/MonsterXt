@@ -7,7 +7,7 @@ import * as wirePeer from './wire-peer.js'
 import * as utilr from './repair/utilr.js'
 
 const requestSchema = z.looseObject({ type: z.string(), cid: schemas.cid })
-const helloSchema = requestSchema.extend({ type: z.literal('hello'), seed: schemas.seed, memberNonce: schemas.cid })
+const helloSchema = requestSchema.extend({ type: z.literal('hello'), seed: schemas.seed })
 const wasmIdSchema = z.looseObject({ moduleHash: schemas.hash, ramHash: schemas.hash })
 const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
 const clientAckErrSchema = z.looseObject({ type: z.enum(['ack', 'err']), clientId: schemas.cid })
@@ -30,7 +30,7 @@ const checksumCompletionSchema = completionSchema.extend({ outputs: z.array(sche
 const statusSchema = z.looseObject({
   state: z.enum(['follower', 'candidate', 'leader']), leader: schemas.id.nullable(),
   term: schemas.term, seq: schemas.seq, commitSeq: schemas.seq,
-  followers: z.array(schemas.id), run: schemas.cid.nullable(),
+  followers: z.array(schemas.id), run: schemas.run.nullable(),
 })
 const eventSchema = z.looseObject({ type: z.enum(['change', 'commit', 'cmd', 'sync']), status: statusSchema })
 const eventSchemas = {
@@ -40,7 +40,7 @@ const eventSchemas = {
   sync: eventSchema.extend({ cmdSeq: schemas.nonnegativeSeq, syncSeq: schemas.nonnegativeSeq,
     quorum: z.boolean(), agree: z.array(schemas.id), disagree: z.array(schemas.id) }),
 }
-const executeSchema = requestSchema.extend({ type: z.literal('execute'), run: schemas.cid,
+const executeSchema = requestSchema.extend({ type: z.literal('execute'), run: schemas.run,
   seq: schemas.nonnegativeSeq, tickCount: schemas.tickCount,
   entryHash: schemas.digest, items: z.array(schemas.buffer).min(1) })
 const outcomeSchema = z.tuple([z.literal(0), schemas.bytes])
@@ -63,11 +63,11 @@ const monsterSchemas = {
   cmd: cmdSchema,
   sync: syncSchema,
   commandResult: z.looseObject({
-    run: schemas.cid,
+    run: schemas.run,
     cmdSeq: schemas.nonnegativeSeq,
     results: z.array(outcomeSchema)
   }),
-  forwarded: z.looseObject({ cid: schemas.cid, term: schemas.term, items: z.array(schemas.bytes).min(1) }),
+  forwarded: z.looseObject({ cid: schemas.rpcCid, term: schemas.term, items: z.array(schemas.bytes).min(1) }),
   outcomeRequest: z.looseObject({ cmdSeq: schemas.nonnegativeSeq }),
   outcomeReport: z.looseObject({ cmdSeq: schemas.nonnegativeSeq, digest: schemas.digest })
 }
@@ -78,8 +78,6 @@ const digestCmd = (run, seq, moduleHash, ramHash, outcomes) =>
   cmdHash(pack([run, seq.toString(), moduleHash, ramHash, outcomes]))
 const digestCheckpoint = (run, seq, moduleHash, ramHash) =>
   cmdHash(pack([run, seq.toString(), moduleHash, ramHash]))
-const outcomesPublic = (outcomes) =>
-  outcomes.map((item) => ({ status: 'fulfilled', value: item[1] }))
 function normalizeKeepOptions(opts = {}) {
   const { keepTarget = 10_000, keepTrigger = 12_000 } = opts
   if (keepTarget === 0) return null
@@ -190,14 +188,14 @@ function validateEvent(message, nodes, id) {
   return message
 }
 
-function parseProcRequest(message, id, nodes, memberNonce) {
+function parseProcRequest(message, id, nodes) {
   const parsed = { message, clusterMessage: null, warning: null }
   if (!isInputType(message?.type)) { validateRequest(message); return parsed }
   validate(inputSchemas[message.type], message, 'Proc input')
   if (message.type !== 'cluster_message') { return parsed }
   const payload = wire.verifyFrame(message.frame)
   try {
-    const envelope = wirePeer.decodePeer(payload, memberNonce)
+    const envelope = wirePeer.decodePeer(payload)
     const from = envelope.message.from
     if (envelope.to !== id || !nodes.includes(from) || from === id) { fail('Proc cluster envelope is illegal') }
     parsed.clusterMessage = envelope.message
@@ -209,7 +207,7 @@ export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
   parseOutput, validateEvent, validateCommandResult, decodeEntry,
-  asBuffer, outcomesPublic, digestCheckpoint, digestCmd, digestEntry, isInputType,
+  asBuffer, digestCheckpoint, digestCmd, digestEntry, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg, validateCmdEntry, validateSyncEntry,
   normalizeKeepOptions,
 }

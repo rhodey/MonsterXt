@@ -4,7 +4,7 @@ use crate::{
     error::{Code, Error, Result},
     log::{SqliteLog, row_error},
     protocol::{Entry, digest_entry},
-    repair::types::{InstallResult, is_cid},
+    repair::types::{InstallResult, is_run},
     wire,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -73,7 +73,7 @@ impl ProtocolStore {
         read_meta(self.db()?)
     }
     pub fn save_run(&self, run: &str) -> Result<()> {
-        if !is_cid(run) {
+        if !is_run(run) {
             return Err(Error::new(Code::MonsterIllegal, "run is illegal"));
         }
         self.db()?
@@ -82,7 +82,7 @@ impl ProtocolStore {
         Ok(())
     }
     pub fn reset_run(&mut self, run: &str) -> Result<()> {
-        if !is_cid(run) {
+        if !is_run(run) {
             return Err(Error::new(Code::MonsterIllegal, "run is illegal"));
         }
         self.log.trim(-1)?;
@@ -180,11 +180,11 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
         && meta.applied_entry_hash.is_none()
         && meta.applied_local_digest.is_none();
     let applied = meta.applied_seq >= 0
-        && meta.run.as_ref().is_some_and(|r| is_cid(r))
+        && meta.run.as_ref().is_some_and(|r| is_run(r))
         && meta.applied_entry_hash.is_some()
         && meta.applied_local_digest.is_some();
     if (!initial && !applied)
-        || meta.run.as_ref().is_some_and(|r| !is_cid(r))
+        || meta.run.as_ref().is_some_and(|r| !is_run(r))
         || meta
             .pending_cmd_seq
             .is_some_and(|s| s < 0 || s > meta.applied_seq)

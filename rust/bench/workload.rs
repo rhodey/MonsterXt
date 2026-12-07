@@ -1,7 +1,7 @@
 use crate::setup::error;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use monsterxt::{error::Result, gate::Gate, protocol::CommandResult};
+use monsterxt::{error::Result, gate::Gate};
 use serde::Serialize;
 use std::{
     future::Future,
@@ -10,7 +10,9 @@ use std::{
 
 struct Batch {
     first: u64,
-    reply: CommandResult,
+    run: String,
+    cmd_seq: i64,
+    values: Vec<Bytes>,
     latency: Duration,
 }
 
@@ -21,10 +23,12 @@ fn submit(gate: &Gate, first: u64, size: usize) -> impl Future<Output = Result<B
     let start = Instant::now();
     let operation = gate.append_batch(inputs);
     async move {
-        let reply = operation.await?;
+        let (run, cmd_seq, values) = operation.await?;
         Ok(Batch {
             first,
-            reply,
+            run,
+            cmd_seq,
+            values,
             latency: start.elapsed(),
         })
     }
@@ -33,13 +37,13 @@ fn submit(gate: &Gate, first: u64, size: usize) -> impl Future<Output = Result<B
 // The guest sums the last eight samples. Consecutive inputs make every expected
 // output distinct, including across batch boundaries and the warmup/measurement boundary.
 fn check(batch: &Batch, size: usize, run: &str) -> Result<()> {
-    if batch.reply.run != run || batch.reply.results.len() != size {
+    if batch.run != run || batch.values.len() != size {
         return Err(error("unexpected run or result count"));
     }
-    for (sample, outcome) in (batch.first..).zip(&batch.reply.results) {
+    for (sample, value) in (batch.first..).zip(&batch.values) {
         let count = sample.min(8);
         let expected = count * (2 * sample - count + 1) / 2;
-        if outcome.value().as_ref() != expected.to_le_bytes() {
+        if value.as_ref() != expected.to_le_bytes() {
             return Err(error(format!("unexpected rolling sum for sample {sample}")));
         }
     }
@@ -86,7 +90,7 @@ pub async fn phase(
         let batch = result?;
         check(&batch, size, run)?;
         samples.push(batch.latency);
-        last_cmd_seq = last_cmd_seq.max(batch.reply.cmd_seq);
+        last_cmd_seq = last_cmd_seq.max(batch.cmd_seq);
     }
     let elapsed_secs = started.elapsed().as_secs_f64();
     if samples.is_empty() {

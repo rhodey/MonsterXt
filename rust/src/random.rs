@@ -36,6 +36,21 @@ impl Random {
         cid
     }
 
+    pub fn nonce(&mut self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        loop {
+            let word = self.generator.next_u64();
+            if word != 0 {
+                let mut out = String::with_capacity(16);
+                for byte in word.to_le_bytes() {
+                    out.push(HEX[(byte >> 4) as usize] as char);
+                    out.push(HEX[(byte & 15) as usize] as char);
+                }
+                return out;
+            }
+        }
+    }
+
     /// Sample both endpoints without modulo bias, using a fixed sampling rule
     /// shared by all Procs independently of the standard rand distribution API.
     pub fn int(&mut self, min: u64, max: u64) -> Result<u64> {

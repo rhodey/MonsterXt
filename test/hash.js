@@ -74,27 +74,27 @@ test('hash helpers respect Uint8Array offsets and lengths', (t) => {
 })
 
 test('entry digests identify the run, sequence, and payload', (t) => {
-  const run = 'a'.repeat(32)
+  const run = 'a'.repeat(16)
   const seq = 7n
   const payload = Buffer.from('command')
   const digest = digestEntry(run, seq, payload)
   t.equal(digest.length, CMD_CHK_BYTES)
   t.deepEqual(digestEntry(run, seq, Buffer.from(payload)), digest,
     'same entry identity and bytes have the same digest')
-  t.notDeepEqual(digestEntry('b'.repeat(32), seq, payload), digest,
+  t.notDeepEqual(digestEntry('b'.repeat(16), seq, payload), digest,
     'the same command in another run has a different digest')
   t.notDeepEqual(digestEntry(run, seq + 1n, payload), digest,
     'the same command at another sequence has a different digest')
   t.notDeepEqual(digestEntry(run, seq, Buffer.from('changed')), digest,
     'different entry bytes have a different digest')
   t.notDeepEqual(digestEntry(run, 0n, Buffer.alloc(0)),
-    digestEntry('b'.repeat(32), 0n, Buffer.alloc(0)),
+    digestEntry('b'.repeat(16), 0n, Buffer.alloc(0)),
     'empty sequence-zero entries still identify their run')
   t.end()
 })
 
 test('command digests identify the run and sequence without an entry term', (t) => {
-  const run = 'a'.repeat(32)
+  const run = 'a'.repeat(16)
   const moduleHash = hash(Buffer.from('module'))
   const ramHash = hash(Buffer.from('RAM'))
   const outcomes = [[0, Buffer.from('result')]]
@@ -104,7 +104,7 @@ test('command digests identify the run and sequence without an entry term', (t) 
     'equal execution state and results agree')
   t.notDeepEqual(digestCmd(run, 7n, hash(Buffer.from('other module')), ramHash, outcomes), digest,
     'different modules disagree even when RAM and results are identical')
-  t.notDeepEqual(digestCmd('b'.repeat(32), 7n, moduleHash, ramHash, outcomes), digest,
+  t.notDeepEqual(digestCmd('b'.repeat(16), 7n, moduleHash, ramHash, outcomes), digest,
     'another run cannot reuse the command digest')
   t.notDeepEqual(digestCmd(run, 8n, moduleHash, ramHash, outcomes), digest,
     'another command sequence cannot reuse the digest')
@@ -116,12 +116,12 @@ test('command digests identify the run and sequence without an entry term', (t) 
 })
 
 test('Node and Rust use the same command and checkpoint digest prefixes', t => {
-  const run = 'a'.repeat(32)
+  const run = 'a'.repeat(16)
   const module = Buffer.alloc(16, 5)
   const ram = Buffer.alloc(16, 1)
   const outcomes = [[0, Buffer.from('a')], [0, Buffer.from('b')]]
-  const checkpoint = Buffer.from('570ef2901d36522dafe356b59a12be05', 'hex')
-  const command = Buffer.from('4a2af266169d7d6ebbca0215b3629d40', 'hex')
+  const checkpoint = Buffer.from('31978d3009828f98ff1022f742018410', 'hex')
+  const command = Buffer.from('65018a0b07f17fd1d07d981c22bee9ff', 'hex')
   t.deepEqual(digestCheckpoint(run, 7n, module, ram), checkpoint.subarray(0, CMD_CHK_BYTES))
   t.deepEqual(digestCmd(run, 7n, module, ram, outcomes), command.subarray(0, CMD_CHK_BYTES))
   t.end()

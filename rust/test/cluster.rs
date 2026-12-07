@@ -20,7 +20,7 @@ async fn real_owners_agree_on_single_forwarded_and_batched_bytes() {
             assert_eq!(next_run, run);
             assert!(next_seq > seq);
             assert_eq!(value, 16);
-            let result = c.nodes[&leader]
+            let (batch_run, cmd_seq, values) = c.nodes[&leader]
                 .gate
                 .append_batch(vec![
                     Bytes::copy_from_slice(&1u64.to_le_bytes()),
@@ -29,19 +29,18 @@ async fn real_owners_agree_on_single_forwarded_and_batched_bytes() {
                 ])
                 .await
                 .unwrap();
-            assert_eq!(result.run, run);
+            assert_eq!(batch_run, run);
             assert_eq!(
-                result
-                    .results
+                values
                     .iter()
-                    .map(|o| u64::from_le_bytes(o.value().as_ref().try_into().unwrap()))
+                    .map(|value| u64::from_le_bytes(value.as_ref().try_into().unwrap()))
                     .collect::<Vec<_>>(),
                 vec![17, 17, 21]
             );
             for id in &c.ids {
                 c.value(id, 21).await;
             }
-            let batch_seq = result.cmd_seq as u64;
+            let batch_seq = cmd_seq as u64;
             assert_eq!(
                 c.nodes[&leader].calls.borrow().as_slice(),
                 &[

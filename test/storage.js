@@ -6,7 +6,7 @@ import { digestEntry } from '../src/utilm.js'
 import { hash, CMD_CHK_BYTES } from '../src/util.js'
 import * as Err from '../src/error.js'
 
-const run = '0123456789abcdef0123456789abcdef'
+const run = '0123456789abcdef'
 
 function checkpoint(t) {
   const store = new ProtocolStore()
@@ -15,7 +15,7 @@ function checkpoint(t) {
   store.db.exec('BEGIN')
   store.log.election(3n, 'a')
   store.resetRun(run)
-  const marker = pack({ type: 'repair_begin', target: 'c', memberNonce: 'c'.repeat(32) })
+  const marker = pack({ type: 'repair_begin', target: 'c', repairNonce: 'c'.repeat(16) })
   store.log.append({ entry: marker })
   store.db.prepare('UPDATE monsterft_meta SET applied_seq=1, applied_entry_hash=? WHERE id=1')
     .run(digestEntry(run, 1n, marker))

@@ -169,7 +169,7 @@ test('a sequence-zero readiness ACK arriving after command one cannot bypass rep
     t.equal(c.calls.filter(call => call.id === target).length, 0, 'unadmitted member did not execute command one')
     holdRepair = false
     c.nodes.get(target).gate.onReceive(heldInstruction)
-    await until(() => engine.admitted.get(target) === c.nodes.get(target).procA.memberNonce &&
+    await until(() => engine.admitted.has(target) &&
       !c.nodes.get(target).procA.engine.repairNeeded, 'late joiner repaired')
     t.equal(installs, 1)
     const [, seq, value] = await leader.append(Buffer.from([2]))

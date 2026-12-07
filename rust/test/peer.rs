@@ -18,7 +18,10 @@ fn cluster_rpcs_read_protobuf_frames_captured_from_node_and_rust() {
         .replace(r#""$large""#, &json!(large).to_string());
     let fixture: Value = serde_json::from_str(&raw).unwrap();
     for case in fixture["cases"].as_array().unwrap() {
-        let mut expected = fixture["peer"].as_object().unwrap().clone();
+        let one_way = case.get("oneWay").and_then(Value::as_bool).unwrap_or(false);
+        let base_key = if one_way { "oneWayPeer" } else { "peer" };
+        let header_key = if one_way { "oneWayHeader" } else { "header" };
+        let mut expected = fixture[base_key].as_object().unwrap().clone();
         expected.extend(case["message"].as_object().unwrap().clone());
         if wire::cmd_bytes() != 16
             && ["digest", "db1Hash", "checkpointDigest"]
@@ -27,16 +30,12 @@ fn cluster_rpcs_read_protobuf_frames_captured_from_node_and_rust() {
         {
             continue;
         }
-        let header = if expected["toNonce"].is_null() {
-            &fixture["discoveryHeader"]
-        } else {
-            &fixture["header"]
-        };
+        let header = fixture[header_key].as_str().unwrap();
         let body = case["body"]
             .as_str()
             .unwrap()
             .replace("$large", &"5a".repeat(large.len()));
-        let packet = unhex(&format!("{}{body}", header.as_str().unwrap()));
+        let packet = unhex(&format!("{header}{body}"));
         let env = peer::decode(&packet).unwrap();
         assert_eq!(env.to, fixture["to"]);
         // A pending repair has no sequence yet. Rust represents that as Option::None.
@@ -53,16 +52,21 @@ fn cluster_rpcs_read_protobuf_frames_captured_from_node_and_rust() {
 }
 
 #[test]
-fn peer_frames_accept_reordered_protobuf_fields_and_require_a_16_byte_cid() {
+fn peer_frames_accept_reordered_protobuf_fields_and_reject_zero_cid_or_run() {
     let fixture: Value =
         serde_json::from_str(include_str!("../../test/fixtures/peer-rpcs.json")).unwrap();
     let header = fixture["header"].as_str().unwrap();
     let body = fixture["cases"][0]["body"].as_str().unwrap();
-    let mut standard = unhex(&format!("{header}{body}"));
+    let standard = unhex(&format!("{header}{body}"));
     let reordered = unhex(&format!("{body}{header}"));
     let read = |bytes: &[u8]| serde_json::to_value(peer::decode(bytes).unwrap()).unwrap();
     assert_eq!(read(&reordered), read(&standard));
-    // A later occurrence of the singular CID field overrides the original.
-    standard.extend_from_slice(&[0x1a, 1, 0xaa]);
-    assert!(peer::decode(&standard).is_err());
+    // A later occurrence of singular cid=0 overrides the original and must be rejected.
+    let mut bad_cid = standard.clone();
+    bad_cid.extend_from_slice(&[0x18, 0x00]);
+    assert!(peer::decode(&bad_cid).is_err());
+    // A later occurrence of singular run=0 overrides the original and must be rejected.
+    let mut bad_run = standard;
+    bad_run.extend_from_slice(&[0x21, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(peer::decode(&bad_run).is_err());
 }

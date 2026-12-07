@@ -59,7 +59,7 @@ async fn repair_retries_lost_requests_and_replies_without_reinstalling() {
             }
             let target = c.ids.iter().find(|id| **id != leader).unwrap().clone();
             c.stop(&target).await;
-            let requests = Rc::new(RefCell::new(BTreeMap::<String, String>::new()));
+            let requests = Rc::new(RefCell::new(BTreeMap::<u64, String>::new()));
             let dropped = Rc::new(RefCell::new(BTreeSet::new()));
             let drops = dropped.clone();
             let rpc = requests.clone();
@@ -75,14 +75,14 @@ async fn repair_retries_lost_requests_and_replies_without_reinstalling() {
                 };
                 let cid = message.cid().unwrap();
                 if from == target_id && kind != "ack" {
-                    rpc.borrow_mut().insert(cid.to_string(), kind.to_string());
+                    rpc.borrow_mut().insert(cid, kind.to_string());
                     if drops.borrow_mut().insert(format!("request-{kind}")) {
                         return false;
                     }
                 }
                 if to == target_id
                     && kind == "ack"
-                    && let Some(request) = rpc.borrow().get(cid)
+                    && let Some(request) = rpc.borrow().get(&cid)
                     && drops.borrow_mut().insert(format!("reply-{request}"))
                 {
                     return false;

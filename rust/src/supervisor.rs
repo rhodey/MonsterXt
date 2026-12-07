@@ -176,8 +176,8 @@ pub struct SupervisorOptions {
 impl Default for SupervisorOptions {
     fn default() -> Self {
         Self {
-            restart_delay: Duration::from_millis(100),
-            startup_timeout: Duration::from_secs(3),
+            restart_delay: Duration::from_millis(25),
+            startup_timeout: Duration::from_secs(1),
             mailbox_capacity: 128,
         }
     }

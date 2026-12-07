@@ -20,13 +20,12 @@ fn target() -> (Protocol, Outputs) {
             ..Default::default()
         },
     );
-    let run = nonce("a");
-    let out = p.peer(
+    let run = run_id("a");
+    let begins = p.peer(
         "a",
-        &run,
-        Some(run.clone()),
+        Some(run),
         Rpc::Append {
-            cid: nonce("heartbeat"),
+            cid: 1,
             seq_p: 3,
             term: 2,
             commit_seq: 3,
@@ -34,16 +33,6 @@ fn target() -> (Protocol, Outputs) {
             established: true,
             data: None,
             repl_cancelled: Some(false),
-        },
-    );
-    let check = rpc(&out, "a", "nonce_request");
-    let begins = p.peer(
-        "a",
-        &run,
-        Some(run.clone()),
-        Rpc::Nonce {
-            cid: check.cid().unwrap().into(),
-            requested_nonce: Some(run.clone()),
         },
     );
     (p, begins)
@@ -69,7 +58,7 @@ fn inventory(p: &mut Protocol, reqs: &Outputs, ram_size: usize) -> Outputs {
             db1_pages: Some(1),
             db1_hash: Some([8; 16].into()),
             checkpoint_digest: Some(
-                monsterxt::protocol::digest_checkpoint(&nonce("a"), 3, &MODULE, &RAM).unwrap(),
+                monsterxt::protocol::digest_checkpoint(&run_id("a"), 3, &MODULE, &RAM).unwrap(),
             ),
             repair_pages: Some(8),
             ram_size: Some(ram_size),
@@ -145,7 +134,7 @@ fn empty_ram_is_staged_once_and_confirmation_retries_until_total_deadline() {
     let request = RepairIdentity {
         ram_hash: RAM,
         cid: field(&msg, "cid").unwrap().as_str().unwrap().into(),
-        run: nonce("a"),
+        run: run_id("a"),
         seq: 3,
     };
     let confirm = p.input(Input::Repair(RepairInput::RepairInstallResult {
@@ -170,7 +159,7 @@ fn duplicate_repair_instruction_after_confirmation_only_repeats_confirmation() {
         reply: RepairIdentity {
             ram_hash: RAM,
             cid: field(&msg, "cid").unwrap().as_str().unwrap().into(),
-            run: nonce("a"),
+            run: run_id("a"),
             seq: 3,
         },
     }));
@@ -186,7 +175,7 @@ fn duplicate_repair_instruction_after_confirmation_only_repeats_confirmation() {
     let repeated = p.send(
         "a",
         Rpc::Append {
-            cid: nonce("repeat"),
+            cid: 2,
             seq_p: 3,
             term: 2,
             commit_seq: 3,

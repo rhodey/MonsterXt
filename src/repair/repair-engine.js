@@ -78,7 +78,7 @@ class RepairEngine extends MonsterEngine {
       ) {
         repair.phase = PHASE_VOTE
         repair.seq = this.appendEntry(
-          pack({ type: 'repair_begin', target: repair.target, memberNonce: repair.memberNonce }),
+          pack({ type: 'repair_begin', target: repair.target, repairNonce: repair.repairNonce }),
           (err) => {
             if (this.repair !== repair) return
             if (err) this.fatal(err)
@@ -112,7 +112,7 @@ class RepairEngine extends MonsterEngine {
         !repair ||
         repair.seq !== seq ||
         repair.target !== entry.target ||
-        repair.memberNonce !== entry.memberNonce
+        repair.repairNonce !== entry.repairNonce
       ) {
         throw failure('repair marker has no active request', Err.MONSTER_ILLEGAL)
       }
@@ -203,15 +203,15 @@ class RepairEngine extends MonsterEngine {
   admitRepair(from, msg) {
     if (this.state !== LEADER || !this.ready || !this.established)
       throw failure('repair donor is unavailable', Err.NOT_LEADER)
-    if (this.repairRetired.get(from)?.has(msg.memberNonce)) throw failure('repair startup is retired')
+    if (this.repairRetired.get(from)?.has(msg.repairNonce)) throw failure('repair startup is retired')
     if (this.repair) {
-      if (this.repair.target !== from || this.repair.memberNonce !== msg.memberNonce)
+      if (this.repair.target !== from || this.repair.repairNonce !== msg.repairNonce)
         throw failure('another repair is active', Err.REPAIR_BUSY)
       return this.repair
     }
     const repair = {
       target: from,
-      memberNonce: msg.memberNonce,
+      repairNonce: msg.repairNonce,
       phase: PHASE_QUEUED,
       seq: null,
       image: null,
@@ -220,6 +220,21 @@ class RepairEngine extends MonsterEngine {
     }
     this.repair = repair
     this.admitted.delete(from)
+    const state = this.replication.get(from)
+    if (state) {
+      this.executor.cancel(state.retryTimer)
+      state.retryTimer = null
+      for (const cid of [state.cid, ...state.heartbeatCids]) {
+        const waiting = this.requests.get(cid)
+        if (waiting) this.executor.cancel(waiting.timer)
+        this.requests.delete(cid)
+      }
+      state.cid = null
+      state.heartbeatCids.clear()
+      state.cancelled = false
+      state.matchIndex = -1n
+      state.nextIndex = this.seq + 1n
+    }
     repair.timer = this.executor.after(this.repairOptions.repairTimeout, () => {
       if (this.repair !== repair) return
       const fatal = repair.seq !== null && repair.phase !== PHASE_COPY
@@ -241,7 +256,7 @@ class RepairEngine extends MonsterEngine {
       this.state !== LEADER ||
       !repair ||
       repair.target !== from ||
-      repair.memberNonce !== msg.memberNonce ||
+      repair.repairNonce !== msg.repairNonce ||
       (msg.seq !== undefined && msg.seq !== null && msg.seq !== repair.seq)
     ) {
       throw failure('repair attempt is unavailable')
@@ -271,7 +286,7 @@ class RepairEngine extends MonsterEngine {
       retired = new Set()
       this.repairRetired.set(repair.target, retired)
     }
-    retired.add(repair.memberNonce)
+    retired.add(repair.repairNonce)
     this.executor.cancel(repair.timer)
     if (repair.seq !== null) {
       this.proc._repair1.release(this.run, repair.seq)
@@ -284,8 +299,8 @@ class RepairEngine extends MonsterEngine {
       })
     }
     if (installed) {
-      this.repairCompleted.set(repair.target, { nonce: repair.memberNonce, seq: repair.seq })
-      this.admitted.set(repair.target, repair.memberNonce)
+      this.repairCompleted.set(repair.target, { nonce: repair.repairNonce, seq: repair.seq })
+      this.admitted.add(repair.target)
       const state = this.replication.get(repair.target)
       if (state) {
         const waiting = this.requests.get(state.cid)
@@ -359,7 +374,7 @@ class RepairEngine extends MonsterEngine {
       if (msg.type === 'repair_request') result = this.status(this.admitRepair(from, msg))
       else if (
         msg.type === 'repair_installed' &&
-        this.repairCompleted.get(from)?.nonce === msg.memberNonce &&
+        this.repairCompleted.get(from)?.nonce === msg.repairNonce &&
         this.repairCompleted.get(from)?.seq === msg.seq
       )
         result = { seq: msg.seq }
@@ -373,8 +388,8 @@ class RepairEngine extends MonsterEngine {
         } else if (msg.type === 'repair_cancel') {
           const fatal = repair.seq !== null && repair.phase !== PHASE_COPY
           this.endRepair(false)
-          result = {}
           if (fatal) this.fatal(failure('repair cancelled before quorum', Err.REPAIR_TIMEOUT))
+          return true
         } else if (msg.type === 'repair_read') {
           if (repair.phase !== PHASE_COPY) throw failure('repair image is not ready')
           if (msg.source === 'db1') {
@@ -404,7 +419,7 @@ class RepairEngine extends MonsterEngine {
       if (![Err.RPC_ILLEGAL, Err.NOT_LEADER, Err.REPAIR_BUSY, Err.REPAIR_FAILED].includes(err.code)) {
         throw err
       }
-      if (util.isCid(msg.cid)) this.rpcError(from, msg.cid, err)
+      if (util.isRpcCid(msg.cid)) this.rpcError(from, msg.cid, err)
       this.warn(err)
     }
     return true

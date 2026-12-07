@@ -21,7 +21,7 @@ test('election replies use the current request CID without previous-log fields',
     for (const { message } of f.history.filter(item => ['vote_request', 'vote'].includes(item.message.type))) {
       t.notOk('termP' in message || 'seqP' in message, 'votes do not carry a log position')
     }
-    f.input('a', engine => engine.receive(vote.from, { ...vote.message, cid: 'x'.repeat(32) }))
+    f.input('a', engine => engine.receive(vote.from, { ...vote.message, cid: vote.message.cid + 99n }))
     t.equal(candidate.state, 'candidate', 'a reply for another request cannot elect the candidate')
     t.equal(candidate.votes.size, 1, 'unrelated reply contributes no vote')
     f.input('a', engine => engine.receive(vote.from, vote.message))
@@ -171,7 +171,7 @@ test('a repairing target supplies an election vote before its repair deadline', 
     t.equal(target.proc.store.log.elec.term, candidate.engine.term)
     t.equal(target.engine.fatalError, null, 'the target voted without waiting for the repair deadline')
     f.input('c', engine => engine.voteRequest('a', {
-      type: 'vote_request', cid: 'd'.repeat(32), term: candidate.engine.term
+      type: 'vote_request', cid: 999n, term: candidate.engine.term
     }))
     t.ok(f.queue.some(item => item.from === 'c' && item.to === 'a' &&
       item.message.type === 'vote' && item.message.voteGranted === false),

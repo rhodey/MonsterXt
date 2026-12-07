@@ -7,28 +7,29 @@ const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
 const repairBeginSchema = z.looseObject({
   type: z.literal('repair_begin'),
   target: schemas.id,
-  memberNonce: schemas.cid
+  repairNonce: schemas.run
 })
 const clusterRequests = {
-  repair_request: z.looseObject({ cid: schemas.cid }),
-  repair_status: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq.nullable().optional() }),
+  repair_request: z.looseObject({ cid: schemas.rpcCid, repairNonce: schemas.run }),
+  repair_status: z.looseObject({ cid: schemas.rpcCid, seq: schemas.nonnegativeSeq.nullable().optional(), repairNonce: schemas.run }),
   repair_read: z.looseObject({
-    cid: schemas.cid,
+    cid: schemas.rpcCid,
     seq: schemas.nonnegativeSeq,
     source: z.enum(['db1', 'ram']),
     start: z.number().int().min(0),
-    count: z.number().int().min(1)
+    count: z.number().int().min(1),
+    repairNonce: schemas.run
   }),
-  repair_installed: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq }),
-  repair_cancel: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq.nullable().optional() }),
+  repair_installed: z.looseObject({ cid: schemas.rpcCid, seq: schemas.nonnegativeSeq, repairNonce: schemas.run }),
+  repair_cancel: z.looseObject({ seq: schemas.nonnegativeSeq.nullable().optional(), repairNonce: schemas.run }),
   repair_report: z.looseObject({
-    cid: schemas.cid,
+    cid: schemas.rpcCid,
     seq: schemas.nonnegativeSeq,
     checkpointDigest: schemas.digest
   })
 }
 
-const repairBase = requestSchema.extend({ run: schemas.cid, seq: schemas.nonnegativeSeq })
+const repairBase = requestSchema.extend({ run: schemas.run, seq: schemas.nonnegativeSeq })
 const localApplyRequests = {
   repair_ram_pin: repairBase,
   repair_ram_read: repairBase.extend({ offset: z.number().int().min(0), length: z.number().int().min(1) }),
@@ -37,12 +38,12 @@ const localApplyRequests = {
     size: z.number().int().min(0), offset: z.number().int().min(0), data: schemas.buffer }),
   repair_ram_install: repairBase.extend({ checkpointDigest: schemas.digest }),
 }
-const installSchema = requestSchema.extend({ type: z.literal('repair_install'), run: schemas.cid,
+const installSchema = requestSchema.extend({ type: z.literal('repair_install'), run: schemas.run,
   seq: schemas.nonnegativeSeq, digest: schemas.digest })
-const installResultSchema = z.looseObject({ run: schemas.cid, seq: schemas.nonnegativeSeq, digest: schemas.digest })
+const installResultSchema = z.looseObject({ run: schemas.run, seq: schemas.nonnegativeSeq, digest: schemas.digest })
 const repairInputSchemas = {
   repair_install_result: z.looseObject({
-    reply: requestSchema.omit({ type: true }).extend({ run: schemas.cid, seq: schemas.nonnegativeSeq, ramHash: schemas.hash }),
+    reply: requestSchema.omit({ type: true }).extend({ run: schemas.run, seq: schemas.nonnegativeSeq, ramHash: schemas.hash }),
   }),
 }
 for (const type of ['repair_ram_pin', 'repair_ram_read', 'repair_ram_release', 'repair_ram_stage']) {

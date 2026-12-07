@@ -41,7 +41,7 @@ test('a competing repair receives REPAIR_BUSY without replacing the active attem
 
     let cid
     f.input(target, engine => {
-      cid = engine.request(leader.proc.id, { type: 'repair_request' }, engine.rpcTimeout, () => {})
+      cid = engine.request(leader.proc.id, { type: 'repair_request', repairNonce: repair.repairNonce }, engine.rpcTimeout, () => {})
     })
     f.flush()
     const duplicate = f.history.find(({ from, to, message }) =>

@@ -50,12 +50,12 @@ test('empty and variable-length buffer results survive batching and forwarding',
     const follower = c.gates().find(gate => gate !== leader)
     const inputs = [Buffer.alloc(0), Buffer.from([0, 255, 7]), Buffer.alloc(513, 0xa5)]
     const expected = inputs.map(input => Buffer.from(input).reverse())
-    const [, , outcomes] = await follower.appendBatch(inputs)
-    t.deepEqual(outcomes, expected.map(value => ({ status: 'fulfilled', value })))
-    t.ok(outcomes.every(item => Buffer.isBuffer(item.value)))
+    const [, , values] = await follower.appendBatch(inputs)
+    t.deepEqual(values, expected)
+    t.ok(values.every(value => Buffer.isBuffer(value)))
     const [, , value] = await leader.append(Buffer.from([1, 2, 3, 4, 5]))
     t.deepEqual(value, Buffer.from([5, 4, 3, 2, 1]))
-    t.deepEqual(outcomes.map(item => item.value), expected,
+    t.deepEqual(values, expected,
       'later steps do not change earlier owned result buffers')
     await c.settled()
     for (const node of c.nodes.values()) {
@@ -96,10 +96,10 @@ test('batches and forwarded appends agree on outputs and RAM', async (t) => {
   try {
     await admitted(c)
     const leader = c.leader()
-    const [run, seq, outcomes] = await leader.appendBatch([input(1), input(2), Buffer.alloc(0), input(3)])
+    const [run, seq, values] = await leader.appendBatch([input(1), input(2), Buffer.alloc(0), input(3)])
     t.equal(seq, 1n)
     t.equal(run, leader.run)
-    t.deepEqual(outcomes.map((item) => item.value.readUInt32LE()), [1, 3, 3, 6])
+    t.deepEqual(values.map((value) => value.readUInt32LE()), [1, 3, 3, 6])
     const follower = c.gates().find((gate) => gate !== leader)
     const [singleRun, singleSeq, value] = await follower.append(input(5))
     t.equal(singleRun, run)
@@ -162,14 +162,12 @@ test('restarted follower installs DB1 and RAM then continues the same run', asyn
     const [firstRun] = await leader.appendBatch([input(4), input(6)])
     await c.settled()
     const id = c.ids.find((peer) => peer !== leader.id)
-    const oldNonce = c.nodes.get(id).procA.memberNonce
     const previousCalls = c.calls.filter((call) => call.id === id).length
     const replacement = await c.restart(id)
     await until(() => !replacement.procA.engine.repairNeeded &&
       replacement.procA.engine.run === firstRun &&
-      c.nodes.get(leader.id).procA.engine.admitted.get(id) === replacement.procA.memberNonce,
+      c.nodes.get(leader.id).procA.engine.admitted.has(id),
     'repaired follower activated')
-    t.notEqual(replacement.procA.memberNonce, oldNonce)
     t.equal(c.calls.filter((call) => call.id === id).length, previousCalls, 'installation does not replay old commands')
     t.deepEqual(replacement.apply.guest.snapshot(), c.nodes.get(leader.id).apply.guest.snapshot())
     const [run, seq, value] = await leader.append(input(5))
@@ -294,7 +292,8 @@ test('retention cancels a lagging follower and fresh repair restores replication
     dropData = false
     const replacement = await c.restart(lagging)
     await until(() => !replacement.procA.engine.repairNeeded &&
-      c.nodes.get(leader.id).procA.engine.admitted.get(lagging) === replacement.procA.memberNonce,
+      replacement.procA.engine.run === leader.run &&
+      c.nodes.get(leader.id).procA.engine.admitted.has(lagging),
       'retention target repaired')
     const [, , value] = await leader.append(input(5))
     t.equal(value.readUInt32LE(), 15)

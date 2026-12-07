@@ -5,9 +5,9 @@ use monsterxt::{Code, engine::Options, rpc::Rpc};
 #[test]
 fn current_run_cancelled_heartbeat_fences_both_procs_until_fresh_start() {
     let mut p = Protocol::new(&["b", "a", "c"], Options::default());
-    let run = nonce("a");
-    let heartbeat = |cancelled| Rpc::Append {
-        cid: nonce("hb"),
+    let run = run_id("a");
+    let heartbeat = |cid, cancelled| Rpc::Append {
+        cid,
         term: 2,
         seq_p: 0,
         commit_seq: 0,
@@ -16,19 +16,9 @@ fn current_run_cancelled_heartbeat_fences_both_procs_until_fresh_start() {
         data: None,
         repl_cancelled: Some(cancelled),
     };
-    let out = p.peer("a", &run, Some(run.clone()), heartbeat(false));
-    let challenge = rpc(&out, "a", "nonce_request");
-    let ack = p.peer(
-        "a",
-        &run,
-        Some(run.clone()),
-        Rpc::Nonce {
-            cid: challenge.cid().unwrap().into(),
-            requested_nonce: Some(run.clone()),
-        },
-    );
+    let ack = p.peer("a", Some(run), heartbeat(1, false));
     assert!(named(&ack, "ack").is_some());
-    let fenced = p.send("a", heartbeat(true));
+    let fenced = p.send("a", heartbeat(2, true));
     assert!(matching(&fenced, Code::RepairNoRepl));
     for owner in &p.procs {
         assert_eq!(
@@ -56,10 +46,13 @@ fn donor_keeps_normal_retention_during_copy_and_cancels_an_expired_suffix() {
     );
     p.leader();
     p.agreement();
+    let run = p.status.as_ref().unwrap().run.clone().unwrap();
+    let repair_nonce = run_id("c");
     let out = p.send(
         "c",
         Rpc::RepairRequest {
-            cid: nonce("begin"),
+            cid: 10,
+            repair_nonce: repair_nonce.clone(),
         },
     );
     let commit = p.commit(&out);
@@ -67,7 +60,7 @@ fn donor_keeps_normal_retention_during_copy_and_cancels_an_expired_suffix() {
     let ack = Value::Map(vec![
         ("type".into(), "ack".into()),
         ("cid".into(), field(&pin, "cid").unwrap().clone()),
-        ("run".into(), p.nonce.clone().into()),
+        ("run".into(), run.clone().into()),
         ("seq".into(), 3.into()),
         ("size".into(), 16.into()),
         ("ramHash".into(), Value::Binary(RAM.to_vec())),
@@ -79,9 +72,9 @@ fn donor_keeps_normal_retention_during_copy_and_cancels_an_expired_suffix() {
     p.send(
         "b",
         Rpc::RepairReport {
-            cid: nonce("report"),
+            cid: 11,
             seq: 3,
-            checkpoint_digest: monsterxt::protocol::digest_checkpoint(&p.nonce, 3, &MODULE, &RAM)
+            checkpoint_digest: monsterxt::protocol::digest_checkpoint(&run, 3, &MODULE, &RAM)
                 .unwrap(),
         },
     );
@@ -93,8 +86,9 @@ fn donor_keeps_normal_retention_during_copy_and_cancels_an_expired_suffix() {
     let confirm = p.send(
         "c",
         Rpc::RepairInstalled {
-            cid: nonce("installed"),
+            cid: 12,
             seq: 3,
+            repair_nonce,
         },
     );
     assert!(named(&confirm, "repair_ram_release").is_some());

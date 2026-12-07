@@ -2,45 +2,40 @@ syntax = "proto3";
 package monsterxt;
 
 // One cluster RPC. The transport checksum covers this entire message.
-// Member names are strings. Each generated CID or nonce is exactly 16 bytes.
+// Member names are strings. Run and repair nonces are non-zero 64-bit values (fixed64).
+// Request/reply RPCs carry a uint64 cid; one-way messages omit cid.
 message Peer {
   string to = 1;
   string from = 2;
-  bytes cid = 3;
-  bytes member_nonce = 4;
-  optional bytes to_nonce = 5;
-  optional bytes run = 6;
+  optional uint64 cid = 3;
+  optional fixed64 run = 4;
 
   oneof body {
-    Append append = 7;
-    AppendAck append_ack = 8;
-    MonsterOutcome monster_outcome = 9;
-    FwdCmd fwd_cmd = 10;
-    CmdAck cmd_ack = 11;
-    VoteRequest vote_request = 12;
-    Vote vote = 13;
-    ErrorReply err = 14;
-    MonsterOutcomeRequest monster_outcome_request = 15;
-    MonsterTrap monster_trap = 16;
-    NonceRequest nonce_request = 17;
-    Nonce nonce = 18;
-    Ack ack = 19;
-    RepairRequest repair_request = 20;
-    RepairStatus repair_status = 21;
-    RepairReport repair_report = 22;
-    RepairRead repair_read = 23;
-    RepairInstalled repair_installed = 24;
-    RepairCancel repair_cancel = 25;
-    RepairInventoryAck repair_inventory_ack = 26;
-    RepairPagesAck repair_pages_ack = 27;
-    RepairRamAck repair_ram_ack = 28;
-    RepairInstalledAck repair_installed_ack = 29;
-    Commit commit = 30;
+    Append append = 5;
+    AppendAck append_ack = 6;
+    MonsterOutcome monster_outcome = 7;
+    FwdCmd fwd_cmd = 8;
+    CmdAck cmd_ack = 9;
+    VoteRequest vote_request = 10;
+    Vote vote = 11;
+    ErrorReply err = 12;
+    MonsterOutcomeRequest monster_outcome_request = 13;
+    MonsterTrap monster_trap = 14;
+    Ack ack = 15;
+    RepairRequest repair_request = 16;
+    RepairStatus repair_status = 17;
+    RepairReport repair_report = 18;
+    RepairRead repair_read = 19;
+    RepairInstalled repair_installed = 20;
+    RepairCancel repair_cancel = 21;
+    RepairInventoryAck repair_inventory_ack = 22;
+    RepairPagesAck repair_pages_ack = 23;
+    RepairRamAck repair_ram_ack = 24;
+    RepairInstalledAck repair_installed_ack = 25;
+    Commit commit = 26;
   }
 }
 
-message NonceRequest {}
-message Nonce { optional bytes requested_nonce = 1; }
 message VoteRequest { optional int64 term = 1; }
 message Vote {
   optional int64 term = 1;
@@ -94,8 +89,11 @@ message MonsterOutcome {
 message MonsterOutcomeRequest { optional int64 cmd_seq = 1; }
 message MonsterTrap { optional int64 cmd_seq = 1; }
 
-message RepairRequest {}
-message RepairStatus { optional int64 seq = 1; }
+message RepairRequest { optional fixed64 repair_nonce = 1; }
+message RepairStatus {
+  optional int64 seq = 1;
+  optional fixed64 repair_nonce = 2;
+}
 message RepairReport {
   optional int64 seq = 1;
   bytes checkpoint_digest = 2;
@@ -105,9 +103,16 @@ message RepairRead {
   string source = 2; // "db1" or "ram"
   uint64 start = 3;
   uint64 count = 4;
+  optional fixed64 repair_nonce = 5;
 }
-message RepairInstalled { optional int64 seq = 1; }
-message RepairCancel { optional int64 seq = 1; }
+message RepairInstalled {
+  optional int64 seq = 1;
+  optional fixed64 repair_nonce = 2;
+}
+message RepairCancel {
+  optional int64 seq = 1;
+  optional fixed64 repair_nonce = 2;
+}
 message RepairInstalledAck {
   optional int64 term = 1;
   optional int64 seq = 2;
@@ -136,4 +141,31 @@ message RepairRamAck {
   optional int64 seq = 2;
   uint64 start = 3;
   bytes data = 4;
+}
+
+// Gate-only cluster message. Prefixed with a single 0x01 byte on the wire
+// (under the transport checksum) so it never collides with a Peer protobuf tag.
+message GatePeer {
+  string to = 1;
+  string from = 2;
+  fixed64 run = 3;
+
+  oneof body {
+    ClockReq clock_req = 4;
+    ClockRes clock_res = 5;
+    Sample sample = 6;
+  }
+}
+
+message ClockReq {
+  optional uint64 t1 = 1;
+}
+message ClockRes {
+  optional uint64 t1 = 1;
+  optional uint64 t2 = 2;
+  optional uint64 t3 = 3;
+}
+message Sample {
+  optional uint64 timestamp = 1;
+  bytes data = 2;
 }

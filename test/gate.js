@@ -13,17 +13,16 @@ const procs = ['procA', 'procB']
 const contribution = (role, payload) => wire.checksum(payload)
 const frame = (payload) => wire.framePayload(payload, wire.checksum(payload))
 const votePayload = (from, to) => wirePeer.encodePeer({ to, message: {
-  type: 'vote_request', from, term: 1n, cid: '1'.repeat(32),
-  memberNonce: '2'.repeat(32), toNonce: null, run: null,
+  type: 'vote_request', from, term: 1n, cid: 1n, run: null,
 } })
 const immediate = () => new Promise((resolve) => setImmediate(resolve))
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const status = (fields = {}) => ({
-  state: 'leader', leader: 'a', run: 'a'.repeat(32), term: 1n, seq: 3n,
+  state: 'leader', leader: 'a', run: 'a'.repeat(16), term: 1n, seq: 3n,
   commitSeq: 3n, followers: ['b'], ...fields,
 })
 const execution = (cid, tickCount = 2n) => ({
-  type: 'execute', run: 'a'.repeat(32), cid, tickCount, seq: 1n,
+  type: 'execute', run: 'a'.repeat(16), cid, tickCount, seq: 1n,
   entryHash: Buffer.alloc(CMD_CHK_BYTES), items: [Buffer.from('work')], matchIndex: [0n, 0n, 0n],
 })
 const executionReply = (message) => ({
@@ -81,7 +80,7 @@ function harness(options = {}) {
 
 const client = (input, values = input.items.map((buf) => [0, Buffer.from(buf)])) =>
   wire.encodePayload({
-    to: 'gate', message: { type: 'ack', run: 'a'.repeat(32), clientId: input.clientId, cmdSeq: 3n, results: values },
+    to: 'gate', message: { type: 'ack', run: 'a'.repeat(16), clientId: input.clientId, cmdSeq: 3n, results: values },
   })
 
 const fence = (code = Err.REPAIR_NO_QUORUM) => wire.encodePayload({
@@ -137,7 +136,7 @@ test('Gate sends each ordered operation directly in its type field', async (t) =
   })
   try {
     await h.gate.open()
-    t.deepEqual(await h.gate.append(Buffer.from('work')), ['a'.repeat(32), 3n, Buffer.from('work')])
+    t.deepEqual(await h.gate.append(Buffer.from('work')), ['a'.repeat(16), 3n, Buffer.from('work')])
     h.gate.onReceive(remote)
     await delay(10)
     await h.gate.drainCmd()
@@ -183,7 +182,7 @@ test('Gate duplicate client IDs reject the new call without replacing or queuing
       .map(({ message }) => message.items[0].toString()), ['first', 'first'],
     'only the original call reaches the two Procs')
     for (const complete of completions) { complete() }
-    t.deepEqual(await first, ['a'.repeat(32), 3n, Buffer.from('first')], 'the original caller still receives its result')
+    t.deepEqual(await first, ['a'.repeat(16), 3n, Buffer.from('first')], 'the original caller still receives its result')
     t.equal(h.gate._clients.size, 0)
     t.ok(h.gate.isOpen)
     t.deepEqual(h.errors, [])
@@ -441,7 +440,7 @@ test('Gate drops corrupt remote frames without cancelling pending commands', asy
     t.equal(h.gate.tickCount, tickCount, 'rejected frames do not advance the ordered clock')
     t.equal(h.sent.length, 0, 'corrupt requests receive no response')
     for (const complete of completions) { complete() }
-    t.deepEqual(await pending, ['a'.repeat(32), 3n, Buffer.from('pending')], 'healthy completion still resolves the command')
+    t.deepEqual(await pending, ['a'.repeat(16), 3n, Buffer.from('pending')], 'healthy completion still resolves the command')
     await immediate()
     t.notOk(h.requests.some(({ message }) => message.type === 'cluster_message'), 'corrupt frames are never fanned out')
     h.gate.onReceive(good)
@@ -484,7 +483,7 @@ test('Gate transport failures warn and close cancels awaiting leader', async (t)
     send() { throw new Error('lost transport') },
   })
   await h.gate.open()
-  t.deepEqual(await h.gate.append(Buffer.from('one')), ['a'.repeat(32), 3n, Buffer.from('one')])
+  t.deepEqual(await h.gate.append(Buffer.from('one')), ['a'.repeat(16), 3n, Buffer.from('one')])
   t.equal(h.warnings[0].code, Err.SEND_ERROR)
   const waiting = h.gate.awaitLeader().catch((err) => err)
   await h.gate.close()
@@ -869,7 +868,7 @@ test('Gate rejects diagnostic and unknown event outputs instead of forwarding th
 
 test('Gate preserves supported protocol events', async (t) => {
   const status = {
-    state: 'leader', leader: 'a', run: 'a'.repeat(32), term: 1n, seq: 4n,
+    state: 'leader', leader: 'a', run: 'a'.repeat(16), term: 1n, seq: 4n,
     commitSeq: 4n, followers: ['b'],
   }
   const messages = [
@@ -890,7 +889,7 @@ test('Gate preserves supported protocol events', async (t) => {
   for (const { type } of messages) { h.gate.on(type, (value) => events.push([type, value])) }
   try {
     await h.gate.open()
-    t.deepEqual(await h.gate.append(Buffer.from('work')), ['a'.repeat(32), 3n, Buffer.from('work')])
+    t.deepEqual(await h.gate.append(Buffer.from('work')), ['a'.repeat(16), 3n, Buffer.from('work')])
     t.deepEqual(events.map(([type]) => type), messages.map(({ type }) => type))
     t.deepEqual(events[0][1], status, 'change contains only the status fields')
     t.equal(events[1][1], 3n)
@@ -909,7 +908,7 @@ test('awaitLeader waits for a known leader without requiring committed or applie
       outputs: (input) => input.type === 'append' ? [wire.encodePayload({
         to: 'gate',
         message: { type: 'change', status: {
-          state, leader, run: 'a'.repeat(32), term: 2n, seq: -1n,
+          state, leader, run: 'a'.repeat(16), term: 2n, seq: -1n,
           commitSeq: -1n, followers: [],
         } },
       }), client(input)] : [],
@@ -1123,7 +1122,7 @@ test('Gate invalid command results stop before releasing further outputs', async
       const h = harness({ outputs(input) {
         if (input.type !== 'append') { return [] }
         return [wire.encodePayload({ to: 'gate', message: {
-          type: 'ack', run: 'a'.repeat(32), clientId: input.clientId, cmdSeq: 3n,
+          type: 'ack', run: 'a'.repeat(16), clientId: input.clientId, cmdSeq: 3n,
           results: input.items.map(() => [0, Buffer.from('ok')]), ...fields,
         } }), votePayload('a', 'b'), client(input)]
       } })
@@ -1175,17 +1174,15 @@ test('Gate protocol errors and encoded application errors remain nonfatal', asyn
       t.equal(h.gate._clients.size, 0, 'protocol ERR removes its pending client')
     }
     mode = 'outcomes'
-    t.deepEqual(await h.gate.append(applicationError), ['a'.repeat(32), 3n, applicationError], 'an encoded application error is an ordinary Buffer result')
-    const [run, seq, outcomes] = await h.gate.appendBatch([applicationError, Buffer.from('keep')])
-    t.equal(run, 'a'.repeat(32))
+    t.deepEqual(await h.gate.append(applicationError), ['a'.repeat(16), 3n, applicationError], 'an encoded application error is an ordinary Buffer result')
+    const [run, seq, values] = await h.gate.appendBatch([applicationError, Buffer.from('keep')])
+    t.equal(run, 'a'.repeat(16))
     t.equal(seq, 3n)
-    t.deepEqual(outcomes, [
-      { status: 'fulfilled', value: applicationError },
-      { status: 'fulfilled', value: Buffer.from('keep') },
-    ], 'all batch results remain ordinary application bytes')
+    t.deepEqual(values, [applicationError, Buffer.from('keep')],
+      'all batch results remain ordinary application bytes')
     t.ok(h.gate.isOpen, 'encoded application errors leave Gate running')
     t.deepEqual(h.errors, [], 'protocol and application results do not emit Gate errors')
-    t.deepEqual(await h.gate.append(Buffer.from('next')), ['a'.repeat(32), 3n, Buffer.from('next')])
+    t.deepEqual(await h.gate.append(Buffer.from('next')), ['a'.repeat(16), 3n, Buffer.from('next')])
   } finally { await h.gate.close() }
   t.end()
 })

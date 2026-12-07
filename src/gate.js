@@ -6,6 +6,7 @@ import * as wirePeer from './wire-peer.js'
 import * as utilm from './utilm.js'
 import { oneShot } from './util.js'
 import { FOLLOWER, LEADER } from './raft.js'
+import { RunClock, normalizeClockOptions } from './clock.js'
 
 const PROCS = ['procA', 'procB']
 const COMPONENTS = [...PROCS, 'apply']
@@ -50,6 +51,9 @@ class Gate extends EventEmitter {
         throw illegal(`${name} must be a positive safe integer`)
       }
     }
+    const clock = normalizeClockOptions(opts)
+    this.maxSamples = clock.maxSamples
+    this.clockSyncInterval = clock.clockSyncInterval
     this.tickCount = 0n
     this.timems = 0
     this.state = FOLLOWER
@@ -79,9 +83,16 @@ class Gate extends EventEmitter {
     this._tickQueued = false
     this._tickTimer = null
     this._seed = null
-    this.memberNonce = null
     this.run = null
     this._installWork = null
+    this._clock = new RunClock({
+      id: this.id,
+      nodes: this.nodes,
+      maxSamples: this.maxSamples,
+      clockSyncInterval: this.clockSyncInterval,
+      send: (to, frame) => this._sendCluster(to, frame),
+      warn: (err) => this._emitSafe('warn', err),
+    })
   }
 
   get isOpen() { return this._open && !this._stopped }
@@ -103,12 +114,26 @@ class Gate extends EventEmitter {
     }
   }
 
+  _sendCluster(to, frame) {
+    try {
+      const sent = this._send(to, frame)
+      Promise.resolve(sent).catch((err) => this._sendFailure(err))
+    } catch (err) { this._sendFailure(err) }
+  }
+
+  _emitClock(run) {
+    if (!this.isOpen || run === null || this.run !== run || this.leader === null) { return }
+    if (this._clock.now(true) === null) { return }
+    this._emitSafe('clock', run)
+  }
+
   _emitEvent(value) {
     utilm.validateEvent(value, this.nodes, this.id)
     const { status, ...message } = value
     for (const key of ['state', 'leader', 'term', 'seq', 'commitSeq', 'followers', 'run']) {
       this[key] = status[key]
     }
+    const { readyRun, shouldProbe } = this._clock.onStatus(status)
     if (message.type === 'change') {
       this._emitSafe('change', status)
     } else if (message.type === 'commit') {
@@ -116,6 +141,8 @@ class Gate extends EventEmitter {
     } else {
       this._emitSafe(message.type, message)
     }
+    if (shouldProbe && this.isOpen) { this._clock.startProbe() }
+    if (readyRun !== null) { this._emitClock(readyRun) }
   }
 
   _clientResult(message) {
@@ -180,10 +207,25 @@ class Gate extends EventEmitter {
       throw illegal('data must be non-empty array of buffers')
     }
     const result = await this._clientApiCall('append', { items })
-    return [result.run, result.cmdSeq, utilm.outcomesPublic(result.results)]
+    return [result.run, result.cmdSeq, result.results.map(([, value]) => value)]
+  }
+
+  now() {
+    return this._clock.now(this.isOpen)
+  }
+
+  sample(data) {
+    return this._clock.sample(data, this.isOpen)
+  }
+
+  samples() {
+    return this._clock.samples(this.isOpen)
   }
 
   awaitEvent(type, matches = () => true) {
+    if (type === 'clock' && !this._clock.enabled) {
+      return Promise.reject(illegal('clock and sampling are disabled'))
+    }
     const isClose = type === 'close'
     if (!isClose && !this.isOpen) {
       return Promise.reject(this._shutdownError ?? nodeClosed())
@@ -228,6 +270,7 @@ class Gate extends EventEmitter {
     this._shutdownError = err
     clearTimeout(this._tickTimer)
     this._tickTimer = null
+    this._clock.reset()
     for (const request of [...this._requests.values()]) { request.finish(err) }
     for (const pending of [...this._clients.values()]) { pending.finish(err) }
     for (const fail of [...this._eventWaiters]) { fail(err) }
@@ -287,7 +330,7 @@ class Gate extends EventEmitter {
   async _hello(to) {
     while (!this._stopped) {
       try {
-        const message = { type: 'hello', seed: this._seed, memberNonce: this.memberNonce }
+        const message = { type: 'hello', seed: this._seed }
         const reply = await this._request(to, message)
         this._helloDone.add(to)
         return reply
@@ -346,10 +389,7 @@ class Gate extends EventEmitter {
     const peer = wirePeer.peerDestination(payload)
     if (peer !== null) {
       if (!this.nodes.includes(peer) || peer === this.id) throw rpcIllegal('output has invalid destination')
-      try {
-        const sent = this._send(peer, wire.framePayload(payload, hash))
-        Promise.resolve(sent).catch((err) => this._sendFailure(err))
-      } catch (err) { this._sendFailure(err) }
+      this._sendCluster(peer, wire.framePayload(payload, hash))
       return
     }
     const { to, message } = utilm.parseOutput(payload)
@@ -455,10 +495,16 @@ class Gate extends EventEmitter {
   onReceive(frame, from = null) {
     if (from !== null) { return this._receiveLocal(frame, from) }
     if (this._stopped || (!this._opening && !this._open)) { return }
+    let payload
     try {
-      wire.verifyFrame(frame)
+      payload = wire.verifyFrame(frame)
     } catch (err) {
       this._emitSafe('warn', Err.wrapError(err, null, 'cluster frame: '))
+      return
+    }
+    if (wirePeer.isGatePeer(payload)) {
+      const readyRun = this._clock.onReceive(payload)
+      if (readyRun !== null) { this._emitClock(readyRun) }
       return
     }
     this._enqueue({ type: 'cluster_message', frame })
@@ -494,7 +540,6 @@ class Gate extends EventEmitter {
     if (this._stopped) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
     if (this._openWork !== null) { return this._openWork }
     this._opening = true
-    this.memberNonce = crypto.randomBytes(16).toString('hex')
     do { this._seed = crypto.randomBytes(16) } while (this._seed.every((byte) => byte === 0))
     this._openWork = (async () => {
       const hellos = await Promise.all(COMPONENTS.map((to) => this._hello(to)))

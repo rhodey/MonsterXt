@@ -13,7 +13,7 @@ no findings
 
 ## `receive`
 
-Establishes startup identity, opens fresh DB1, and starts protocol execution.
+Opens fresh DB1 and starts protocol execution.
 
 ### findings
 

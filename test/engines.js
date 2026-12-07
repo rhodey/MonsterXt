@@ -98,19 +98,22 @@ test('data replication ACK loss delays execution and retry executes each item on
   t.end()
 })
 
-test('old startup traffic is ignored before it can initialize a restarted follower', (t) => {
+test('restarted follower enters repair when receiving an established run append', (t) => {
   const f = engines()
   try {
     f.until(() => f.leader()?.engine.admitted.size === 3)
     const leader = f.leader()
+    f.submit(leader.proc.id, [1])
+    f.until(() => [...f.nodes.values()].every((node) => node.engine.appliedSeq === 2n))
     const peer = [...f.nodes.keys()].find((id) => id !== leader.proc.id)
     const old = f.history.find(
-      (item) => item.to === peer && item.message.type === 'append' && item.message.toNonce === peer.repeat(32)
+      (item) => item.to === peer && item.message.type === 'append' && item.message.established
     )
     const fresh = f.restart(peer)
     f.input(peer, (engine) => engine.receive(old.from, old.message))
-    t.equal(fresh.engine.run, null, 'old destination nonce cannot establish a run')
-    t.equal(fresh.engine.log.seq, -1n, 'old traffic cannot install genesis')
+    t.equal(fresh.engine.run, leader.engine.run, 'established append records the active run for repair')
+    t.ok(fresh.engine.repairNeeded, 'restarted follower enters repair instead of genesis')
+    t.equal(fresh.engine.log.seq, -1n, 'restarted follower does not install genesis')
   } finally {
     f.close()
   }
@@ -288,7 +291,7 @@ test('an old repair request cannot displace a member after two successful repair
     f.flush()
     for (let count = 0; count < 30; count++) f.tick()
     t.equal(leader.engine.seq, seq, 'old request did not append another marker')
-    t.equal(leader.engine.peerNonces.get(id), current.engine.memberNonce, 'current member nonce retained')
+    t.ok(leader.engine.admitted.has(id), 'current member remains admitted')
     t.notOk(current.engine.repairNeeded, 'installed member remains live')
     t.notOk(current.engine.fatalError, 'stale repair request did not force restart')
     f.submit(leader.proc.id, [2])
@@ -299,128 +302,6 @@ test('an old repair request cannot displace a member after two successful repair
   }
   t.end()
 })
-
-test('an active RPC counts only the responding startup it addressed', (t) => {
-  const f = engines()
-  try {
-    f.until(() => f.leader()?.engine.admitted.size === 3)
-    const leader = f.leader()
-    const peer = [...f.nodes.keys()].find((id) => id !== leader.proc.id)
-    const nonce = leader.engine.peerNonces.get(peer)
-    let cid
-    let completed = false
-    f.input(leader.proc.id, (engine) => {
-      cid = engine.request(peer, { type: 'repair_status' }, 100, () => {
-        completed = true
-      })
-    })
-    const reply = {
-      type: 'ack',
-      from: peer,
-      memberNonce: 'x'.repeat(32),
-      toNonce: leader.engine.memberNonce,
-      run: leader.engine.run,
-      term: leader.engine.term,
-      cid
-    }
-    f.input(leader.proc.id, (engine) => engine.receive(peer, reply))
-    t.notOk(completed, 'another startup cannot complete the pending request')
-    t.equal(leader.engine.peerNonces.get(peer), nonce, 'rejected reply cannot replace the known peer nonce')
-    f.input(leader.proc.id, (engine) => engine.receive(peer, { ...reply, memberNonce: nonce }))
-    t.ok(completed, 'the addressed startup completes its request')
-  } finally {
-    f.close()
-  }
-  t.end()
-})
-
-test('a previously unseen delayed sender startup must pass fresh discovery', (t) => {
-  const f = engines()
-  try {
-    f.until(() => f.leader()?.engine.admitted.size === 3)
-    const leader = f.leader()
-    f.submit(leader.proc.id, [1])
-    f.until(() => [...f.nodes.values()].every((node) => node.engine.appliedSeq === 2n))
-    const id = [...f.nodes.keys()].find((id) => id !== leader.proc.id)
-    let delayed
-    const old = f.restart(id)
-    f.drop = (item) => {
-      if (item.to === id && item.message.type === 'append') return true
-      if (
-        item.from === id &&
-        item.to === leader.proc.id &&
-        item.message.type === 'vote_request' &&
-        item.message.toNonce === leader.engine.memberNonce
-      ) {
-        delayed = item
-        return true
-      }
-      return item.from === id && item.to !== leader.proc.id
-    }
-    f.until(() => delayed)
-    t.notEqual(
-      leader.engine.peerNonces.get(id),
-      old.engine.memberNonce,
-      'old startup was never admitted to receiver discovery'
-    )
-    f.drop = () => false
-    const current = f.restart(id)
-    f.until(() => current.engine.appliedSeq === 3n && !current.engine.repairNeeded)
-    f.input(leader.proc.id, (engine) => engine.receive(id, delayed.message))
-    f.flush()
-    t.equal(
-      leader.engine.peerNonces.get(id),
-      current.engine.memberNonce,
-      'fresh nonce challenge preserves the current live peer'
-    )
-    f.submit(leader.proc.id, [2])
-    f.until(() => [...f.nodes.values()].every((node) => node.memory.readUInt32LE() === 3))
-    t.notOk(current.engine.fatalError, 'current peer remains available after delayed old packet')
-  } finally {
-    f.close()
-  }
-  t.end()
-})
-
-test('a delayed nonce response cannot supersede a newer confirmed startup', (t) => {
-  const f = engines()
-  try {
-    f.until(() => f.leader()?.engine.admitted.size === 3)
-    const leader = f.leader()
-    f.submit(leader.proc.id, [1])
-    f.until(() => [...f.nodes.values()].every((node) => node.engine.appliedSeq === 2n))
-    const id = [...f.nodes.keys()].find((id) => id !== leader.proc.id)
-    let delayed
-    f.restart(id)
-    f.drop = (item) => {
-      if (item.from === id && item.to === leader.proc.id && item.message.type === 'nonce') {
-        delayed ??= item
-        return true
-      }
-      return false
-    }
-    f.until(() => delayed)
-    f.drop = () => false
-    const current = f.restart(id)
-    f.until(() => current.engine.appliedSeq === 3n && !current.engine.repairNeeded)
-    f.input(leader.proc.id, (engine) => engine.receive(id, delayed.message))
-    f.flush()
-    t.equal(
-      leader.engine.peerNonces.get(id),
-      current.engine.memberNonce,
-      'older challenge response cannot roll back confirmed identity'
-    )
-    t.equal(
-      leader.engine.admitted.get(id),
-      current.engine.memberNonce,
-      'readiness remains bound to installed startup'
-    )
-  } finally {
-    f.close()
-  }
-  t.end()
-})
-
 
 test('missing command outcomes end the run with an outcome timeout', t => {
   const f = engines()

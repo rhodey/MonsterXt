@@ -51,10 +51,10 @@ for (const sample of [1n, 2n]) {
 }
 ```
 
-[wasm/step.c](wasm/step.c) implements a rolling average with an `8` item window and
+[wasm/step.c](wasm/step.c) implements a rolling sum with an `8` item window and
 so append `1` then `2` gives `3`. `send(to, frame)` and `localSend(to, frame)`
-allow MonsterXt to be transport agnostic. send is allowed to be lossy and unordered
-but localSend is required to be reliable and ordered. frame is Buffer for both. See
+allow MonsterXt to be transport agnostic. send must be ordered but is allowed to be
+lossy. localSend must be ordered and reliable. frame is Buffer for both. See
 [example2/](example2/) for a demo using TCP between nodes and Unix Domain Sockets
 between local processes.
 
@@ -79,16 +79,28 @@ uint8_t *output_buffer(void);
 ### Commands
 
 ```js
-const [run, seq, value] = await node.append(buffer)
-const [batchRun, batchSeq, outcomes] = await node.appendBatch(buffers)
+const [run, seq, value] = await gate.append(buffer)
+const [batchRun, batchSeq, batchValues] = await gate.appendBatch(buffers)
 ```
 
 Commands (buffers) may be appended through any node (gate). Run identifies a
-unique sequence starting at 1. Seq starts at 1 and increments for every append
-or appendBatch. Batches share a Seq and idx is used for inner-batch identity.
-Value is the output buffer and outcomes is an Array like `[{ status: 'fulfilled', value: Buffer }]`.
+unique sequence starting at 1. Seq increments for every append or appendBatch.
+Batches share a Seq and idx is used for inner-batch identity. Value is the output
+buffer and batchValues is an array of output buffers.
 
-Useful public state includes `.id`, `.state`, and `.isOpen`. Public events include `change`, `warn`, and `error`.
+```js
+const nowNs = gate.now() // run-relative nanoseconds
+const tsNs = gate.sample(buffer) // auto stamp with now() and send to leader
+const [run, entries] = gate.samples() ?? [] // leader: [run, [[from, tsNs, buffer], ...]]
+```
+
+now(), sample(), and samples() provide a pattern for forwarding sensor readings
+as buffers onto the leader who can encode them and append or appendBatch as they
+please. A clock sync protocol is running in the background to auto stamp the
+samples/buffers.
+
+Useful public state includes `.id`, `.state`, and `.isOpen`. Public events
+include `change`, `warn`, and `error`.
 
 ### Retention, Repair
 
@@ -104,13 +116,15 @@ const opts = {
   repairPages: 32,
   repairTimeout: 3_000,
 }
-const proc = new MonsterProc('procA', id, nodeIds, localSend(role), opts)
+const proc = new MonsterProc(
+  'procA', id, nodeIds, localSend, opts
+)
 ```
 
 At `keepTrigger` applied log entries, retention prunes back to `keepTarget`.
 `repairPages` limits Raft log pages per RPC and sets the RAM RPC size in units
-of 4,096 bytes. The defaults equate to 128 KiB of RAM per RPC and a 3-second repair
-deadline. Size retention so the target can catch up after repair.
+of 4,096 bytes. The defaults equate to 128 KiB of RAM per repair RPC and a 3-second
+repair deadline. Size retention so the target can catch up after repair.
 
 ### Examples
 
@@ -136,10 +150,10 @@ onboard: they're running the flight control loop on Xt.
 
 | Batch size | Latency (p95 ms) | Throughput (CMD/s) |
 | ---: | ---: | ---: |
-| 1 | 0.365 | 3,800 |
-| 256 | 0.928 | 305,864 |
-| 512 | 1.455 | 360,188 |
-| 1024 | 2.496 | 402,192 |
+| 1 | 0.356 | 3,784 |
+| 256 | 0.918 | 303,143 |
+| 512 | 1.467 | 347,394 |
+| 1024 | 2.542 | 390,727 |
 
 ### Collaborations
 
@@ -150,7 +164,7 @@ Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.5.0`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.6.0`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype:
 
 ```sh

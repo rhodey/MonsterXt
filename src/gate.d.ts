@@ -1,6 +1,6 @@
 import type { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
-import type { CommandOutcome, DiagnosticEvents, Send } from './types.js'
+import type { DiagnosticEvents, Send } from './types.js'
 
 export interface GateOptions {
   /** Milliseconds; defaults to 10. */
@@ -9,6 +9,10 @@ export interface GateOptions {
   localTimeout?: number
   /** Local execution watchdog in milliseconds; defaults to twice Proc's appendTimeout. */
   applyTimeout?: number
+  /** Maximum buffered samples at the leader; defaults to 1,024. Set both to 0 to disable. */
+  maxSamples?: number
+  /** Steady-state follower clock sync interval in milliseconds; defaults to 500. Set both to 0 to disable. */
+  clockSyncInterval?: number
 
 }
 
@@ -43,6 +47,7 @@ export interface GateEvents extends DiagnosticEvents {
   commit: [seq: bigint]
   cmd: [event: CmdEvent]
   sync: [event: SyncEvent]
+  clock: [run: string]
 }
 
 /** Commands and successful results are application-encoded Buffers. */
@@ -55,13 +60,14 @@ export class Gate extends EventEmitter<GateEvents> {
     opts?: GateOptions | (() => GateOptions),
   )
   id: string
-  memberNonce: string | null
   nodes: string[]
   readonly isOpen: boolean
   tickInterval: number
   localTimeout: number
   /** Null until startup resolves the inherited timeout, unless explicitly configured. */
   applyTimeout: number | null
+  maxSamples: number
+  clockSyncInterval: number
   tickCount: bigint
   timems: number
   state: ChangeEvent['state']
@@ -81,7 +87,13 @@ export class Gate extends EventEmitter<GateEvents> {
   /** Submission transfers Buffer ownership, including after a timeout. */
   append(data: Buffer): Promise<[run: string, seq: bigint, value: Buffer]>
   /** Submission transfers ownership of the array and its Buffers, including after a timeout. */
-  appendBatch(items: readonly Buffer[]): Promise<[run: string, seq: bigint, outcomes: CommandOutcome[]]>
+  appendBatch(items: readonly Buffer[]): Promise<[run: string, seq: bigint, values: Buffer[]]>
+  /** Run-relative monotonic time in nanoseconds, or null until synced to an active run. */
+  now(): bigint | null
+  /** Timestamp a sample and queue locally (leader) or forward to the leader (follower). */
+  sample(data: Buffer): bigint | null
+  /** Drain leader-buffered samples sorted by timestamp, or null when not leader. */
+  samples(): [run: string, entries: Array<[from: string, timestamp: bigint, data: Buffer]>] | null
   /** Wait until this member is the leader or knows a leader. */
   awaitLeader(): Promise<void>
   awaitEvent<K extends keyof GateEvents>(

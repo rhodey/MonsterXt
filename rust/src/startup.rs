@@ -1,4 +1,4 @@
-//! Startup establishes the shared seed/member nonce and opens private DB1.
+//! Startup establishes the shared seed and opens private DB1.
 use crate::{
     engine,
     error::{Code, Error, Result},
@@ -17,7 +17,6 @@ pub(crate) enum StartupAction {
 
 pub(crate) struct Startup {
     seed: Option<[u8; 16]>,
-    member_nonce: Option<String>,
     opened: bool,
     options: engine::Options,
 }
@@ -25,18 +24,12 @@ impl Startup {
     pub fn new(options: &engine::Options) -> Self {
         Self {
             seed: None,
-            member_nonce: None,
             opened: false,
             options: options.clone(),
         }
     }
     pub fn seed(&self) -> Result<[u8; 16]> {
         self.seed
-            .ok_or_else(|| Error::new(Code::MonsterIllegal, "Proc has not received hello"))
-    }
-    pub fn member_nonce(&self) -> Result<&str> {
-        self.member_nonce
-            .as_deref()
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Proc has not received hello"))
     }
     pub fn is_opened(&self) -> bool {
@@ -48,14 +41,11 @@ impl Startup {
         store: &mut ProtocolStore,
     ) -> Result<StartupAction> {
         match request {
-            StartupRequest::Hello {
-                seed, member_nonce, ..
-            } if !self.opened => {
-                if *seed == [0; 16] || !crate::repair::types::is_cid(member_nonce) {
+            StartupRequest::Hello { seed, .. } if !self.opened => {
+                if *seed == [0; 16] {
                     return Err(Error::new(Code::RpcIllegal, "Proc hello is illegal"));
                 }
                 self.seed = Some(*seed);
-                self.member_nonce = Some(member_nonce.clone());
                 Ok(StartupAction::Hello {
                     append_timeout: self.options.append_timeout,
                     repair: RepairSettings {

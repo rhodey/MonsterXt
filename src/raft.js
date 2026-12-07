@@ -5,6 +5,13 @@ import { errorToWire, errorFromWire } from './wire.js'
 const FOLLOWER = 'follower'
 const CANDIDATE = 'candidate'
 const LEADER = 'leader'
+const ONE_WAY_TYPES = new Set([
+  'commit',
+  'monster_outcome',
+  'monster_outcome_request',
+  'monster_trap',
+  'repair_cancel'
+])
 
 const min = (a, b) => (a < b ? a : b)
 const max = (a, b) => (a > b ? a : b)
@@ -28,20 +35,17 @@ class RaftEngine {
     }
     this.id = id
     this.proc = proc
-    this.memberNonce = proc.memberNonce
-    this.peerNonces = new Map()
-    this.discoveries = new Map()
-    this.peerChallenges = new Map()
     this.run = null
     this.ready = false
     this.repairNeeded = false
     this.established = false
-    this.admitted = new Map()
+    this.admitted = new Set()
     this.voteCid = null
     this.store = proc.store
     this.log = this.store.log
     this.executor = proc.executor
     this.random = proc.random
+    this.nextCid = BigInt(this.random.int(1, 0xffffffff))
     this.output = proc.output.bind(proc)
     this.queueLocalEvent = proc.queueLocalEvent.bind(proc)
     this.opts = util.normalizeRaftOptions(opts)
@@ -99,90 +103,27 @@ class RaftEngine {
     this.queueLocalEvent('warn', err)
   }
 
+  nextRpcCid() {
+    const cid = this.nextCid
+    this.nextCid += 1n
+    return cid
+  }
+
   send(to, message) {
-    const cid = message.cid ?? this.random.cid()
-    const toNonce = this.peerNonces.get(to) ?? null
     if (message.type === 'append') {
-      message = { ...message, repairRequired: this.established && this.admitted.get(to) !== toNonce }
+      message = { ...message, repairRequired: this.established && !this.admitted.has(to) }
     }
-    const request = this.requests.get(cid)
-    if (request?.to === to) request.memberNonce = toNonce
-    if (!request && (toNonce === null || message.type === 'vote_request') && message.type !== 'nonce') {
-      const key = JSON.stringify([to, cid])
-      const previous = this.discoveries.get(key)
-      if (previous) this.executor.cancel(previous.timer)
-      const timer = this.executor.after(this.rpcTimeout, () => this.discoveries.delete(key))
-      this.discoveries.set(key, { to, message: { ...message, cid }, timer, memberNonce: toNonce })
-    }
-    this.output(to, {
+    const envelope = {
       ...message,
-      cid,
       from: this.id,
-      memberNonce: this.memberNonce,
-      toNonce,
       run: message.run ?? this.run
-    })
-  }
-
-  learnPeer(from, memberNonce) {
-    if (this.peerNonces.get(from) === memberNonce) return
-    this.peerNonces.set(from, memberNonce)
-    this.votes.delete(from)
-    this.admitted.delete(from)
-    // The discovery reply proves contact with this startup, not readiness or log progress.
-    this.pongs.set(from, this.now)
-    const state = this.replication.get(from)
-    if (state) {
-      this.executor.cancel(state.retryTimer)
-      state.retryTimer = null
-      state.cancelled = false
-      state.matchIndex = -1n
-      state.nextIndex = this.seq + 1n
     }
-  }
-
-  discover(from, message) {
-    const challenge = this.peerChallenges.get(from)
-    if (challenge?.cid === message.cid) {
-      if (message.requestedNonce !== challenge.message.memberNonce) return
-      this.executor.cancel(challenge.timer)
-      this.peerChallenges.delete(from)
-      const current = this.peerNonces.get(from) ?? null
-      if (current !== challenge.memberNonce && current !== message.memberNonce) return
-      this.learnPeer(from, message.memberNonce)
-      if (challenge.message.memberNonce === message.memberNonce) {
-        this.executor.enqueue(() => this.receive(from, challenge.message))
-      }
-      return
+    if (!ONE_WAY_TYPES.has(message.type)) {
+      envelope.cid = message.cid ?? this.nextRpcCid()
+    } else {
+      delete envelope.cid
     }
-    const key = JSON.stringify([from, message.cid])
-    const waiting = this.discoveries.get(key) ?? this.requests.get(message.cid)
-    const original = waiting?.message
-    if (!original || waiting.to !== from || message.requestedNonce !== waiting.memberNonce) return
-    if (original.type === 'vote_request' && (this.state !== CANDIDATE || original.cid !== this.voteCid))
-      return
-    const current = this.peerNonces.get(from) ?? null
-    if (current !== waiting.memberNonce && current !== message.memberNonce) return
-    if (this.discoveries.delete(key)) this.executor.cancel(waiting.timer)
-    this.learnPeer(from, message.memberNonce)
-    this.send(from, original)
-  }
-
-  confirmPeer(from, message) {
-    if (this.peerNonces.get(from) === message.memberNonce) return true
-    if (this.peerChallenges.has(from)) return false
-    const cid = this.random.cid()
-    const timer = this.executor.after(this.rpcTimeout, () => this.peerChallenges.delete(from))
-    this.peerChallenges.set(from, { cid, timer, message, memberNonce: this.peerNonces.get(from) ?? null })
-    this.output(from, {
-      type: 'nonce_request',
-      cid,
-      from: this.id,
-      memberNonce: this.memberNonce,
-      toNonce: message.memberNonce,
-      run: this.run
-    })
-    return false
+    this.output(to, envelope)
   }
 
   startRun(run) {
@@ -245,7 +186,7 @@ class RaftEngine {
   }
 
   request(to, message, timeout, callback, validate = () => true, timeoutError = null) {
-    const cid = message.cid ?? this.random.cid()
+    const cid = message.cid ?? this.nextRpcCid()
     const timer = this.executor.after(timeout, () => {
       if (!this.requests.delete(cid)) {
         return
@@ -261,10 +202,6 @@ class RaftEngine {
     this.stopped = true
     this.executor.cancel(this.voteTimer)
     this.requests.clear()
-    for (const { timer } of this.discoveries.values()) this.executor.cancel(timer)
-    for (const { timer } of this.peerChallenges.values()) this.executor.cancel(timer)
-    this.discoveries.clear()
-    this.peerChallenges.clear()
     this.appendWaiters.clear()
     this.replication.clear()
   }
@@ -351,7 +288,7 @@ class RaftEngine {
     this.pongs.clear()
     this.log.election(this.term, this.id)
     this.leaderChanged()
-    this.voteCid = this.random.cid()
+    this.voteCid = this.nextRpcCid()
     const message = { type: 'vote_request', cid: this.voteCid, term: this.term }
     const ask = () => {
       for (const to of this.nodes) {
@@ -420,8 +357,8 @@ class RaftEngine {
     this.leader = this.id
     this.executor.cancel(this.electionTimer)
     this.executor.cancel(this.voteTimer)
-    this.startRun(this.memberNonce)
-    this.admitted = new Map([[this.id, this.memberNonce]])
+    this.startRun(this.random.nonce())
+    this.admitted = new Set([this.id])
     for (const to of this.nodes) {
       if (to !== this.id) {
         this.replication.set(to, {
@@ -513,7 +450,7 @@ class RaftEngine {
       seqP: this.seq,
       commitSeq: this.commitSeq,
       replCancelled: state.cancelled,
-      repairRequired: this.established && this.admitted.get(state.to) !== this.peerNonces.get(state.to),
+      repairRequired: this.established && !this.admitted.has(state.to),
       established: this.established
     }
     // Heartbeats continue while data replication waits, retries, or is cancelled.
@@ -532,10 +469,10 @@ class RaftEngine {
       this.pongs.set(state.to, this.now)
       if (
         !this.established &&
-        this.admitted.get(state.to) !== reply.memberNonce &&
+        !this.admitted.has(state.to) &&
         reply.ready === true
       ) {
-        this.admitted.set(state.to, reply.memberNonce)
+        this.admitted.add(state.to)
         state.matchIndex = 0n
         state.nextIndex = 1n
         this.executor.enqueue(() => this.readyChanged())
@@ -584,7 +521,7 @@ class RaftEngine {
     if (this.state !== LEADER || state.term !== this.term || state.cancelled || state.cid || !this.ready) {
       return
     }
-    if (this.admitted.get(state.to) !== this.peerNonces.get(state.to)) return
+    if (!this.admitted.has(state.to)) return
     if (state.retryTimer !== null) {
       return
     }
@@ -696,7 +633,7 @@ class RaftEngine {
         throw failure('append sequence is illegal', Err.RPC_ILLEGAL)
       }
     } catch (err) {
-      if (util.isCid(cid)) {
+      if (util.isRpcCid(cid)) {
         this.rpcError(from, cid, err)
       } else {
         this.warn(Err.wrapError(err, null, `from ${from}: `))
@@ -716,14 +653,15 @@ class RaftEngine {
     if (this.state !== FOLLOWER || this.leader !== from) {
       this.follower(from)
     }
+    const needsRepair = msg.repairRequired || (this.run === null && msg.established)
     if (this.run === null) {
-      if (msg.repairRequired) {
+      if (needsRepair) {
         this.run = msg.run
         this.repairNeeded = true
       } else this.startRun(msg.run)
     }
     this.resetElection()
-    if (msg.repairRequired) {
+    if (needsRepair) {
       this.requireRepair(from, msg)
       return
     }
@@ -809,38 +747,13 @@ class RaftEngine {
       this.warn(err)
       return true
     }
-    if (message.toNonce !== this.memberNonce || message.type === 'nonce_request') {
-      if (util.isCid(message.cid) && message.type !== 'nonce') {
-        this.output(from, {
-          type: 'nonce',
-          cid: message.cid,
-          from: this.id,
-          memberNonce: this.memberNonce,
-          toNonce: message.memberNonce,
-          requestedNonce: message.toNonce,
-          run: this.run
-        })
-      }
-      return true
-    }
-    if (message.type === 'nonce') {
-      this.discover(from, message)
-      return true
-    }
     if (!['vote_request', 'vote', 'append'].includes(message.type) && message.run !== this.run) return true
-    if (!['ack', 'err', 'vote'].includes(message.type) && !this.confirmPeer(from, message)) return true
     if (message.type === 'ack' || message.type === 'err') {
       let waiting
       try {
         util.validate(util.raftSchemas.ack_err, message, 'ack_err')
         waiting = this.requests.get(message.cid)
-        if (
-          !waiting ||
-          waiting.to !== from ||
-          waiting.memberNonce !== message.memberNonce ||
-          this.peerNonces.get(from) !== message.memberNonce ||
-          !waiting.validate(message)
-        ) {
+        if (!waiting || waiting.to !== from || !waiting.validate(message)) {
           return true
         }
       } catch (err) {
@@ -860,7 +773,6 @@ class RaftEngine {
     } else if (message.type === 'vote_request') {
       this.voteRequest(from, message)
     } else if (message.type === 'vote') {
-      if (this.peerNonces.get(from) !== message.memberNonce) return true
       this.voteReply(from, message)
     } else if (message.type === 'append') {
       this.appendRequest(from, message)

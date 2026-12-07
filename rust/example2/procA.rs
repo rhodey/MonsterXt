@@ -28,7 +28,13 @@ async fn run() -> Result<()> {
 
     let nodes = common::NODES.iter().map(|id| (*id).into()).collect();
 
-    let mut proc = Proc::new(ProcRole::A, &args.id, nodes, local_send, Default::default())?;
+    let mut proc = Proc::new(
+        ProcRole::A,
+        &args.id,
+        nodes,
+        local_send,
+        common::proc_options()?,
+    )?;
 
     let id = args.id.clone();
     let mut repair_exit_scheduled = false;

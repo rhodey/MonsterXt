@@ -13,7 +13,15 @@ no findings
 
 ## `cid`
 
-Generates a request identifier from that random sequence.
+Generates a 16-byte local request identifier from that random sequence.
+
+### findings
+
+no findings
+
+## `nonce`
+
+Generates a non-zero 8-byte lowercase hex nonce for runs and repair attempts from that random sequence.
 
 ### findings
 

@@ -6,7 +6,7 @@ import * as utilm from '../src/utilm.js'
 import * as wire from '../src/wire.js'
 import { rpcId } from './fixtures/rpc-id.js'
 
-const run = rpcId('run')
+const run = '1111111111111111'
 const moduleHash = util.hash(Buffer.from('test guest'))
 const output = value => {
   const bytes = Buffer.alloc(4)
@@ -50,7 +50,7 @@ async function fixture(fail = null) {
     await apply.onReceive(wire.encodeFrame(msg), from)
     return replies.find(reply => reply.cid === msg.cid)
   }
-  await request({ type: 'hello', seed: Buffer.alloc(16, 1), memberNonce: rpcId('nonce') })
+  await request({ type: 'hello', seed: Buffer.alloc(16, 1) })
   const wasmId = await request({ type: 'open' })
   const execute = (seq, tickCount, items, extra = {}) => request({
     type: 'execute', run, seq, tickCount, entryHash: util.hash(Buffer.from(String(seq))).subarray(0, util.CMD_CHK_BYTES), items, ...extra,
@@ -83,7 +83,7 @@ test('Apply keeps one run per startup and rejects another run before guest execu
   try {
     const guest = f.apply.guest
     await f.execute(1n, 1n, [Buffer.from([5])])
-    const reply = await f.execute(3n, 2n, [Buffer.from([2])], { run: rpcId('next run') })
+    const reply = await f.execute(3n, 2n, [Buffer.from([2])], { run: '2222222222222222' })
     t.equal(reply.type, 'err')
     t.equal(reply.code, Err.MONSTER_ILLEGAL)
     t.equal(f.calls.length, 1, 'the new run does not execute')

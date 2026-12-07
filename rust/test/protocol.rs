@@ -27,7 +27,6 @@ fn successful_caller_result_precedes_sync_commit_and_batching_preserves_order() 
     let decision = p.send(
         "b",
         Rpc::MonsterOutcome {
-            cid: nonce("ok"),
             cmd_seq: e.seq,
             digest: hash,
         },
@@ -70,7 +69,6 @@ fn first_report_counts_once_missing_outcome_has_separate_fatal_timeout() {
     p.send(
         "b",
         Rpc::MonsterOutcome {
-            cid: nonce("b1"),
             cmd_seq: e.seq,
             digest: [99; 16].into(),
         },
@@ -78,7 +76,6 @@ fn first_report_counts_once_missing_outcome_has_separate_fatal_timeout() {
     p.send(
         "b",
         Rpc::MonsterOutcome {
-            cid: nonce("b2"),
             cmd_seq: e.seq,
             digest: h,
         },
@@ -97,13 +94,9 @@ fn dissenting_majority_or_trap_makes_leader_quorum_impossible() {
         let mut last = vec![];
         for id in ["b", "c"] {
             let msg = if trap {
-                Rpc::MonsterTrap {
-                    cid: nonce(id),
-                    cmd_seq: e.seq,
-                }
+                Rpc::MonsterTrap { cmd_seq: e.seq }
             } else {
                 Rpc::MonsterOutcome {
-                    cid: nonce(id),
                     cmd_seq: e.seq,
                     digest: [77; 16].into(),
                 }
@@ -159,9 +152,9 @@ fn attached_follower_times_out_without_campaigning_again_and_forward_wait_is_sof
             ..Default::default()
         },
     );
-    let leader = nonce("b");
+    let leader = run_id("b");
     let hb = Rpc::Append {
-        cid: nonce("join"),
+        cid: 1,
         term: 5,
         seq_p: 0,
         commit_seq: 0,
@@ -170,17 +163,7 @@ fn attached_follower_times_out_without_campaigning_again_and_forward_wait_is_sof
         data: None,
         repl_cancelled: Some(false),
     };
-    let out = p.peer("b", &leader, Some(leader.clone()), hb);
-    let ask = rpc(&out, "b", "nonce_request");
-    p.peer(
-        "b",
-        &leader,
-        Some(leader.clone()),
-        Rpc::Nonce {
-            cid: ask.cid().unwrap().into(),
-            requested_nonce: Some(leader.clone()),
-        },
-    );
+    p.peer("b", Some(leader), hb);
     let forwarded = p.append("forward");
     assert!(named(&forwarded, "fwd_cmd").is_some());
     let timeout = p.at(52);

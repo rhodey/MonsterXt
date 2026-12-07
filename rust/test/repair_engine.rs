@@ -28,7 +28,8 @@ fn marker(p: &mut Protocol, target: &str) -> Outputs {
     p.send(
         target,
         Rpc::RepairRequest {
-            cid: nonce("request"),
+            cid: 100 + p.tick as u64,
+            repair_nonce: run_id(target),
         },
     )
 }
@@ -49,12 +50,13 @@ fn capture(p: &mut Protocol, proposal: &Outputs) -> Outputs {
     }))
 }
 fn report(p: &mut Protocol, from: &str, ram: [u8; 16]) -> Outputs {
+    let run = p.status.as_ref().unwrap().run.clone().unwrap();
     p.send(
         from,
         Rpc::RepairReport {
-            cid: nonce("report"),
+            cid: 200 + p.tick as u64,
             seq: 3,
-            checkpoint_digest: monsterxt::protocol::digest_checkpoint(&p.nonce, 3, &MODULE, &ram)
+            checkpoint_digest: monsterxt::protocol::digest_checkpoint(&run, 3, &MODULE, &ram)
                 .unwrap(),
         },
     )
@@ -63,8 +65,9 @@ fn ready(p: &mut Protocol, target: &str) -> bool {
     let out = p.send(
         target,
         Rpc::RepairStatus {
-            cid: nonce("status"),
+            cid: 300 + p.tick as u64,
             seq: Some(3),
+            repair_nonce: run_id(target),
         },
     );
     let Rpc::Ack { fields, .. } = rpc(&out, target, "ack") else {
@@ -112,8 +115,9 @@ fn busy_then_retired_startup_and_duplicate_installed_are_distinct() {
     report(&mut p, "b", RAM);
     assert!(ready(&mut p, "c"));
     let confirm = Rpc::RepairInstalled {
-        cid: nonce("installed"),
+        cid: 400,
         seq: 3,
+        repair_nonce: run_id("c"),
     };
     let first = p.send("c", confirm.clone());
     assert!(named(&first, "repair_ram_release").is_some());
@@ -137,8 +141,8 @@ fn marker_timeout_or_cancellation_before_vote_is_fatal_and_duplicates_do_not_ext
             p.send(
                 "c",
                 Rpc::RepairCancel {
-                    cid: nonce("cancel"),
                     seq: Some(3),
+                    repair_nonce: run_id("c"),
                 },
             )
         } else {
@@ -205,14 +209,7 @@ fn queued_expiry_leaves_the_command_and_leader_running() {
         .unwrap()
         .applied_local_digest
         .unwrap();
-    let ack = p.send(
-        "b",
-        Rpc::MonsterOutcome {
-            cid: nonce("done"),
-            cmd_seq: 3,
-            digest,
-        },
-    );
+    let ack = p.send("b", Rpc::MonsterOutcome { cmd_seq: 3, digest });
     assert!(
         ack.iter()
             .any(|o| o.to == "gate" && kind(&o.message) == "ack")
@@ -222,9 +219,23 @@ fn queued_expiry_leaves_the_command_and_leader_running() {
 fn reporting_follower() -> (Protocol, Rpc) {
     use monsterxt::{log::LogEntry, protocol::Entry};
     let mut p = Protocol::new(&["c", "a", "b"], Options::default());
-    let run = nonce("a");
+    let run = run_id("a");
+    p.peer(
+        "a",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 1,
+            seq_p: 0,
+            commit_seq: 0,
+            repair_required: false,
+            established: false,
+            repl_cancelled: Some(false),
+            data: None,
+        },
+    );
     let append = Rpc::Append {
-        cid: nonce("data"),
+        cid: 2,
         term: 1,
         seq_p: 0,
         commit_seq: 1,
@@ -234,23 +245,13 @@ fn reporting_follower() -> (Protocol, Rpc) {
         data: Some(vec![LogEntry {
             entry: Entry::RepairBegin {
                 target: "b".into(),
-                member_nonce: nonce("b"),
+                repair_nonce: run_id("b"),
             }
             .encode()
             .unwrap(),
         }]),
     };
-    let c = p.peer("a", &run, Some(run.clone()), append);
-    let challenge = rpc(&c, "a", "nonce_request");
-    let o = p.peer(
-        "a",
-        &run,
-        Some(run.clone()),
-        Rpc::Nonce {
-            cid: challenge.cid().unwrap().into(),
-            requested_nonce: Some(run.clone()),
-        },
-    );
+    let o = p.peer("a", Some(run), append);
     assert!(named(&o, "repair_ram_pin").is_none());
     let report = rpc(&o, "a", "repair_report");
     (p, report)
@@ -264,7 +265,7 @@ fn missing_report_ack_retries_first_hash_until_definitive_rejection() {
             seq: 1,
             checkpoint_digest,
             ..
-        } if checkpoint_digest == monsterxt::protocol::digest_checkpoint(&nonce("a"), 1, &MODULE, &RAM).unwrap()
+        } if checkpoint_digest == monsterxt::protocol::digest_checkpoint(&run_id("a"), 1, &MODULE, &RAM).unwrap()
     ));
     assert!(named(&p.at(90), "repair_report").is_none());
     let retry = p.at(120);
@@ -273,7 +274,7 @@ fn missing_report_ack_retries_first_hash_until_definitive_rejection() {
     p.send(
         "a",
         Rpc::Err {
-            cid: resent.cid().unwrap().into(),
+            cid: resent.cid().unwrap(),
             term: 1,
             error: monsterxt::Error::new(Code::RepairFailed, "inactive repair"),
             log_seq: None,
@@ -297,7 +298,7 @@ fn next_applied_command_invalidates_pending_report_retry() {
     let cmd = p.send(
         "a",
         Rpc::Append {
-            cid: nonce("new"),
+            cid: 3,
             term: 1,
             seq_p: 1,
             commit_seq: 2,

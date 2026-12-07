@@ -26,8 +26,6 @@ pub enum StartupRequest {
             deserialize_with = "crate::binary::hash"
         )]
         seed: Seed,
-        #[serde(rename = "memberNonce")]
-        member_nonce: String,
     },
     Open {
         cid: String,
@@ -43,9 +41,7 @@ impl StartupRequest {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if !is_cid(self.cid())
-            || matches!(self,Self::Hello{seed,member_nonce,..} if *seed==[0;16]||!is_cid(member_nonce))
-        {
+        if !is_cid(self.cid()) || matches!(self, Self::Hello { seed, .. } if *seed == [0; 16]) {
             Err(Error::new(Code::RpcIllegal, "startup fields are illegal"))
         } else {
             Ok(())

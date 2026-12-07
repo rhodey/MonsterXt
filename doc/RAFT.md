@@ -5,7 +5,7 @@ omitted; nested callbacks are covered by their enclosing function.
 
 ## `constructor`
 
-Prepares election, discovery, replication, and request state for one Proc.
+Prepares election, replication, and request state for one Proc.
 
 ### findings
 
@@ -29,31 +29,7 @@ no findings
 
 ## `send`
 
-Addresses peer traffic to the known startup and records discovery context.
-
-### findings
-
-no findings
-
-## `learnPeer`
-
-Adopts a peer startup and discards its previous votes, admission, and replication progress.
-
-### findings
-
-no findings
-
-## `discover`
-
-Accepts correlated nonce replies and resumes the matching peer exchange.
-
-### findings
-
-no findings
-
-## `confirmPeer`
-
-Confirms an unfamiliar sender startup before accepting its request.
+Emits a peer message, omitting `cid` for one-way notifications.
 
 ### findings
 
@@ -210,7 +186,7 @@ Processes leader announcements, heartbeats, and replicated log entries.
 
 ### findings
 
-- **Accepted:** delayed `replCancelled: true` traffic from the same run can restart an already-repaired target. Installation keeps its member nonce; peer delivery need not be ordered.
+no findings
 
 ## `receiveCommit`
 
@@ -222,7 +198,7 @@ Advances commitment at a matching local log head on a one-way announcement from 
 
 ## `receive`
 
-Validates peer startup and run context, then dispatches Raft requests and replies.
+Validates peer envelope and run context, then dispatches Raft requests and replies.
 
 ### findings
 

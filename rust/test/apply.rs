@@ -10,7 +10,7 @@ use monsterxt::{
 use std::{cell::RefCell, rc::Rc};
 use tokio::sync::{mpsc, oneshot};
 
-const RUN: &str = "11111111111111111111111111111111";
+const RUN: &str = "1111111111111111";
 const CID: &str = "22222222222222222222222222222222";
 #[derive(Default)]
 struct Counter {

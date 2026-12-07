@@ -33,7 +33,6 @@ fn owner(role: ProcRole) -> (Proc, Replies) {
         StartupRequest::Hello {
             cid: cid("hello"),
             seed: [1; 16],
-            member_nonce: "ab".repeat(16),
         },
         StartupRequest::Open { cid: cid("open") },
     ] {
@@ -217,7 +216,6 @@ fn late_hello_is_a_runtime_state_error() {
         wire::encode_frame(&StartupRequest::Hello {
             cid: cid("late"),
             seed: [4; 16],
-            member_nonce: cid("new"),
         })
         .unwrap(),
         "gate",
@@ -260,7 +258,7 @@ fn failed_checkpoint_install_reports_specific_error_before_closing() {
     let request = Value::Map(vec![
         ("type".into(), "repair_install".into()),
         ("cid".into(), cid("install").into()),
-        ("run".into(), cid("run").into()),
+        ("run".into(), "a".repeat(16).into()),
         ("seq".into(), 1.into()),
         ("digest".into(), Value::Binary(vec![7; wire::cmd_bytes()])),
     ]);

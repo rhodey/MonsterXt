@@ -101,7 +101,7 @@ impl Engine {
         self.pongs.clear();
         ctx.store.log.election(term, Some(self.id.clone()))?;
         self.leader_changed(ctx)?;
-        self.vote_cid = Some(self.random.cid());
+        self.vote_cid = Some(self.next_rpc_cid());
         self.ask_votes(ctx);
         let interval = self.rpc_timeout();
         self.vote_timer = Some(ctx.executor.after(interval, Task::VoteRetry, interval)?);
@@ -111,14 +111,14 @@ impl Engine {
         if self.state != State::Candidate {
             return;
         }
-        let cid = self.vote_cid.clone().expect("candidate vote");
+        let cid = self.vote_cid.expect("candidate vote");
         for to in self.nodes.clone() {
             if to != self.id {
                 self.send(
                     ctx,
                     to,
                     Rpc::VoteRequest {
-                        cid: cid.clone(),
+                        cid,
                         term: self.term,
                     },
                 );
@@ -129,7 +129,7 @@ impl Engine {
         &mut self,
         ctx: &mut Context<'_>,
         from: String,
-        cid: String,
+        cid: u64,
         term: i64,
     ) -> Result<()> {
         let mut granted = false;
@@ -161,7 +161,7 @@ impl Engine {
         &mut self,
         ctx: &mut Context<'_>,
         from: String,
-        cid: String,
+        cid: u64,
         term: i64,
         granted: bool,
     ) -> Result<()> {
@@ -169,7 +169,7 @@ impl Engine {
             || self.state != State::Candidate
             || term != self.term
             || !granted
-            || Some(&cid) != self.vote_cid.as_ref()
+            || Some(cid) != self.vote_cid
         {
             return Ok(());
         }
@@ -186,9 +186,9 @@ impl Engine {
         {
             ctx.executor.cancel(timer);
         }
-        self.start_run(ctx, self.member_nonce.clone())?;
-        self.admitted
-            .insert(self.id.clone(), self.member_nonce.clone());
+        let run = self.random.nonce();
+        self.start_run(ctx, run)?;
+        self.admitted.insert(self.id.clone());
         for to in self.nodes.clone() {
             if to != self.id {
                 let id = self.operation()?;
@@ -346,11 +346,11 @@ impl Engine {
             .collect();
         for (to, id) in states {
             let state = &self.replication[&to];
-            if state.cancelled || !self.admitted.contains_key(&to) {
+            if state.cancelled || !self.admitted.contains(&to) {
                 self.heartbeat_follower(ctx, &to, id)?;
                 continue;
             }
-            let append = state.cid.as_ref().and_then(|cid| self.requests.get(cid));
+            let append = state.cid.and_then(|cid| self.requests.get(&cid));
             if state.match_index >= seq
                 && append.is_some_and(
                     |r| matches!(&r.message, Rpc::Append { commit_seq, .. } if *commit_seq == seq),
@@ -358,12 +358,10 @@ impl Engine {
             {
                 continue;
             }
-            let cid = self.random.cid();
             self.send(
                 ctx,
                 to,
                 Rpc::Commit {
-                    cid,
                     term: self.term,
                     seq,
                 },
@@ -379,11 +377,10 @@ impl Engine {
         timeout: u64,
         kind: RequestKind,
         timeout_error: Error,
-    ) -> Result<String> {
+    ) -> Result<u64> {
         let cid = message
             .cid()
-            .ok_or_else(|| Error::new(Code::RaftIllegal, "request has no CID"))?
-            .to_owned();
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "request has no CID"))?;
         if self.requests.contains_key(&cid) {
             return Err(Error::new(
                 Code::RaftIllegal,
@@ -392,15 +389,14 @@ impl Engine {
         }
         let timer = ctx
             .executor
-            .after(timeout, Task::RequestTimeout { cid: cid.clone() }, 0)?;
+            .after(timeout, Task::RequestTimeout { cid }, 0)?;
         self.requests.insert(
-            cid.clone(),
+            cid,
             PendingRequest {
                 to: to.clone(),
                 timer,
                 kind,
                 timeout: timeout_error,
-                member_nonce: self.peer_nonces.get(&to).cloned(),
                 message: message.clone(),
             },
         );
@@ -421,9 +417,9 @@ impl Engine {
         {
             return Ok(());
         }
-        let cid = self.random.cid();
+        let cid = self.next_rpc_cid();
         let message = Rpc::Append {
-            cid: cid.clone(),
+            cid,
             term: self.term,
             seq_p: ctx.store.log.seq,
             repair_required: false,
@@ -436,7 +432,7 @@ impl Engine {
             to: to.into(),
             id,
             term: self.term,
-            cid: cid.clone(),
+            cid,
         };
         self.request(
             ctx,
@@ -478,7 +474,7 @@ impl Engine {
             || state.id != id
             || state.term != self.term
             || !self.ready
-            || self.admitted.get(to) != self.peer_nonces.get(to)
+            || !self.admitted.contains(to)
             || state.cancelled
             || state.cid.is_some()
             || state.retry_timer.is_some()
@@ -535,9 +531,9 @@ impl Engine {
         let matched = seq_p
             .checked_add(data.len() as i64)
             .ok_or_else(|| Error::new(Code::RaftIllegal, "replication sequence overflow"))?;
-        let cid = self.random.cid();
+        let cid = self.next_rpc_cid();
         let message = Rpc::Append {
-            cid: cid.clone(),
+            cid,
             term: self.term,
             seq_p,
             repair_required: false,
@@ -568,7 +564,7 @@ impl Engine {
             Task::Resend {
                 to: to.into(),
                 id,
-                cid: cid.clone(),
+                cid,
             },
             interval,
         )?;
@@ -604,10 +600,8 @@ impl Engine {
                 if !self.established
                     && let Some(Rpc::Ack { fields, .. }) = reply
                     && fields.ready == Some(true)
-                    && let Some(nonce) = &request.member_nonce
-                    && self.admitted.get(&to) != Some(nonce)
+                    && self.admitted.insert(to.clone())
                 {
-                    self.admitted.insert(to.clone(), nonce.clone());
                     state.match_index = 0;
                     state.next_index = 1;
                     ctx.executor.enqueue(Task::ReadyChanged);
@@ -702,15 +696,14 @@ impl Engine {
                     {
                         error.stack = None;
                     }
-                    if !request.replied {
+                    if !request.replied
+                        && let CallTarget::Local(client_id) = request.target
+                    {
                         request.replied = true;
                         ctx.outputs.push(crate::rpc::Output {
                             to: "gate".into(),
                             message: crate::rpc::OutputMessage::Client(
-                                crate::rpc::ClientReply::Err {
-                                    client_id: request.call_id,
-                                    error,
-                                },
+                                crate::rpc::ClientReply::Err { client_id, error },
                             ),
                         });
                     }
@@ -789,7 +782,7 @@ impl Engine {
         &mut self,
         ctx: &mut Context<'_>,
         from: String,
-        cid: String,
+        cid: u64,
         term: i64,
         run: String,
         repair_required: bool,
@@ -820,8 +813,9 @@ impl Engine {
         if self.state != State::Follower || self.leader.as_ref() != Some(&from) {
             self.follower(ctx, Some(from.clone()), true)?;
         }
+        let needs_repair = repair_required || (self.run.is_none() && established);
         if self.run.is_none() {
-            if repair_required {
+            if needs_repair {
                 self.run = Some(run.clone());
                 self.repair_needed = true;
             } else {
@@ -829,7 +823,7 @@ impl Engine {
             }
         }
         self.reset_election(ctx)?;
-        if repair_required {
+        if needs_repair {
             return self.start_target(ctx, from, run);
         }
         if self.repair_needed {
@@ -936,183 +930,36 @@ impl Engine {
     pub(crate) fn three_tenths(value: u64) -> u64 {
         (value / 10) * 3 + ((value % 10) * 3).div_ceil(10)
     }
-    fn output_peer(&self, ctx: &mut Context<'_>, to: String, to_nonce: Option<String>, rpc: Rpc) {
-        ctx.outputs.push(Output {
-            to,
-            message: OutputMessage::Cluster(RpcEnvelope {
-                from: self.id.clone(),
-                member_nonce: self.member_nonce.clone(),
-                to_nonce,
-                run: self.run.clone(),
-                rpc,
-            }),
-        });
-    }
     pub(crate) fn send(&mut self, ctx: &mut Context<'_>, to: String, mut rpc: Rpc) {
-        let nonce = self.peer_nonces.get(&to).cloned();
         if let Rpc::Append {
             repair_required, ..
         } = &mut rpc
         {
-            *repair_required = self.established && self.admitted.get(&to) != nonce.as_ref();
+            *repair_required = self.established && !self.admitted.contains(&to);
         }
-        let cid = rpc.cid().expect("all peer messages have CID").to_owned();
-        if let Some(req) = self.requests.get_mut(&cid).filter(|req| req.to == to) {
-            req.member_nonce = nonce.clone();
-        } else if (nonce.is_none() || matches!(rpc, Rpc::VoteRequest { .. }))
-            && !matches!(rpc, Rpc::Nonce { .. })
-        {
-            self.discoveries.insert(
-                (to.clone(), cid),
-                Discovery {
-                    message: rpc.clone(),
-                    nonce: nonce.clone(),
-                    until: ctx.executor.timems().saturating_add(self.rpc_timeout()),
-                },
-            );
-        }
-        self.output_peer(ctx, to, nonce, rpc);
-    }
-    pub(crate) fn expire_discovery(&mut self, now: u64) {
-        self.discoveries.retain(|_, d| d.until > now);
-        self.challenges.retain(|_, c| c.until > now);
-    }
-    fn learn_peer(&mut self, ctx: &mut Context<'_>, from: &str, nonce: &str) {
-        if self.peer_nonces.get(from).is_some_and(|n| n == nonce) {
-            return;
-        }
-        self.peer_nonces.insert(from.to_owned(), nonce.to_owned());
-        self.votes.remove(from);
-        self.admitted.remove(from);
-        self.pongs.insert(from.to_owned(), ctx.executor.timems());
-        if let Some(state) = self.replication.get_mut(from) {
-            if let Some(timer) = state.retry_timer.take() {
-                ctx.executor.cancel(timer)
-            }
-            state.cancelled = false;
-            state.match_index = -1;
-            state.next_index = ctx.store.log.seq + 1;
-        }
-    }
-    fn discover(
-        &mut self,
-        ctx: &mut Context<'_>,
-        from: String,
-        nonce: String,
-        cid: String,
-        requested: Option<String>,
-    ) -> Result<()> {
-        if self.challenges.get(&from).is_some_and(|c| c.cid == cid) {
-            if self.challenges[&from].claimed_nonce != requested.as_deref().unwrap_or_default() {
-                return Ok(());
-            }
-            let challenge = self.challenges.remove(&from).unwrap();
-            let current = self.peer_nonces.get(&from);
-            if current != challenge.nonce.as_ref() && current != Some(&nonce) {
-                return Ok(());
-            }
-            self.learn_peer(ctx, &from, &nonce);
-            if challenge.claimed_nonce == nonce {
-                ctx.executor
-                    .enqueue(Task::Peer(Box::new(challenge.message)));
-            }
-            return Ok(());
-        }
-        let key = (from.clone(), cid.clone());
-        let waiting = self
-            .discoveries
-            .get(&key)
-            .map(|d| (&d.message, &d.nonce))
-            .or_else(|| {
-                self.requests
-                    .get(&cid)
-                    .filter(|r| r.to == from)
-                    .map(|r| (&r.message, &r.member_nonce))
-            });
-        let Some((original, expected)) = waiting else {
-            return Ok(());
-        };
-        if &requested != expected
-            || (matches!(original, Rpc::VoteRequest { .. })
-                && (self.state != State::Candidate || self.vote_cid.as_ref() != Some(&cid)))
-        {
-            return Ok(());
-        }
-        let current = self.peer_nonces.get(&from);
-        if current != expected.as_ref() && current != Some(&nonce) {
-            return Ok(());
-        }
-        let original = original.clone();
-        self.discoveries.remove(&key);
-        self.learn_peer(ctx, &from, &nonce);
-        self.send(ctx, from, original);
-        Ok(())
+        ctx.outputs.push(Output {
+            to,
+            message: OutputMessage::Cluster(RpcEnvelope {
+                from: self.id.clone(),
+                run: self.run.clone(),
+                rpc,
+            }),
+        });
     }
     pub(crate) fn receive(
         &mut self,
         ctx: &mut Context<'_>,
         packet: crate::peer::Incoming,
     ) -> Result<()> {
-        // Only an admitted startup can receive a request-specific response.
         if packet.to != self.id || packet.from == self.id || !self.nodes.contains(&packet.from) {
             return Ok(());
         }
         let kind = packet.kind;
-        let sender = &packet.member_nonce;
-        let from = &packet.from;
-        if packet.to_nonce.as_ref() != Some(&self.member_nonce) || kind == Kind::NonceRequest {
-            if kind != Kind::Nonce {
-                self.output_peer(
-                    ctx,
-                    from.clone(),
-                    Some(sender.clone()),
-                    Rpc::Nonce {
-                        cid: packet.cid,
-                        requested_nonce: packet.to_nonce,
-                    },
-                );
-            }
-            return Ok(());
-        }
-        if kind == Kind::Nonce {
-            if let Ok(Rpc::Nonce {
-                cid,
-                requested_nonce,
-            }) = packet.body.parse(&packet.cid)
-            {
-                self.discover(ctx, packet.from, packet.member_nonce, cid, requested_nonce)?;
-            }
-            return Ok(());
-        }
         if !matches!(kind, Kind::VoteRequest | Kind::Vote | Kind::Append) && packet.run != self.run
         {
             return Ok(());
         }
-        if !matches!(kind, Kind::Ack | Kind::Err | Kind::Vote)
-            && self.peer_nonces.get(from) != Some(sender)
-        {
-            if !self.challenges.contains_key(from) {
-                let cid = self.random.cid();
-                self.output_peer(
-                    ctx,
-                    from.clone(),
-                    Some(sender.clone()),
-                    Rpc::NonceRequest { cid: cid.clone() },
-                );
-                self.challenges.insert(
-                    from.clone(),
-                    Challenge {
-                        cid,
-                        claimed_nonce: sender.clone(),
-                        nonce: self.peer_nonces.get(from).cloned(),
-                        until: ctx.executor.timems().saturating_add(self.rpc_timeout()),
-                        message: packet,
-                    },
-                );
-            }
-            return Ok(());
-        }
-        let message = match packet.body.parse(&packet.cid).and_then(|rpc| {
+        let message = match packet.body.parse(packet.cid).and_then(|rpc| {
             if matches!(rpc, Rpc::Append { .. }) && packet.run.is_none() {
                 Err(Error::new(Code::RpcIllegal, "append run is illegal"))
             } else {
@@ -1121,36 +968,33 @@ impl Engine {
         }) {
             Ok(message) => message,
             Err(error) => {
-                match kind {
-                    Kind::VoteRequest => self.send(
-                        ctx,
-                        packet.from,
-                        Rpc::Vote {
-                            cid: packet.cid,
-                            term: self.term,
-                            vote_granted: false,
-                        },
-                    ),
-                    Kind::Append | Kind::Forward | Kind::Repair => {
-                        self.rpc_error(ctx, packet.from, packet.cid, error.clone(), None)
+                if let Some(cid) = packet.cid {
+                    match kind {
+                        Kind::VoteRequest => self.send(
+                            ctx,
+                            packet.from,
+                            Rpc::Vote {
+                                cid,
+                                term: self.term,
+                                vote_granted: false,
+                            },
+                        ),
+                        Kind::Append | Kind::Forward | Kind::Repair => {
+                            self.rpc_error(ctx, packet.from, cid, error.clone(), None)
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 self.warn(ctx, error);
                 return Ok(());
             }
         };
         let from = packet.from;
-        let sender = packet.member_nonce;
         let run = packet.run;
         match message {
             rpc @ (Rpc::Ack { .. } | Rpc::Err { .. }) => {
-                let cid = rpc.cid().unwrap().to_owned();
-                let Some(w) = self.requests.get(&cid).filter(|w| {
-                    w.to == from
-                        && w.member_nonce.as_ref() == Some(&sender)
-                        && self.peer_nonces.get(&from) == Some(&sender)
-                }) else {
+                let cid = rpc.cid().expect("ack/err has cid");
+                let Some(w) = self.requests.get(&cid).filter(|w| w.to == from) else {
                     return Ok(());
                 };
                 match self.validate_ack(w, &rpc) {
@@ -1171,7 +1015,7 @@ impl Engine {
                     });
                 }
             }
-            Rpc::Commit { term, seq, .. } => {
+            Rpc::Commit { term, seq } => {
                 if self.state == State::Follower
                     && self.leader.as_ref() == Some(&from)
                     && term == self.term
@@ -1188,9 +1032,7 @@ impl Engine {
                 term,
                 vote_granted,
             } => {
-                if self.peer_nonces.get(&from) == Some(&sender) {
-                    self.vote_reply(ctx, from, cid, term, vote_granted)?;
-                }
+                self.vote_reply(ctx, from, cid, term, vote_granted)?;
             }
             Rpc::Append {
                 cid,

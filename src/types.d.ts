@@ -18,5 +18,3 @@ export interface DiagnosticEvents extends EmitterEvents {
   error: [error: ErrorWithCode]
   close: [value?: undefined]
 }
-
-export type CommandOutcome = { status: 'fulfilled'; value: Buffer }

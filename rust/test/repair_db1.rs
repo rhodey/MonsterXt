@@ -6,7 +6,7 @@ use monsterxt::{
     wire,
 };
 fn run() -> String {
-    "a".repeat(32)
+    "a".repeat(16)
 }
 fn donor() -> Result<ProtocolStore> {
     let mut store = ProtocolStore::new(8)?;
@@ -22,7 +22,7 @@ fn donor() -> Result<ProtocolStore> {
     }
     let entry = Entry::RepairBegin {
         target: "C".into(),
-        member_nonce: "c".repeat(32),
+        repair_nonce: "c".repeat(16),
     }
     .encode()?;
     let seq = store.log.append(
@@ -79,7 +79,7 @@ fn private_snapshot_survives_live_append_pruning_and_closure() -> Result<()> {
     target.open()?;
     target.install(&image, &run(), seq, &info.digest)?;
     assert_eq!(target.log.seq, seq);
-    reader.release(&"b".repeat(32), seq);
+    reader.release(&"b".repeat(16), seq);
     assert!(reader.info().is_ok());
     reader.release(&run(), seq);
     assert_eq!(reader.info().unwrap_err().code, Some(Code::RepairFailed));

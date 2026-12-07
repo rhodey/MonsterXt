@@ -19,6 +19,15 @@ Delivers Gate events and handles listener failures.
 
 no findings
 
+## `_emitClock`
+
+Emits the `clock` event once per run only while Gate is open and still has the
+matching active run, a known leader, and a ready clock.
+
+### findings
+
+no findings
+
 ## `_emitEvent`
 
 Publishes agreed protocol events with the corresponding node status.
@@ -54,7 +63,7 @@ Submits one command and returns its run, sequence, and output bytes.
 
 ## `appendBatch`
 
-Submits a command batch and returns its run, sequence, and ordered fulfilled results.
+Submits a command batch and returns its run, sequence, and ordered output Buffers.
 
 ### findings
 
@@ -62,6 +71,15 @@ Submits a command batch and returns its run, sequence, and ordered fulfilled res
   array and its Buffers, including after an append timeout.
 - **Accepted: sparse arrays are unsupported.** Encoding or Proc validation may
   reject holes that passed the public Buffer check.
+
+## `now`, `sample`, `samples`
+
+Expose run-relative monotonic time and leader-collected timestamped samples via
+[RunClock](CLOCK.md) without routing through `ProcA`/`ProcB`.
+
+### findings
+
+no findings
 
 ## `awaitEvent`
 
@@ -187,7 +205,7 @@ no findings
 
 ## `onReceive`
 
-Routes received frames to local replies or ordered cluster processing.
+Routes received frames to local replies, Gate-only clock/sample handling, or ordered cluster processing.
 
 ### findings
 

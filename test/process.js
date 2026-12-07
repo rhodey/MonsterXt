@@ -81,18 +81,17 @@ test('TCP and Unix workers execute real WASM batches, repair a restart, and star
     const leader = await until(() => [...supervisors.values()].map(supervisor => supervisor.gate)
       .find(gate => gate?.isOpen && gate.state === 'leader'), 'TCP leader', 15_000)
     const large = (1n << 53n) + 3n
-    const [firstRun, batchSeq, outcomes] = await leader.appendBatch([encode(large), encode(3)])
-    t.deepEqual(outcomes, [{ status: 'fulfilled', value: encode(large) }, { status: 'fulfilled', value: encode(large + 3n) }])
+    const [firstRun, batchSeq, values] = await leader.appendBatch([encode(large), encode(3)])
+    t.deepEqual(values, [encode(large), encode(large + 3n)])
     t.equal(typeof batchSeq, 'bigint')
     t.equal(firstRun, leader.run)
     await until(() => [...supervisors.values()].every(supervisor => supervisor.gate?.commitSeq >= batchSeq), 'initial batch replication')
     const followerId = ids.find(id => id !== leader.id)
     const previous = runs.get(followerId)
-    const previousNonce = previous.gate.memberNonce
     previous.children.get('procA').kill('SIGKILL')
     const replacement = await until(() => {
       const gate = supervisors.get(followerId).gate
-      return gate?.isOpen && gate.memberNonce !== previousNonce && gate.commitSeq >= batchSeq ? gate : null
+      return gate?.isOpen && gate !== previous.gate && gate.commitSeq >= batchSeq ? gate : null
     }, 'follower repair after process restart', 15_000)
     t.equal(replacement.run, firstRun, 'repaired follower joins the surviving run')
     t.ok(cleaned.includes(previous), 'old worker group and sockets are cleaned up')
