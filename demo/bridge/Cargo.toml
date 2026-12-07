@@ -12,11 +12,16 @@ path = "src/main.rs"
 name = "xt-node"
 path = "src/bin/xt_node.rs"
 
+[[bin]]
+name = "ft-node"
+path = "src/bin/ft_node.rs"
+
 [dependencies]
 bytes = "=1.12.1"
 futures-util = "=0.3.34"
 getrandom = "=0.4.3"
 libc = "=0.2.191"
+monsterft = { path = "../../../monsterft/rust" }
 monsterxt = { path = "../../rust" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"

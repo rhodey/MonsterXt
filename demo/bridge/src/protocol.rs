@@ -91,3 +91,67 @@ pub enum NodeToSim {
         detail: String,
     },
 }
+
+/// Commands sent from the Sim Bridge / Chaos Director to MonsterFt Ground Control (SQLite).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SimToFt {
+    IssueManeuver {
+        aircraft: u32,
+        mode: u32,
+        target_alt_ft: f32,
+        target_ias_kt: f32,
+        param_deg: f32,
+    },
+    RecordTelemetry {
+        xt_run: String,
+        xt_seq: i64,
+        mode: String,
+        alt_ft: f32,
+        ias_kt: f32,
+        roll_deg: f32,
+        pitch_deg: f32,
+        imu_count: u32,
+    },
+    RecordFault {
+        cluster: String,
+        node: String,
+        kind: String,
+        detail: String,
+    },
+}
+
+/// Durable confirmations and cluster status emitted by MonsterFt Ground Control nodes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FtToSim {
+    Status {
+        from: String,
+        state: String,
+        leader: Option<String>,
+        seq: i64,
+        followers: Vec<String>,
+    },
+    ManeuverCommitted {
+        from: String,
+        ft_seq: i64,
+        mission_seq: u64,
+        aircraft: u32,
+        mode: u32,
+        target_alt_ft: f32,
+        target_ias_kt: f32,
+        param_deg: f32,
+    },
+    BlackBoxStats {
+        from: String,
+        ft_seq: i64,
+        missions: i64,
+        telemetry_rows: i64,
+        faults: i64,
+    },
+    Fault {
+        from: String,
+        kind: String,
+        detail: String,
+    },
+}

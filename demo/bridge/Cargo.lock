@@ -65,6 +65,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bindgen"
+version = "0.73.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
+dependencies = [
+ "bitflags",
+ "cexpr",
+ "clang-sys",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash",
+ "shlex 2.0.1",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -765,7 +782,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4bd9121c8b67c4639bd3d0649855f78fdfc02fdb9f058ef860e105fcf91101c"
 dependencies = [
- "bindgen",
+ "bindgen 0.72.1",
  "cc",
  "iceoryx2-pal-posix",
  "libc",
@@ -777,7 +794,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2476d73922180693f0a2157668c450ef79ddadd26bc574e927aceac875ad0229"
 dependencies = [
- "bindgen",
+ "bindgen 0.72.1",
  "cc",
  "iceoryx2-pal-concurrency-sync",
  "iceoryx2-pal-configuration",
@@ -864,6 +881,7 @@ version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
 dependencies = [
+ "bindgen 0.73.2",
  "cc",
  "pkg-config",
  "vcpkg",
@@ -941,6 +959,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "monsterft"
+version = "0.5.3"
+dependencies = [
+ "bytes",
+ "command-fds",
+ "futures-util",
+ "getrandom",
+ "iceoryx2",
+ "libc",
+ "rand_xoshiro",
+ "rmp-serde",
+ "rmpv",
+ "rusqlite",
+ "serde",
+ "serde_bytes",
+ "shmem-ipc",
+ "tokio",
+ "tokio-util",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "monsterxt"
 version = "0.6.0"
 dependencies = [
@@ -972,6 +1012,7 @@ dependencies = [
  "futures-util",
  "getrandom",
  "libc",
+ "monsterft",
  "monsterxt",
  "serde",
  "serde_json",
