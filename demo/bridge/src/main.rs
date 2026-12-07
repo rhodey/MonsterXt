@@ -151,6 +151,14 @@ fn spawn_ft_node(id: &str, gcs_root: &Path) -> io::Result<Child> {
         .spawn()
 }
 
+fn crash_child(mut child: Child) {
+    // Simulate a sudden power-pull (SIGKILL) off the flight-loop thread so X-Plane/Xt never stall.
+    std::thread::spawn(move || {
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
 fn stop_child(mut child: Child) {
     let pid = child.id() as libc::pid_t;
     unsafe {
@@ -805,7 +813,7 @@ fn run_cluster_mode(
                                     "\n[CHAOS] >>> KILLING Xt FOLLOWER node {target_xt_follower} (will restart in 3s for online repair!) <<<\n"
                                 );
                                 if let Some(child) = xt_children.remove(target_xt_follower) {
-                                    stop_child(child);
+                                    crash_child(child);
                                 }
                                 respawn_xt = Some((
                                     target_xt_follower.to_string(),
@@ -818,7 +826,7 @@ fn run_cluster_mode(
                                         "\n[CHAOS] >>> KILLING Xt LEADER node {leader_id} (watch mid-flight leader election!) <<<\n"
                                     );
                                     if let Some(child) = xt_children.remove(&leader_id) {
-                                        stop_child(child);
+                                        crash_child(child);
                                     }
                                     respawn_xt =
                                         Some((leader_id, now + Duration::from_secs(3)));
@@ -830,7 +838,7 @@ fn run_cluster_mode(
                                     "\n[CHAOS] >>> KILLING Ft GROUND CONTROL node {target_ft_follower} (SQLite continues on 2/3, restart in 4s!) <<<\n"
                                 );
                                 if let Some(child) = ft_children.remove(target_ft_follower) {
-                                    stop_child(child);
+                                    crash_child(child);
                                 }
                                 respawn_ft = Some((
                                     target_ft_follower.to_string(),
