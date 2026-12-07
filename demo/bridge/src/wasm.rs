@@ -1,4 +1,5 @@
 use crate::xplane::FlightState;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
@@ -45,7 +46,7 @@ pub fn phase_name(phase: u32) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct ImuSample {
     pub roll_deg: f32,
     pub pitch_deg: f32,
@@ -74,7 +75,7 @@ impl From<&FlightState> for ImuSample {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub struct ControlOutput {
     pub roll: f32,

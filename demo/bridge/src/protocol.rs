@@ -1,0 +1,93 @@
+use crate::wasm::{ControlOutput, ImuSample};
+use serde::{Deserialize, Serialize};
+
+pub const IMU_SAMPLE_WIRE_SIZE: usize = 40; // dt_s (4B) + 9*f32 (36B)
+
+pub fn encode_imu_wire(dt_s: f32, s: &ImuSample) -> [u8; IMU_SAMPLE_WIRE_SIZE] {
+    let mut buf = [0u8; IMU_SAMPLE_WIRE_SIZE];
+    buf[0..4].copy_from_slice(&dt_s.to_le_bytes());
+    buf[4..8].copy_from_slice(&s.roll_deg.to_le_bytes());
+    buf[8..12].copy_from_slice(&s.pitch_deg.to_le_bytes());
+    buf[12..16].copy_from_slice(&s.heading_deg.to_le_bytes());
+    buf[16..20].copy_from_slice(&s.roll_rate_dps.to_le_bytes());
+    buf[20..24].copy_from_slice(&s.pitch_rate_dps.to_le_bytes());
+    buf[24..28].copy_from_slice(&s.yaw_rate_dps.to_le_bytes());
+    buf[28..32].copy_from_slice(&s.ias_kt.to_le_bytes());
+    buf[32..36].copy_from_slice(&s.alt_ft.to_le_bytes());
+    buf[36..40].copy_from_slice(&s.vsi_fpm.to_le_bytes());
+    buf
+}
+
+pub fn decode_imu_wire(buf: &[u8]) -> Option<(f32, ImuSample)> {
+    if buf.len() != IMU_SAMPLE_WIRE_SIZE {
+        return None;
+    }
+    let f = |off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    Some((
+        f(0),
+        ImuSample {
+            roll_deg: f(4),
+            pitch_deg: f(8),
+            heading_deg: f(12),
+            roll_rate_dps: f(16),
+            pitch_rate_dps: f(20),
+            yaw_rate_dps: f(24),
+            ias_kt: f(28),
+            alt_ft: f(32),
+            vsi_fpm: f(36),
+        },
+    ))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SimToNode {
+    Imu {
+        tick: u64,
+        dt_s: f32,
+        sample: ImuSample,
+    },
+    Command {
+        aircraft: u32,
+        mode: u32,
+        mission_seq: u64,
+        target_alt_ft: f32,
+        target_ias_kt: f32,
+        param_deg: f32,
+    },
+    InjectBitflip,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NodeToSim {
+    Control {
+        from: String,
+        run: String,
+        seq: i64,
+        latency_us: u64,
+        sample_count: u32,
+        output: ControlOutput,
+    },
+    Status {
+        from: String,
+        state: String,
+        leader: Option<String>,
+        run: Option<String>,
+        seq: i64,
+        followers: Vec<String>,
+        clock_ready: bool,
+    },
+    Sync {
+        from: String,
+        cmd_seq: i64,
+        quorum: bool,
+        agree: Vec<String>,
+        disagree: Vec<String>,
+    },
+    Fault {
+        from: String,
+        kind: String,
+        detail: String,
+    },
+}
