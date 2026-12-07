@@ -140,6 +140,13 @@ impl XPlaneUdp {
         Ok(())
     }
 
+    pub fn set_throttle(&self, throttle: f32) -> io::Result<()> {
+        self.send_dref(
+            "sim/cockpit2/engine/actuators/throttle_ratio_all",
+            throttle.clamp(0.0, 1.0),
+        )
+    }
+
     /// Read one RREF reply packet and update `state`. Returns how many fields were decoded.
     pub fn recv_into(&self, state: &mut FlightState) -> io::Result<usize> {
         let mut buf = [0u8; 4096];

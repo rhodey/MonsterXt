@@ -5,3 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
+libc = "=0.2.191"
+wasmtime = { version = "=36.0.23", default-features = false, features = ["std", "runtime", "cranelift"] }
