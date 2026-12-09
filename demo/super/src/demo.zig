@@ -550,7 +550,7 @@ pub fn main(init: std.process.Init) !void {
     var ft_followers: SmallStr = .{};
     var ft_follower_count: usize = 0;
     var ft_missions: i64 = 0;
-    var ft_db_rows: i64 = 0;
+    var ft_seq: i64 = 0;
     var ft_maneuver_inflight_ms: ?u64 = null;
 
     var rf_up = true;
@@ -637,6 +637,7 @@ pub fn main(init: std.process.Init) !void {
                     ft_leader.set(from);
                     ft_followers = f_str;
                     ft_follower_count = m.followers.len;
+                    if (m.seq > ft_seq) ft_seq = m.seq;
                     if (leader_changed) {
                         ft_maneuver_inflight_ms = null;
                         std.debug.print("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}\n", .{ from, m.seq, f_str.slice() });
@@ -649,6 +650,7 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, m.type, "maneuver_committed")) {
                 ft_maneuver_inflight_ms = null;
                 ft_missions = @intCast(m.mission_seq);
+                if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
                 const rf_cmd = PendingRfCmd{
                     .mode = m.mode,
                     .mission_seq = m.mission_seq,
@@ -671,7 +673,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
                 ft_missions = m.missions;
-                ft_db_rows = m.black_box_rows;
+                if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 std.debug.print("[FT-GCS] FAULT ft-{s} kind={s}: {s}\n", .{ from, m.kind orelse "?", m.detail orelse "" });
             }
@@ -1006,10 +1008,10 @@ pub fn main(init: std.process.Init) !void {
             const rf_tag: []const u8 = if (rf_up) "UP" else "DOWN";
             if (last_control) |out| {
                 std.debug.print(
-                    "FT[L={s} bb={d} m={d}] RF={s} | XT[L={s} :{d} {d:.2}ms imu={d}/3 out={d}/3] | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
+                    "FT[L={s} :{d} m={d}] RF={s} | XT[L={s} :{d} {d:.2}ms imu={d}/3 out={d}/3] | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
-                        ft_db_rows,
+                        ft_seq,
                         ft_missions,
                         rf_tag,
                         if (xt_leader.isEmpty()) last_control_from.slice() else xt_leader.slice(),
