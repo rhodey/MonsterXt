@@ -19,8 +19,21 @@ pub const PHASE_EXEC: u32 = 2;
 pub const PHASE_RECOVER: u32 = 3;
 
 const SENSOR_INPUT_SIZE: usize = 124;
-const COMMAND_INPUT_SIZE: usize = 32;
-const CONTROL_OUTPUT_SIZE: usize = 32;
+pub const COMMAND_INPUT_SIZE: usize = 40;
+pub const CONTROL_OUTPUT_SIZE: usize = 40;
+
+/// Standard IEEE 802.3 CRC32 (matches step.c and Zig std.hash.Crc32).
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
 
 pub fn mode_name(mode: u32) -> &'static str {
     match mode {
@@ -66,6 +79,8 @@ pub struct ControlOutput {
     pub mode: u32,
     pub phase: u32,
     pub mission_seq: u64,
+    #[serde(default)]
+    pub crc32: u32,
 }
 
 pub fn encode_sensor_input(dt_s: f32, samples: &[ImuSample]) -> [u8; SENSOR_INPUT_SIZE] {
@@ -89,13 +104,14 @@ pub fn encode_sensor_input(dt_s: f32, samples: &[ImuSample]) -> [u8; SENSOR_INPU
     buf
 }
 
-pub fn encode_command_input(
+pub fn encode_command_input_with_crc(
     aircraft: u32,
     mode: u32,
     mission_seq: u64,
     target_alt_ft: f32,
     target_ias_kt: f32,
     param_deg: f32,
+    cmd_crc32: u32,
 ) -> [u8; COMMAND_INPUT_SIZE] {
     let mut buf = [0u8; COMMAND_INPUT_SIZE];
     buf[0..4].copy_from_slice(&INPUT_KIND_COMMAND.to_le_bytes());
@@ -105,7 +121,39 @@ pub fn encode_command_input(
     buf[20..24].copy_from_slice(&target_ias_kt.to_le_bytes());
     buf[24..28].copy_from_slice(&param_deg.to_le_bytes());
     buf[28..32].copy_from_slice(&aircraft.to_le_bytes());
+    buf[32..36].copy_from_slice(&cmd_crc32.to_le_bytes());
     buf
+}
+
+pub fn encode_command_input(
+    aircraft: u32,
+    mode: u32,
+    mission_seq: u64,
+    target_alt_ft: f32,
+    target_ias_kt: f32,
+    param_deg: f32,
+) -> [u8; COMMAND_INPUT_SIZE] {
+    let mut buf = encode_command_input_with_crc(
+        aircraft,
+        mode,
+        mission_seq,
+        target_alt_ft,
+        target_ias_kt,
+        param_deg,
+        0,
+    );
+    let sum = crc32(&buf[0..32]);
+    buf[32..36].copy_from_slice(&sum.to_le_bytes());
+    buf
+}
+
+pub fn verify_command_crc(bytes: &[u8; COMMAND_INPUT_SIZE]) -> bool {
+    let got = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+    got == crc32(&bytes[0..32])
+}
+
+pub fn command_mission_seq(bytes: &[u8; COMMAND_INPUT_SIZE]) -> u64 {
+    u64::from_le_bytes(bytes[8..16].try_into().unwrap())
 }
 
 pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
@@ -127,7 +175,20 @@ pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
         mode: u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
         phase: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
         mission_seq: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+        crc32: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
     })
+}
+
+pub fn verify_control_output_crc(out: &ControlOutput) -> bool {
+    let mut buf = [0u8; 32];
+    buf[0..4].copy_from_slice(&out.roll.to_le_bytes());
+    buf[4..8].copy_from_slice(&out.pitch.to_le_bytes());
+    buf[8..12].copy_from_slice(&out.yaw.to_le_bytes());
+    buf[12..16].copy_from_slice(&out.throttle.to_le_bytes());
+    buf[16..20].copy_from_slice(&out.mode.to_le_bytes());
+    buf[20..24].copy_from_slice(&out.phase.to_le_bytes());
+    buf[24..32].copy_from_slice(&out.mission_seq.to_le_bytes());
+    out.crc32 == crc32(&buf)
 }
 
 #[cfg(test)]
@@ -347,5 +408,34 @@ mod tests {
             }
         }
         assert_eq!(last.phase, PHASE_RECOVER);
+        assert!(verify_control_output_crc(&last));
+    }
+
+    #[test]
+    fn wasm_rejects_corrupt_rf_command_crc_and_stamps_valid_output_crc() {
+        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        // Base config with mission_seq=0 succeeds once with valid CRC32.
+        let base = ap
+            .send_command(AIRCRAFT_F14, MODE_ORBIT, 0, 9000.0, 350.0, 25.0)
+            .expect("base command");
+        assert!(verify_control_output_crc(&base));
+        assert_eq!(base.mode, MODE_ORBIT);
+
+        // Corrupt RF command (flipped CRC32) for MODE_LOOP must be ignored deterministically.
+        let mut bad = encode_command_input(AIRCRAFT_F14, MODE_LOOP, 1, 0.0, 0.0, 1.0);
+        bad[32] ^= 0xFF;
+        assert!(!verify_command_crc(&bad));
+        let rejected = ap.step_raw(&bad).expect("corrupt command does not trap");
+        assert_eq!(rejected.mode, MODE_ORBIT);
+        assert_eq!(rejected.mission_seq, 0);
+        assert!(verify_control_output_crc(&rejected));
+
+        // Valid CRC32 for the same mission_seq=1 is accepted cleanly.
+        let accepted = ap
+            .send_command(AIRCRAFT_F14, MODE_LOOP, 1, 0.0, 0.0, 1.0)
+            .expect("valid loop");
+        assert_eq!(accepted.mode, MODE_LOOP);
+        assert_eq!(accepted.mission_seq, 1);
+        assert!(verify_control_output_crc(&accepted));
     }
 }

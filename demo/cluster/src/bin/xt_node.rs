@@ -16,9 +16,15 @@ use monsterxt::{
     supervisor::{ChildSpec, Setup, Supervisor, SupervisorOptions},
 };
 use monsterxt_demo_cluster::{
-    protocol::{NodeToSim, PollXtReply, SimToNode, WorkerPids, decode_imu_wire, encode_imu_wire},
+    autopilot::{
+        command_mission_seq, decode_control_output, encode_command_input_with_crc,
+        encode_sensor_input, verify_command_crc,
+    },
+    protocol::{
+        NodeToSim, PollXtReply, SamplePayload, SimToNode, WorkerPids, decode_sample_wire,
+        encode_imu_sample, encode_rf_cmd_sample,
+    },
     superlink::SuperLink,
-    autopilot::{decode_control_output, encode_command_input, encode_sensor_input},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -687,16 +693,6 @@ fn state_str(s: &State) -> &'static str {
     }
 }
 
-#[derive(Clone)]
-struct PendingCommand {
-    aircraft: u32,
-    mode: u32,
-    mission_seq: u64,
-    target_alt_ft: f32,
-    target_ias_kt: f32,
-    param_deg: f32,
-}
-
 async fn run_parent(args: &[String]) -> Result<()> {
     let mut id = String::new();
     let mut wasm_path = PathBuf::new();
@@ -770,8 +766,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
     let active_ipc_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
     let active_gate: Rc<RefCell<Option<Gate>>> = Rc::new(RefCell::new(None));
-    let latest_cmd: Rc<RefCell<Option<PendingCommand>>> = Rc::new(RefCell::new(None));
-    let base_cmd: Rc<RefCell<Option<PendingCommand>>> = Rc::new(RefCell::new(None));
     let last_append_meta: Rc<Cell<(i64, u64, u32)>> = Rc::new(Cell::new((-1, 0, 0)));
 
     let factory_id = id.clone();
@@ -903,8 +897,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
     // Mode A (Direct UDP): receive IMU/RF/fault commands directly over UDP.
     let udp_rx_task = udp_rx_opt.map(|rx_sock| {
         let rx_gate = active_gate.clone();
-        let rx_latest_cmd = latest_cmd.clone();
-        let rx_base_cmd = base_cmd.clone();
         let rx_ipc = active_ipc_dir.clone();
         let rx_sink = sink.clone();
         let rx_id = id.clone();
@@ -920,7 +912,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 match msg {
                     SimToNode::Imu { dt_s, sample, .. } => {
                         if let Some(gate) = rx_gate.borrow().as_ref() {
-                            let wire = encode_imu_wire(dt_s, &sample);
+                            let wire = encode_imu_sample(dt_s, &sample);
                             let _ = gate.sample(Bytes::copy_from_slice(&wire));
                         }
                     }
@@ -931,19 +923,21 @@ async fn run_parent(args: &[String]) -> Result<()> {
                         target_alt_ft,
                         target_ias_kt,
                         param_deg,
+                        crc32,
                     } => {
-                        let cmd = PendingCommand {
-                            aircraft,
-                            mode,
-                            mission_seq,
-                            target_alt_ft,
-                            target_ias_kt,
-                            param_deg,
-                        };
-                        if mode <= 1 {
-                            *rx_base_cmd.borrow_mut() = Some(cmd.clone());
+                        if let Some(gate) = rx_gate.borrow().as_ref() {
+                            let cmd = encode_command_input_with_crc(
+                                aircraft,
+                                mode,
+                                mission_seq,
+                                target_alt_ft,
+                                target_ias_kt,
+                                param_deg,
+                                crc32,
+                            );
+                            let wire = encode_rf_cmd_sample(&cmd);
+                            let _ = gate.sample(Bytes::copy_from_slice(&wire));
                         }
-                        *rx_latest_cmd.borrow_mut() = Some(cmd);
                     }
                     SimToNode::InjectBitflip => {
                         if let Some(dir) = rx_ipc.borrow().as_ref()
@@ -966,10 +960,10 @@ async fn run_parent(args: &[String]) -> Result<()> {
     });
 
     // Mode B (Super-node polling): fixed-rate embedded-style peripheral polling (IMU + RF FIFO).
+    // Every node (leader AND followers) feeds both IMU and RF commands into gate.sample(),
+    // so the leader can borrow a follower's radio link if its own RF link is down.
     let poll_task = super_link_opt.map(|link| {
         let p_gate = active_gate.clone();
-        let p_latest_cmd = latest_cmd.clone();
-        let p_base_cmd = base_cmd.clone();
         tokio::task::spawn_local(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(33));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -979,26 +973,27 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 let Ok(reply) = link.poll::<PollXtReply>().await else {
                     break;
                 };
-                if let Some(rf) = reply.rf_cmd {
-                    let cmd = PendingCommand {
-                        aircraft: rf.aircraft,
-                        mode: rf.mode,
-                        mission_seq: rf.mission_seq,
-                        target_alt_ft: rf.target_alt_ft,
-                        target_ias_kt: rf.target_ias_kt,
-                        param_deg: rf.param_deg,
-                    };
-                    if cmd.mode <= 1 {
-                        *p_base_cmd.borrow_mut() = Some(cmd.clone());
-                    }
-                    *p_latest_cmd.borrow_mut() = Some(cmd);
+                if let Some(rf) = reply.rf_cmd
+                    && let Some(gate) = p_gate.borrow().as_ref()
+                {
+                    let cmd = encode_command_input_with_crc(
+                        rf.aircraft,
+                        rf.mode,
+                        rf.mission_seq,
+                        rf.target_alt_ft,
+                        rf.target_ias_kt,
+                        rf.param_deg,
+                        rf.crc32,
+                    );
+                    let wire = encode_rf_cmd_sample(&cmd);
+                    let _ = gate.sample(Bytes::copy_from_slice(&wire));
                 }
                 if let Some(imu) = reply.imu
                     && imu.tick != last_tick
                 {
                     last_tick = imu.tick;
                     if let Some(gate) = p_gate.borrow().as_ref() {
-                        let wire = encode_imu_wire(imu.dt_s, &imu.sample);
+                        let wire = encode_imu_sample(imu.dt_s, &imu.sample);
                         let _ = gate.sample(Bytes::copy_from_slice(&wire));
                     }
                 }
@@ -1006,16 +1001,18 @@ async fn run_parent(args: &[String]) -> Result<()> {
         })
     });
 
-    // Leader flight loop: drains Gate::samples() and submits WASM step via gate.append().
+    // Leader flight loop: drains Gate::samples() (IMU + follower/leader RF commands),
+    // verifies RF CRC32, and submits WASM steps via gate.append().
     // Verified Control outputs are emitted by EVERY node (leader + followers) in EventKind::Sync.
     let loop_gate = active_gate.clone();
-    let loop_latest_cmd = latest_cmd.clone();
-    let loop_base_cmd = base_cmd.clone();
     let loop_tick_meta = last_append_meta.clone();
+    let loop_sink = sink.clone();
+    let loop_id = id.clone();
     let flight_task = tokio::task::spawn_local(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(33));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_applied_run: Option<String> = None;
+        let mut base_applied = false;
         let mut last_applied_seq: u64 = 0;
 
         loop {
@@ -1033,39 +1030,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
             if last_applied_run.as_deref() != Some(active_run.as_str()) {
                 last_applied_run = Some(active_run.clone());
+                base_applied = false;
                 last_applied_seq = 0;
-                *loop_latest_cmd.borrow_mut() = None;
-                let base = loop_base_cmd.borrow().clone();
-                if let Some(base) = base {
-                    let bytes = encode_command_input(
-                        base.aircraft,
-                        base.mode,
-                        base.mission_seq,
-                        base.target_alt_ft,
-                        base.target_ias_kt,
-                        base.param_deg,
-                    );
-                    if gate.append(Bytes::copy_from_slice(&bytes)).await.is_ok() {
-                        last_applied_seq = base.mission_seq;
-                    }
-                }
-            }
-
-            let pending_cmd = loop_latest_cmd.borrow().clone();
-            if let Some(cmd) = pending_cmd
-                && cmd.mission_seq > last_applied_seq
-            {
-                let bytes = encode_command_input(
-                    cmd.aircraft,
-                    cmd.mode,
-                    cmd.mission_seq,
-                    cmd.target_alt_ft,
-                    cmd.target_ias_kt,
-                    cmd.param_deg,
-                );
-                if gate.append(Bytes::copy_from_slice(&bytes)).await.is_ok() {
-                    last_applied_seq = cmd.mission_seq;
-                }
             }
 
             let Ok(Some((_sample_run, entries))) = gate.samples() else {
@@ -1077,13 +1043,46 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
             let mut latest_by_node: BTreeMap<String, (f32, monsterxt_demo_cluster::autopilot::ImuSample)> =
                 BTreeMap::new();
+            let mut rf_cmds: BTreeMap<u64, [u8; 40]> = BTreeMap::new();
             let mut dt_s = 0.033f32;
             for (from, _ts_ns, data) in entries {
-                if let Some((dt, sample)) = decode_imu_wire(&data) {
-                    dt_s = dt;
-                    latest_by_node.insert(from, (dt, sample));
+                match decode_sample_wire(&data) {
+                    Some(SamplePayload::Imu(dt, sample)) => {
+                        dt_s = dt;
+                        latest_by_node.insert(from, (dt, sample));
+                    }
+                    Some(SamplePayload::RfCmd(cmd)) => {
+                        if !verify_command_crc(&cmd) {
+                            loop_sink.emit(&NodeToSim::Fault {
+                                from: loop_id.clone(),
+                                kind: "rf_crc_bad".into(),
+                                detail: format!("dropped corrupt RF command relayed by xt-{from}"),
+                            });
+                            continue;
+                        }
+                        let mseq = command_mission_seq(&cmd);
+                        rf_cmds.entry(mseq).or_insert(cmd);
+                    }
+                    None => {}
                 }
             }
+
+            // Apply valid checksummed RF commands in mission_seq order (1-of-3 accepted).
+            for (mseq, cmd_bytes) in rf_cmds {
+                let should_apply = if mseq == 0 {
+                    !base_applied
+                } else {
+                    mseq > last_applied_seq
+                };
+                if should_apply && gate.append(Bytes::copy_from_slice(&cmd_bytes)).await.is_ok() {
+                    if mseq == 0 {
+                        base_applied = true;
+                    } else {
+                        last_applied_seq = mseq;
+                    }
+                }
+            }
+
             if latest_by_node.is_empty() {
                 continue;
             }

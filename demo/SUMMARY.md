@@ -13,7 +13,7 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 1. **Onboard Flight Control Computer — MonsterXt (3 nodes)**
    - Runs as 3 nodes on `mac2` (local TCP) or on **3× Raspberry Pi Zero 2 W** connected in a full 3-node UART mesh via **SC16IS752** dual-UART SPI breakouts (`/dev/ttySC0`, `/dev/ttySC1`, 921600 baud, **COBS** framing with `0x00` packet delimiter and no redundant CRC because MonsterXt already verifies an 8-byte XXH3 checksum on every frame).
    - Each `xt-node` runs **4 isolated OS processes** (`gate`, `procA`, `procB`, `apply`) via `monsterxt::supervisor::Supervisor` communicating over shared-memory IPC (`iceoryx2`/`shmem-ipc`).
-   - Executes a deterministic C11 WASM autopilot (`demo/autopilot/target/step.wasm`) at 30 Hz with triplex IMU median voting (`sample()` / `samples()`), stall and overspeed guards, two-band altitude envelope (`7,000–12,000 ft` start box, `4,500–18,000 ft` hard abort), and gimbal-lock-free body-rate aerobatics.
+   - Executes a deterministic C11 WASM autopilot (`demo/autopilot/target/step.wasm`) at 30 Hz with triplex IMU median voting (`sample()` / `samples()`), **follower-relayed RF commands** via tagged `gate.sample()` (so the leader borrows a follower's radio if its own RF link is down), **app-level IEEE CRC32 verification** on incoming RF commands inside `step.c`, **app-level IEEE CRC32 stamping** on outgoing `control_output` structs, stall and overspeed guards, two-band altitude envelope (`7,000–12,000 ft` start box, `4,500–18,000 ft` hard abort), and gimbal-lock-free body-rate aerobatics.
 
 2. **Ground Control Station (GCS) — MonsterFt (3 nodes)**
    - Runs on `mac2` alongside X-Plane 12 as 3 nodes.
@@ -22,7 +22,7 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 
 3. **Zig Orchestration Layer (`demo/super/`)**
    - **`super-node`** — One per cluster node (6 locally, or 3 on the Pis + 3 on `mac2`). Supervises its Rust `xt-node` or `ft-node`, proxies peer RPC frames over TCP or COBS-framed UART, caches latest UDP IMU and RF/GCS commands for embedded-style polling (`POLL_REQ`/`POLL_RES`), forwards pushed events over UDP, and runs the per-node **fault switchboard**.
-   - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (~240 lines, zero child processes). Reads X-Plane `RREF` telemetry, fans out 3 independent IMU streams (supporting `corrupt_imu` injection), runs a **2-of-3 actuator voter** (`voter.zig`) across `Control` outputs emitted from `GateEvent::Sync` by all 3 Xt nodes before writing X-Plane `DREF` (with 500 ms fail-safe stick centering), and mirrors `sim_state` and Xt messages to `demo`.
+   - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (~250 lines, zero child processes). Reads X-Plane `RREF` telemetry, fans out 3 independent IMU streams (supporting `corrupt_imu` injection), verifies each Xt node's `step.c` **output CRC32** and runs a **2-of-3 actuator voter** (`voter.zig`) across `Control` outputs emitted from `GateEvent::Sync` by all 3 Xt nodes before writing X-Plane `DREF` (with 500 ms fail-safe stick centering), and mirrors `sim_state` and Xt messages to `demo`.
    - **`demo`** — Root show director. Spawns the chosen topology (local Xt/Ft `super-node`s + `flight-bridge`, skipping local Xt in `--external-xt` mode and skipping `flight-bridge` in `--no-xplane` smoke tests), runs the simulated 1-radio multi-drop RF bus, Ft-driven airshow scheduler, 9-fault Chaos Director, live console status, and (Milestone 4) the OBS HUD server.
 
 ---
@@ -70,6 +70,20 @@ All faults are triggered by `demo` over UDP (`corrupt_imu` via `flight-bridge`, 
 9. **RF Blackout** — Drops the shared GCS <-> Aircraft radio link for 6 s; aircraft keeps flying autonomously on MonsterXt while Ft queues pending maneuvers until RF returns.
 
 `super-node` also supports `freeze_worker` (`SIGSTOP`/`SIGCONT` for `LOCAL_TIMEOUT`) and `drop_rate` (probabilistic link loss) for targeted tests.
+
+---
+
+## Future Fault & Recovery Modes Backlog
+
+Ideas to circle back to and wire into the Chaos Director / `super-node` switchboard:
+
+1. **Leader-Only RF Failure (Radio Borrowing)** — Drop RF uplink packets to the active Xt leader while followers still hear the radio; prove the leader receives the valid CRC32 command relayed via a follower's `gate.sample()` and executes the maneuver with zero interruption.
+2. **Corrupt RF Uplink Packet (Bad Checksum)** — Flip a byte in a broadcast RF command (e.g., bogus mode or flipped CRC32); prove both `xt-node` pre-filtering and `step.c`'s deterministic CRC32 check reject the command without affecting flight.
+3. **Corrupt Actuator Output CRC32 (Output Wire Glitch)** — Have `super-node` flip a bit in one node's outgoing `Control` packet on the way to `flight-bridge`; prove `voter.zig` catches the bad `step.c` CRC32 and drops the corrupted vote immediately while the other 2 nodes fly the plane.
+4. **Rogue Actuator Output Disagreement (Compromised Node/Gate)** — Have `super-node` rewrite one node's outgoing `Control` to a valid-CRC32 hard-left deflection (`roll = -1.0`) or spoofed future `seq`; prove `voter.zig` logs `ACTUATOR VOTE DISAGREEMENT`, refuses to move the yoke or advance `last_seq`, and applies the honest 2-of-3 majority output cleanly.
+5. **Single-Channel Output Loss** — Silence one Xt node's output path to `flight-bridge` while keeping its cluster UART/TCP link alive; prove `flight-bridge` keeps flying smoothly on the remaining 2-of-3 output channels (removing the leader output path as a single point of failure).
+6. **Worker Freeze (`LOCAL_TIMEOUT` / `APPLY_TIMEOUT`)** — Wire `super-node`'s existing `freeze_worker` (`SIGSTOP`/`SIGCONT`) into Chaos to demonstrate local watchdog recovery on hung workers.
+7. **Noisy UART / Probabilistic Loss (`drop_rate`)** — Wire `super-node`'s existing `drop_rate` into Chaos to show MonsterXt surviving intermittent serial packet loss over COBS UART.
 
 ---
 

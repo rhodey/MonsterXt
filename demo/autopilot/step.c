@@ -61,6 +61,8 @@ struct command_input {
     float target_ias_kt;   /* <= 0 keeps aircraft default */
     float param_deg;       /* heading (LEVEL), bank (ORBIT), or roll dir (+/-1) */
     uint32_t aircraft;     /* AIRCRAFT_C172 or AIRCRAFT_F14 */
+    uint32_t crc32;        /* IEEE 802.3 CRC32 over bytes 0..32 */
+    uint32_t _pad;
 };
 
 struct control_output {
@@ -71,6 +73,8 @@ struct control_output {
     uint32_t mode;
     uint32_t phase;
     uint64_t mission_seq;
+    uint32_t crc32;        /* IEEE 802.3 CRC32 over bytes 0..32 */
+    uint32_t _pad;
 };
 
 struct ap_state {
@@ -214,11 +218,34 @@ static void box_limits(
     }
 }
 
+static uint32_t crc32_ieee(const uint8_t *data, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
 static void handle_command(const struct command_input *cmd) {
-    if (cmd->mission_seq <= state.last_mission_seq) {
+    /* Verify app-level RF command checksum before trusting any field. */
+    if (cmd->crc32 != crc32_ieee((const uint8_t *)cmd, 32u)) {
         return;
     }
-    state.last_mission_seq = cmd->mission_seq;
+    if (cmd->mission_seq == 0u) {
+        if (state.initialized) {
+            return;
+        }
+    } else if (cmd->mission_seq <= state.last_mission_seq) {
+        return;
+    }
+    state.initialized = 1u;
+    if (cmd->mission_seq > state.last_mission_seq) {
+        state.last_mission_seq = cmd->mission_seq;
+    }
     state.aircraft = (cmd->aircraft == AIRCRAFT_F14) ? AIRCRAFT_F14 : AIRCRAFT_C172;
 
     float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
@@ -591,6 +618,8 @@ uint32_t step(const uint8_t *input, uint32_t len, uint64_t seq, uint32_t idx) {
             __builtin_trap();
         }
     }
+    state.last_out._pad = 0u;
+    state.last_out.crc32 = crc32_ieee((const uint8_t *)&state.last_out, 32u);
     memcpy(output_bytes, &state.last_out, sizeof(state.last_out));
     return (uint32_t)sizeof(state.last_out);
 }

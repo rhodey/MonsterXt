@@ -5,6 +5,28 @@ pub const ActuatorCmd = struct {
     pitch: f32 = 0,
     yaw: f32 = 0,
     throttle: f32 = 0.6,
+    mode: u32 = 0,
+    phase: u32 = 0,
+    mission_seq: u64 = 0,
+    crc32: u32 = 0,
+
+    /// Compute IEEE 802.3 CRC32 over the canonical 32-byte little-endian `struct control_output`
+    /// prefix produced by `demo/autopilot/step.c`.
+    pub fn computeCrc32(self: ActuatorCmd) u32 {
+        var buf: [32]u8 = undefined;
+        std.mem.writeInt(u32, buf[0..4], @bitCast(self.roll), .little);
+        std.mem.writeInt(u32, buf[4..8], @bitCast(self.pitch), .little);
+        std.mem.writeInt(u32, buf[8..12], @bitCast(self.yaw), .little);
+        std.mem.writeInt(u32, buf[12..16], @bitCast(self.throttle), .little);
+        std.mem.writeInt(u32, buf[16..20], self.mode, .little);
+        std.mem.writeInt(u32, buf[20..24], self.phase, .little);
+        std.mem.writeInt(u64, buf[24..32], self.mission_seq, .little);
+        return std.hash.Crc32.hash(&buf);
+    }
+
+    pub fn verifyCrc32(self: ActuatorCmd) bool {
+        return self.crc32 == self.computeCrc32();
+    }
 
     pub fn matches(self: ActuatorCmd, other: ActuatorCmd) bool {
         const eps: f32 = 1e-4;
@@ -15,7 +37,30 @@ pub const ActuatorCmd = struct {
     }
 };
 
+/// Compute IEEE 802.3 CRC32 over the canonical 32-byte little-endian `struct command_input`
+/// prefix expected by `demo/autopilot/step.c` (`INPUT_KIND_COMMAND = 2`).
+pub fn rfCommandCrc32(
+    aircraft: u32,
+    mode: u32,
+    mission_seq: u64,
+    target_alt_ft: f32,
+    target_ias_kt: f32,
+    param_deg: f32,
+) u32 {
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], 2, .little); // INPUT_KIND_COMMAND = 2
+    std.mem.writeInt(u32, buf[4..8], mode, .little);
+    std.mem.writeInt(u64, buf[8..16], mission_seq, .little);
+    std.mem.writeInt(u32, buf[16..20], @bitCast(target_alt_ft), .little);
+    std.mem.writeInt(u32, buf[20..24], @bitCast(target_ias_kt), .little);
+    std.mem.writeInt(u32, buf[24..28], @bitCast(param_deg), .little);
+    std.mem.writeInt(u32, buf[28..32], aircraft, .little);
+    return std.hash.Crc32.hash(&buf);
+}
+
 pub const VoteOutcome = struct {
+    /// True if the packet failed the step.c output CRC32 check and was rejected outright.
+    crc_bad: bool = false,
     /// True only once per (run, seq) when 2 distinct nodes agree AND (run, seq) is newer
     /// than the last applied actuator command.
     apply_now: bool = false,
@@ -57,7 +102,7 @@ fn nodeBit(from: []const u8) u8 {
     return 0;
 }
 
-/// 2-of-3 actuator output voter.
+/// 2-of-3 actuator output voter with end-to-end step.c CRC32 verification.
 /// Buffers verified Control messages from all 3 Xt nodes keyed by (run, seq)
 /// and releases a command to the flight surfaces only once 2 distinct nodes agree.
 pub const ActuatorVoter = struct {
@@ -70,6 +115,11 @@ pub const ActuatorVoter = struct {
     pub fn submit(self: *ActuatorVoter, from: []const u8, run: []const u8, seq: i64, cmd: ActuatorCmd) VoteOutcome {
         const bit = nodeBit(from);
         if (bit == 0 or run.len == 0 or run.len > 32 or seq < 0) return .{};
+
+        // End-to-end CRC32 check generated inside step.c before accepting any vote.
+        if (!cmd.verifyCrc32()) {
+            return .{ .crc_bad = true };
+        }
 
         const slot = self.findOrAllocSlot(run, seq);
 
@@ -151,12 +201,25 @@ pub const ActuatorVoter = struct {
     }
 };
 
-test "2-of-3 voter requires quorum, rejects rogue outlier, and handles run change" {
-    var v: ActuatorVoter = .{};
-    const good = ActuatorCmd{ .roll = 0.25, .pitch = -0.10, .yaw = 0.0, .throttle = 0.75 };
-    const rogue = ActuatorCmd{ .roll = -1.0, .pitch = -0.10, .yaw = 0.0, .throttle = 0.75 };
+fn stamped(base: ActuatorCmd) ActuatorCmd {
+    var c = base;
+    c.crc32 = c.computeCrc32();
+    return c;
+}
 
-    // 1st vote alone (rogue node 1) does NOT apply.
+test "2-of-3 voter rejects bad CRC32, rejects rogue outlier, and handles run change" {
+    var v: ActuatorVoter = .{};
+    const good = stamped(.{ .roll = 0.25, .pitch = -0.10, .yaw = 0.0, .throttle = 0.75, .mode = 1, .phase = 0, .mission_seq = 1 });
+    const rogue = stamped(.{ .roll = -1.0, .pitch = -0.10, .yaw = 0.0, .throttle = 0.75, .mode = 1, .phase = 0, .mission_seq = 1 });
+    var corrupt = good;
+    corrupt.crc32 ^= 0x01;
+
+    // Corrupted CRC32 is rejected outright without entering a bucket.
+    const r_bad = v.submit("1", "runA", 10, corrupt);
+    try std.testing.expect(r_bad.crc_bad);
+    try std.testing.expect(!r_bad.apply_now);
+
+    // 1st valid vote alone (rogue node 1) does NOT apply.
     const r1 = v.submit("1", "runA", 10, rogue);
     try std.testing.expect(!r1.apply_now);
     try std.testing.expectEqual(@as(u8, 1), r1.voters);
@@ -178,6 +241,12 @@ test "2-of-3 voter requires quorum, rejects rogue outlier, and handles run chang
     _ = v.submit("2", "runA", 9, good);
     const r_old = v.submit("3", "runA", 9, good);
     try std.testing.expect(!r_old.apply_now);
+
+    // Single rogue node sending future seq 100 cannot block seq 11.
+    _ = v.submit("1", "runA", 100, rogue);
+    _ = v.submit("2", "runA", 11, good);
+    const r11 = v.submit("3", "runA", 11, good);
+    try std.testing.expect(r11.apply_now);
 
     // New run after failover resets seq and applies cleanly at seq 1.
     _ = v.submit("1", "runB", 1, good);

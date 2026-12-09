@@ -106,6 +106,7 @@ const ControlOutput = struct {
     phase: u32 = 0,
     abort_reason: u32 = 0,
     mission_seq: u64 = 0,
+    crc32: u32 = 0,
 };
 
 const PendingRfCmd = struct {
@@ -192,12 +193,20 @@ fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: S
 }
 
 fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd) void {
+    const crc = voter_mod.rfCommandCrc32(
+        cmd.aircraft,
+        cmd.mode,
+        cmd.mission_seq,
+        cmd.target_alt_ft,
+        cmd.target_ias_kt,
+        cmd.param_deg,
+    );
     for (addrs) |dest| {
         sendJson(
             fd,
             dest,
-            "{{\"type\":\"command\",\"aircraft\":{d},\"mode\":{d},\"mission_seq\":{d},\"target_alt_ft\":{d:.2},\"target_ias_kt\":{d:.2},\"param_deg\":{d:.2}}}",
-            .{ cmd.aircraft, cmd.mode, cmd.mission_seq, cmd.target_alt_ft, cmd.target_ias_kt, cmd.param_deg },
+            "{{\"type\":\"command\",\"aircraft\":{d},\"mode\":{d},\"mission_seq\":{d},\"target_alt_ft\":{d},\"target_ias_kt\":{d},\"param_deg\":{d},\"crc32\":{d}}}",
+            .{ cmd.aircraft, cmd.mode, cmd.mission_seq, cmd.target_alt_ft, cmd.target_ias_kt, cmd.param_deg, crc },
         );
     }
 }
@@ -807,7 +816,17 @@ pub fn main(init: std.process.Init) !void {
                             .pitch = out.pitch,
                             .yaw = out.yaw,
                             .throttle = out.throttle,
+                            .mode = out.mode,
+                            .phase = out.phase,
+                            .mission_seq = out.mission_seq,
+                            .crc32 = out.crc32,
                         });
+                        if (vote.crc_bad) {
+                            std.debug.print(
+                                "\n[DEMO] *** CORRUPT CONTROL CRC32 from=xt-{s} run={s} seq={d} — DROPPED ***\n\n",
+                                .{ from, run_s, m.seq },
+                            );
+                        }
                         if (vote.voters >= 2) actuator_voters = vote.voters;
                         if (vote.apply_now) {
                             controls_applied += 1;

@@ -173,7 +173,16 @@ pub fn main(init: std.process.Init) !void {
         while (sys.udpRecv(xt_udp, &udp_buf)) |pkt| {
             sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
 
-            const Out = struct { roll: f32 = 0, pitch: f32 = 0, yaw: f32 = 0, throttle: f32 = 0.6 };
+            const Out = struct {
+                roll: f32 = 0,
+                pitch: f32 = 0,
+                yaw: f32 = 0,
+                throttle: f32 = 0.6,
+                mode: u32 = 0,
+                phase: u32 = 0,
+                mission_seq: u64 = 0,
+                crc32: u32 = 0,
+            };
             const XtCtrl = struct {
                 type: []const u8,
                 from: ?[]const u8 = null,
@@ -193,7 +202,18 @@ pub fn main(init: std.process.Init) !void {
                         .pitch = out.pitch,
                         .yaw = out.yaw,
                         .throttle = out.throttle,
+                        .mode = out.mode,
+                        .phase = out.phase,
+                        .mission_seq = out.mission_seq,
+                        .crc32 = out.crc32,
                     });
+                    if (vote.crc_bad) {
+                        std.debug.print(
+                            "\n[BRIDGE] *** CORRUPT CONTROL CRC32 from=xt-{s} run={s} seq={d} — DROPPED ***\n\n",
+                            .{ from, run, m.seq },
+                        );
+                        continue;
+                    }
                     if (vote.disagreed) {
                         std.debug.print(
                             "\n[BRIDGE] *** ACTUATOR VOTE DISAGREEMENT from=xt-{s} run={s} seq={d} voters={d}/3 ***\n\n",

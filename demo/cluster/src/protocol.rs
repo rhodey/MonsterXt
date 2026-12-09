@@ -1,42 +1,65 @@
-use crate::autopilot::{ControlOutput, ImuSample};
+use crate::autopilot::{COMMAND_INPUT_SIZE, ControlOutput, ImuSample};
 use serde::{Deserialize, Serialize};
 
 pub const IMU_SAMPLE_WIRE_SIZE: usize = 40; // dt_s (4B) + 9*f32 (36B)
+pub const SAMPLE_TAG_IMU: u8 = 1;
+pub const SAMPLE_TAG_RF_CMD: u8 = 2;
 
-pub fn encode_imu_wire(dt_s: f32, s: &ImuSample) -> [u8; IMU_SAMPLE_WIRE_SIZE] {
-    let mut buf = [0u8; IMU_SAMPLE_WIRE_SIZE];
-    buf[0..4].copy_from_slice(&dt_s.to_le_bytes());
-    buf[4..8].copy_from_slice(&s.roll_deg.to_le_bytes());
-    buf[8..12].copy_from_slice(&s.pitch_deg.to_le_bytes());
-    buf[12..16].copy_from_slice(&s.heading_deg.to_le_bytes());
-    buf[16..20].copy_from_slice(&s.roll_rate_dps.to_le_bytes());
-    buf[20..24].copy_from_slice(&s.pitch_rate_dps.to_le_bytes());
-    buf[24..28].copy_from_slice(&s.yaw_rate_dps.to_le_bytes());
-    buf[28..32].copy_from_slice(&s.ias_kt.to_le_bytes());
-    buf[32..36].copy_from_slice(&s.alt_ft.to_le_bytes());
-    buf[36..40].copy_from_slice(&s.vsi_fpm.to_le_bytes());
+pub enum SamplePayload {
+    Imu(f32, ImuSample),
+    RfCmd([u8; COMMAND_INPUT_SIZE]),
+}
+
+pub fn encode_imu_sample(dt_s: f32, s: &ImuSample) -> [u8; 1 + IMU_SAMPLE_WIRE_SIZE] {
+    let mut buf = [0u8; 1 + IMU_SAMPLE_WIRE_SIZE];
+    buf[0] = SAMPLE_TAG_IMU;
+    buf[1..5].copy_from_slice(&dt_s.to_le_bytes());
+    buf[5..9].copy_from_slice(&s.roll_deg.to_le_bytes());
+    buf[9..13].copy_from_slice(&s.pitch_deg.to_le_bytes());
+    buf[13..17].copy_from_slice(&s.heading_deg.to_le_bytes());
+    buf[17..21].copy_from_slice(&s.roll_rate_dps.to_le_bytes());
+    buf[21..25].copy_from_slice(&s.pitch_rate_dps.to_le_bytes());
+    buf[25..29].copy_from_slice(&s.yaw_rate_dps.to_le_bytes());
+    buf[29..33].copy_from_slice(&s.ias_kt.to_le_bytes());
+    buf[33..37].copy_from_slice(&s.alt_ft.to_le_bytes());
+    buf[37..41].copy_from_slice(&s.vsi_fpm.to_le_bytes());
     buf
 }
 
-pub fn decode_imu_wire(buf: &[u8]) -> Option<(f32, ImuSample)> {
-    if buf.len() != IMU_SAMPLE_WIRE_SIZE {
-        return None;
+pub fn encode_rf_cmd_sample(cmd: &[u8; COMMAND_INPUT_SIZE]) -> [u8; 1 + COMMAND_INPUT_SIZE] {
+    let mut buf = [0u8; 1 + COMMAND_INPUT_SIZE];
+    buf[0] = SAMPLE_TAG_RF_CMD;
+    buf[1..].copy_from_slice(cmd);
+    buf
+}
+
+pub fn decode_sample_wire(buf: &[u8]) -> Option<SamplePayload> {
+    match buf.first().copied()? {
+        SAMPLE_TAG_IMU if buf.len() == 1 + IMU_SAMPLE_WIRE_SIZE => {
+            let b = &buf[1..];
+            let f = |off: usize| f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+            Some(SamplePayload::Imu(
+                f(0),
+                ImuSample {
+                    roll_deg: f(4),
+                    pitch_deg: f(8),
+                    heading_deg: f(12),
+                    roll_rate_dps: f(16),
+                    pitch_rate_dps: f(20),
+                    yaw_rate_dps: f(24),
+                    ias_kt: f(28),
+                    alt_ft: f(32),
+                    vsi_fpm: f(36),
+                },
+            ))
+        }
+        SAMPLE_TAG_RF_CMD if buf.len() == 1 + COMMAND_INPUT_SIZE => {
+            let mut cmd = [0u8; COMMAND_INPUT_SIZE];
+            cmd.copy_from_slice(&buf[1..]);
+            Some(SamplePayload::RfCmd(cmd))
+        }
+        _ => None,
     }
-    let f = |off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-    Some((
-        f(0),
-        ImuSample {
-            roll_deg: f(4),
-            pitch_deg: f(8),
-            heading_deg: f(12),
-            roll_rate_dps: f(16),
-            pitch_rate_dps: f(20),
-            yaw_rate_dps: f(24),
-            ias_kt: f(28),
-            alt_ft: f(32),
-            vsi_fpm: f(36),
-        },
-    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,6 +77,8 @@ pub enum SimToNode {
         target_alt_ft: f32,
         target_ias_kt: f32,
         param_deg: f32,
+        #[serde(default)]
+        crc32: u32,
     },
     InjectBitflip,
 }
@@ -180,6 +205,8 @@ pub struct RfCommand {
     pub target_alt_ft: f32,
     pub target_ias_kt: f32,
     pub param_deg: f32,
+    #[serde(default)]
+    pub crc32: u32,
 }
 
 /// Reply returned by Zig `super-node` when `ft-node` polls queued Ground Control commands.
