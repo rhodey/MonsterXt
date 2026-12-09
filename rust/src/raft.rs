@@ -955,7 +955,10 @@ impl Engine {
             return Ok(());
         }
         let kind = packet.kind;
-        if !matches!(kind, Kind::VoteRequest | Kind::Vote | Kind::Append) && packet.run != self.run
+        if !matches!(
+            kind,
+            Kind::VoteRequest | Kind::Vote | Kind::Append | Kind::Err
+        ) && packet.run != self.run
         {
             return Ok(());
         }

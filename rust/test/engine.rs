@@ -315,3 +315,25 @@ fn one_way_commit_waits_for_local_data_and_a_periodic_heartbeat_recovers_its_los
             .all(|o| o.to != "a" && kind(&o.message) != "execute")
     );
 }
+
+#[test]
+fn leader_accepts_higher_term_err_from_peer_with_null_run() {
+    let mut a = Protocol::new(&["a", "b", "c"], Options::default());
+    a.leader();
+    let beats = a.at(a.now + 30);
+    let beat = rpc(&beats, "b", "append");
+    let cid = beat.cid().unwrap();
+    let old_term = a.status.as_ref().unwrap().term;
+    let out = a.peer(
+        "b",
+        None,
+        Rpc::Err {
+            cid,
+            term: old_term + 1,
+            error: monsterxt::Error::new(Code::TermDiff, "term is lesser"),
+            log_seq: None,
+        },
+    );
+    assert_eq!(a.status.as_ref().unwrap().term, old_term + 1);
+    assert!(named(&out, "fence").is_some());
+}

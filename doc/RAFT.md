@@ -186,7 +186,7 @@ Processes leader announcements, heartbeats, and replicated log entries.
 
 ### findings
 
-no findings
+- **Accepted:** a malformed heartbeat with `seqP = MAX_INT` overflows `seqP + 1` when building the ACK and crashes the Proc instead of replying `RPC_ILLEGAL`. Proc crashes are non-catastrophic and handled by supervision.
 
 ## `receiveCommit`
 

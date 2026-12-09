@@ -184,3 +184,52 @@ test('a repairing target supplies an election vote before its repair deadline', 
   } finally { f.close() }
   t.end()
 })
+
+test('leader accepts higher-term err reply from a peer with null or different run', t => {
+  const f = engines()
+  try {
+    f.input('a', engine => engine.voteSelf())
+    f.flush()
+    const leader = f.nodes.get('a').engine
+    t.equal(leader.state, 'leader')
+    const oldTerm = leader.term
+    f.input('a', engine => engine.heartbeat())
+    const beat = f.queue.find(item => item.from === 'a' && item.to === 'b' && item.message.type === 'append')
+    t.ok(beat, 'leader emits heartbeat append')
+    f.input('a', engine => engine.receive('b', {
+      type: 'err',
+      from: 'b',
+      run: null,
+      cid: beat.message.cid,
+      term: oldTerm + 1n,
+      error: 'term is lesser',
+      code: Err.TERM_DIFF,
+      sqlCode: null
+    }))
+    t.equal(leader.term, oldTerm + 1n, 'leader advances term from null-run err reply')
+    t.equal(leader.fatalError?.code, Err.NOT_LEADER, 'leader steps down and fences immediately')
+  } finally { f.close() }
+  t.end()
+})
+
+test('vote_request missing cid warns without replying or consuming a cid', t => {
+  const f = engines()
+  try {
+    const node = f.nodes.get('b')
+    const cidBefore = node.engine.nextCid
+    const warnsBefore = f.diagnostics.filter(d => d.id === 'b' && d.type === 'warn').length
+    f.queue.length = 0
+    f.input('b', engine => engine.receive('a', {
+      type: 'vote_request',
+      from: 'a',
+      run: null,
+      term: 1n
+    }))
+    t.equal(f.diagnostics.filter(d => d.id === 'b' && d.type === 'warn').length, warnsBefore + 1,
+      'malformed vote_request emits a warning')
+    t.equal(f.queue.filter(item => item.from === 'b' && item.message.type === 'vote').length, 0,
+      'no bogus vote reply is sent when cid is missing')
+    t.equal(node.engine.nextCid, cidBefore, 'nextCid is not consumed')
+  } finally { f.close() }
+  t.end()
+})

@@ -324,12 +324,14 @@ class RaftEngine {
         this.resetElection()
       }
     }
-    this.send(from, {
-      type: 'vote',
-      cid: msg.cid,
-      term: this.term,
-      voteGranted: granted
-    })
+    if (util.isRpcCid(msg.cid)) {
+      this.send(from, {
+        type: 'vote',
+        cid: msg.cid,
+        term: this.term,
+        voteGranted: granted
+      })
+    }
   }
 
   voteReply(from, msg) {
@@ -747,7 +749,7 @@ class RaftEngine {
       this.warn(err)
       return true
     }
-    if (!['vote_request', 'vote', 'append'].includes(message.type) && message.run !== this.run) return true
+    if (!['vote_request', 'vote', 'append', 'err'].includes(message.type) && message.run !== this.run) return true
     if (message.type === 'ack' || message.type === 'err') {
       let waiting
       try {
