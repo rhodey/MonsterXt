@@ -4,7 +4,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 host=${1:-mac2}
 
-ssh -o BatchMode=yes "$host" "mkdir -p ~/dev/nitro/monsterxt/demo/autopilot/target ~/dev/nitro/monsterxt/demo/cluster/target/release ~/dev/nitro/monsterxt/demo/super/zig-out/bin"
+rm -f "$root/log.txt"
+ssh -o BatchMode=yes "$host" "rm -f ~/dev/nitro/monsterxt/log.txt && mkdir -p ~/dev/nitro/monsterxt/demo/autopilot/target ~/dev/nitro/monsterxt/demo/cluster/target/release ~/dev/nitro/monsterxt/demo/super/zig-out/bin"
 rsync -az "$root/demo/autopilot/target/step.wasm" "$host:~/dev/nitro/monsterxt/demo/autopilot/target/"
 rsync -az \
     "$root/demo/cluster/target/release/xt-node" \

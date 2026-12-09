@@ -143,6 +143,8 @@ pub fn main(init: std.process.Init) !void {
     var last_control_ms: ?u64 = null;
     var neutral_sent = false;
     var gear_retracted = false;
+    var target_fuel_kg: [xplane.FUEL_TANK_COUNT]f32 = @splat(0);
+    var last_refuel_ms: u64 = sys.nowMs();
     var tick: u64 = 0;
 
     var corrupt_node_buf: [8]u8 = undefined;
@@ -287,6 +289,17 @@ pub fn main(init: std.process.Init) !void {
         if (!gear_retracted) {
             gear_retracted = true;
             xp.retractLandingGear();
+        }
+
+        // Capture each active tank's initial fuel mass and top up every 30s so long demos never run dry.
+        for (0..xplane.FUEL_TANK_COUNT) |ti| {
+            if (state.fuel_kg[ti] > target_fuel_kg[ti]) {
+                target_fuel_kg[ti] = state.fuel_kg[ti];
+            }
+        }
+        if ((t - last_refuel_ms) >= 30_000) {
+            last_refuel_ms = t;
+            xp.topUpFuel(target_fuel_kg);
         }
 
         const default_dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));

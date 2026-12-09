@@ -22,6 +22,21 @@ pub const SIM_DATAREFS = [_][]const u8{
     "sim/time/total_flight_time_sec", // 14: simulation flight time (seconds, slows with FPS)
 };
 
+/// Slow (1 Hz) fuel-tank datarefs used to snapshot initial fuel distribution and keep tanks topped up.
+pub const FUEL_TANK_COUNT: usize = 9;
+pub const FUEL_BASE_INDEX: i32 = 15;
+pub const FUEL_DATAREFS = [FUEL_TANK_COUNT][]const u8{
+    "sim/flightmodel/weight/m_fuel[0]",
+    "sim/flightmodel/weight/m_fuel[1]",
+    "sim/flightmodel/weight/m_fuel[2]",
+    "sim/flightmodel/weight/m_fuel[3]",
+    "sim/flightmodel/weight/m_fuel[4]",
+    "sim/flightmodel/weight/m_fuel[5]",
+    "sim/flightmodel/weight/m_fuel[6]",
+    "sim/flightmodel/weight/m_fuel[7]",
+    "sim/flightmodel/weight/m_fuel[8]",
+};
+
 pub const FlightState = struct {
     roll_deg: f32 = 0,
     pitch_deg: f32 = 0,
@@ -38,6 +53,7 @@ pub const FlightState = struct {
     yoke_yaw: f32 = 0,
     throttle: f32 = 0,
     flight_time_s: f32 = 0,
+    fuel_kg: [FUEL_TANK_COUNT]f32 = @splat(0),
     seen_mask: u32 = 0,
 
     pub fn altFt(self: FlightState) f32 {
@@ -45,6 +61,11 @@ pub const FlightState = struct {
     }
 
     pub fn apply(self: *FlightState, index: i32, value: f32) void {
+        if (index >= FUEL_BASE_INDEX and index < FUEL_BASE_INDEX + @as(i32, @intCast(FUEL_TANK_COUNT))) {
+            const tank: usize = @intCast(index - FUEL_BASE_INDEX);
+            self.fuel_kg[tank] = value;
+            return;
+        }
         if (index < 0 or index >= SIM_DATAREFS.len) return;
         const u: u5 = @intCast(index);
         self.seen_mask |= (@as(u32, 1) << u);
@@ -97,10 +118,22 @@ pub const XPlaneUdp = struct {
         for (SIM_DATAREFS, 0..) |dref, i| {
             self.sendRref(@intCast(i), freq_hz, dref);
         }
+        const fuel_hz: i32 = if (freq_hz > 0) 1 else 0;
+        for (FUEL_DATAREFS, 0..) |dref, i| {
+            self.sendRref(FUEL_BASE_INDEX + @as(i32, @intCast(i)), fuel_hz, dref);
+        }
     }
 
     pub fn unsubscribeDatarefs(self: XPlaneUdp) void {
         self.subscribeDatarefs(0);
+    }
+
+    pub fn topUpFuel(self: XPlaneUdp, target_kg: [FUEL_TANK_COUNT]f32) void {
+        for (FUEL_DATAREFS, 0..) |dref, i| {
+            if (target_kg[i] > 1.0) {
+                self.sendDref(dref, target_kg[i]);
+            }
+        }
     }
 
     /// Write a writable float dataref via DREF.
