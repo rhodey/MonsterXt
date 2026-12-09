@@ -344,13 +344,18 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     let role_name = args.role.clone();
     proc.diagnostics.on_error(move |err| {
         eprintln!("[ft-{id}/{role_name}] {err}");
-        std::process::exit(1);
     });
 
     ipc.ready().await?;
     let (incoming, receiver) = mpsc::channel(128);
+    let owner_id = args.id.clone();
+    let owner_role = args.role.clone();
     let owner = async {
-        proc.run(receiver).await?;
+        if let Err(err) = proc.run(receiver).await {
+            eprintln!("[ft-{owner_id}/{owner_role}] stopped: {err}");
+        }
+        // Stay alive until Supervisor closes the lifetime pipe so Gate receives
+        // any final RepairStartup / error reply before child exit is observed.
         std::future::pending::<Result<()>>().await
     };
     let network = async {
@@ -393,13 +398,17 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
     let id = args.id.clone();
     apply.diagnostics().on_error(move |err| {
         eprintln!("[ft-{id}/apply] {err}");
-        std::process::exit(1);
     });
 
     ipc.ready().await?;
     let (incoming, receiver) = mpsc::channel(128);
+    let owner_id = args.id.clone();
     let owner = async {
-        apply.run(receiver, local_send).await?;
+        if let Err(err) = apply.run(receiver, local_send).await {
+            eprintln!("[ft-{owner_id}/apply] stopped: {err}");
+        }
+        // Stay alive until Supervisor closes the lifetime pipe so Gate receives
+        // any final error/repair reply cleanly.
         std::future::pending::<Result<()>>().await
     };
     let network = async {

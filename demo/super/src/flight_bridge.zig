@@ -53,11 +53,11 @@ fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, ar
     sys.udpSendTo(fd, msg, dest);
 }
 
-fn sendImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, st: xplane.FlightState, corrupt: bool) void {
-    const roll: f32 = if (corrupt) 90.0 else st.roll_deg;
-    const roll_rate: f32 = if (corrupt) 120.0 else st.roll_rate_dps;
+fn sendImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, st: xplane.FlightState, corrupt_spike: bool, corrupt_crc: bool) void {
+    const roll: f32 = if (corrupt_spike) 90.0 else st.roll_deg;
+    const roll_rate: f32 = if (corrupt_spike) 120.0 else st.roll_rate_dps;
     const alt_ft = st.altFt();
-    const crc = voter_mod.imuSampleCrc32(
+    var crc = voter_mod.imuSampleCrc32(
         roll,
         st.pitch_deg,
         st.heading_deg,
@@ -68,6 +68,7 @@ fn sendImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, st: xplane.
         alt_ft,
         st.vsi_fpm,
     );
+    if (corrupt_crc) crc ^= 0x0000_0001;
     sendJson(
         fd,
         dest,
@@ -185,6 +186,11 @@ pub fn main(init: std.process.Init) !void {
     var corrupt_node_buf: [8]u8 = undefined;
     var corrupt_node_len: usize = 0;
     var corrupt_until_ms: u64 = 0;
+    var corrupt_crc_node_buf: [8]u8 = undefined;
+    var corrupt_crc_node_len: usize = 0;
+    var corrupt_crc_until_ms: u64 = 0;
+    var last_crc_warn_ms: u64 = 0;
+    var last_disagree_warn_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [3]posix.pollfd = undefined;
@@ -199,8 +205,11 @@ pub fn main(init: std.process.Init) !void {
         if (corrupt_node_len > 0 and t >= corrupt_until_ms) {
             corrupt_node_len = 0;
         }
+        if (corrupt_crc_node_len > 0 and t >= corrupt_crc_until_ms) {
+            corrupt_crc_node_len = 0;
+        }
 
-        // 1. Handle control commands from `demo` (e.g. corrupt_imu).
+        // 1. Handle control commands from `demo` (e.g. corrupt_imu, corrupt_imu_crc, ready_to_fly).
         while (sys.udpRecv(ctrl_udp, &udp_buf)) |pkt| {
             const CtrlMsg = struct {
                 type: []const u8,
@@ -215,6 +224,13 @@ pub fn main(init: std.process.Init) !void {
                     @memcpy(corrupt_node_buf[0..len], n[0..len]);
                     corrupt_node_len = len;
                     corrupt_until_ms = t + parsed.value.duration_ms;
+                }
+            } else if (std.mem.eql(u8, parsed.value.type, "corrupt_imu_crc")) {
+                if (parsed.value.node) |n| {
+                    const len = @min(n.len, corrupt_crc_node_buf.len);
+                    @memcpy(corrupt_crc_node_buf[0..len], n[0..len]);
+                    corrupt_crc_node_len = len;
+                    corrupt_crc_until_ms = t + parsed.value.duration_ms;
                 }
             } else if (std.mem.eql(u8, parsed.value.type, "ready_to_fly")) {
                 ready_to_fly = true;
@@ -260,16 +276,20 @@ pub fn main(init: std.process.Init) !void {
                         .crc32 = out.crc32,
                     });
                     if (vote.crc_bad) {
-                        std.debug.print(
-                            "\n[BRIDGE] *** CORRUPT CONTROL CRC32 from=xt-{s} run={s} seq={d} — DROPPED ***\n\n",
-                            .{ from, run, m.seq },
-                        );
+                        if (t - last_crc_warn_ms >= 2000) {
+                            last_crc_warn_ms = t;
+                            std.debug.print(
+                                "[BRIDGE] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped\n",
+                                .{ from, m.seq },
+                            );
+                        }
                         continue;
                     }
-                    if (vote.disagreed) {
+                    if (vote.disagreed and t - last_disagree_warn_ms >= 2000) {
+                        last_disagree_warn_ms = t;
                         std.debug.print(
-                            "\n[BRIDGE] *** ACTUATOR VOTE DISAGREEMENT from=xt-{s} run={s} seq={d} voters={d}/3 ***\n\n",
-                            .{ from, run, m.seq, vote.voters },
+                            "[BRIDGE] ACTUATOR DISAGREE from=xt-{s} :{d} voters={d}/3 — rejected\n",
+                            .{ from, m.seq, vote.voters },
                         );
                     }
                     if (vote.apply_now) {
@@ -406,9 +426,11 @@ pub fn main(init: std.process.Init) !void {
         tick += 1;
 
         const bad_node = corrupt_node_buf[0..corrupt_node_len];
+        const bad_crc_node = corrupt_crc_node_buf[0..corrupt_crc_node_len];
         for (NODE_IDS, 0..) |id, idx| {
             const corrupt = bad_node.len > 0 and std.mem.eql(u8, bad_node, id);
-            sendImu(xt_udp, cfg.xt_addrs[idx], tick, dt_s, state, corrupt);
+            const corrupt_crc = bad_crc_node.len > 0 and std.mem.eql(u8, bad_crc_node, id);
+            sendImu(xt_udp, cfg.xt_addrs[idx], tick, dt_s, state, corrupt, corrupt_crc);
         }
     }
 }

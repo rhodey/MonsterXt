@@ -1,9 +1,12 @@
 const std = @import("std");
 const posix = std.posix;
+const c = std.c;
 const sys = @import("sys.zig");
 const wire = @import("wire.zig");
+const voter_mod = @import("voter.zig");
 
 const NodeKind = enum { xt, ft };
+const DiskFault = enum { none, wipe, damage };
 
 const PeerKind = union(enum) {
     tcp: sys.SockAddrV4,
@@ -117,6 +120,9 @@ const SuperNode = struct {
     cut_all_until_ms: u64 = 0,
     drop_pct: u8 = 0,
     drop_until_ms: u64 = 0,
+    corrupt_out_crc_until_ms: u64 = 0,
+    rogue_out_until_ms: u64 = 0,
+    pending_disk_fault: DiskFault = .none,
     frozen: ?FrozenWorker = null,
     prng: std.Random.DefaultPrng,
 
@@ -333,6 +339,148 @@ const SuperNode = struct {
         }
     }
 
+    fn formatPathZ(path_buf: *[512]u8, base: []const u8, suffix: []const u8) ?[*:0]const u8 {
+        const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}{s}", .{ base, suffix }) catch return null;
+        path_buf[s.len] = 0;
+        return @ptrCast(path_buf.ptr);
+    }
+
+    fn unlinkZ(path_buf: *[512]u8, base: []const u8, suffix: []const u8) void {
+        const p = formatPathZ(path_buf, base, suffix) orelse return;
+        _ = c.unlink(p);
+    }
+
+    /// Execute any queued SQLite storage fault once the child Ft node is completely dead & reaped.
+    fn applyPendingDiskFault(self: *SuperNode) void {
+        const fault = self.pending_disk_fault;
+        if (fault == .none) return;
+        self.pending_disk_fault = .none;
+
+        const base = self.cfg.data_dir orelse return;
+        var path_buf: [512]u8 = undefined;
+
+        switch (fault) {
+            .none => {},
+            .wipe => {
+                const db_suffixes = [_][]const u8{
+                    "1a", "1a-wal", "1a-shm", "1a-journal",
+                    "1b", "1b-wal", "1b-shm", "1b-journal",
+                    "1c", "1c-wal", "1c-shm", "1c-journal",
+                    "2",  "2-wal",  "2-shm",  "2-journal",
+                    "2.incomplete",
+                };
+                for (db_suffixes) |sfx| {
+                    unlinkZ(&path_buf, base, sfx);
+                }
+                std.debug.print("[super-ft-{s}] SQLITE DISK GONE: wiped all DB files at {s}*\n", .{ self.cfg.id, base });
+            },
+            .damage => {
+                // Remove WAL/SHM so SQLite reads the corrupted main DB2 file directly on startup.
+                unlinkZ(&path_buf, base, "2-wal");
+                unlinkZ(&path_buf, base, "2-shm");
+                const db2 = formatPathZ(&path_buf, base, "2") orelse return;
+                const fd = c.open(db2, .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
+                if (fd < 0) return;
+                defer _ = c.close(fd);
+                var hdr: [64]u8 = undefined;
+                if (c.pread(fd, &hdr, hdr.len, 0) == hdr.len) {
+                    for (&hdr) |*b| b.* ^= 0xFF;
+                    _ = c.pwrite(fd, &hdr, hdr.len, 0);
+                }
+                std.debug.print("[super-ft-{s}] SQLITE DISK DAMAGE: corrupted DB2 header at {s}2\n", .{ self.cfg.id, base });
+            },
+        }
+    }
+
+    fn forwardOutSend(self: *SuperNode, payload: []const u8, now: u64) void {
+        const want_crc_bad = now < self.corrupt_out_crc_until_ms;
+        const want_rogue = now < self.rogue_out_until_ms;
+        if (!want_crc_bad and !want_rogue) {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        }
+        if (std.mem.indexOf(u8, payload, "\"type\":\"control\"") == null) {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        }
+
+        const Out = struct {
+            roll: f32 = 0,
+            pitch: f32 = 0,
+            yaw: f32 = 0,
+            throttle: f32 = 0.6,
+            mode: u32 = 0,
+            phase: u32 = 0,
+            abort_reason: u32 = 0,
+            mission_seq: u64 = 0,
+            crc32: u32 = 0,
+        };
+        const Ctrl = struct {
+            type: []const u8,
+            from: []const u8 = "",
+            run: []const u8 = "",
+            seq: i64 = 0,
+            latency_us: u64 = 0,
+            sample_count: u32 = 0,
+            output: ?Out = null,
+        };
+        const parsed = std.json.parseFromSlice(Ctrl, self.alloc, payload, .{ .ignore_unknown_fields = true }) catch {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        };
+        defer parsed.deinit();
+        const m = parsed.value;
+        var out = m.output orelse {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        };
+
+        if (want_rogue) {
+            // Rewrite to a rogue hard-left deflection with a VALID recomputed CRC32 so voter.zig catches disagreement.
+            out.roll = -1.0;
+            out.pitch = -0.8;
+            const cmd = voter_mod.ActuatorCmd{
+                .roll = out.roll,
+                .pitch = out.pitch,
+                .yaw = out.yaw,
+                .throttle = out.throttle,
+                .mode = out.mode,
+                .phase = out.phase,
+                .mission_seq = out.mission_seq,
+            };
+            out.crc32 = cmd.computeCrc32();
+        } else if (want_crc_bad) {
+            out.crc32 ^= 0x0000_0001;
+        }
+
+        var buf: [1024]u8 = undefined;
+        const mutated = std.fmt.bufPrint(
+            &buf,
+            "{{\"type\":\"control\",\"from\":\"{s}\",\"run\":\"{s}\",\"seq\":{d},\"latency_us\":{d},\"sample_count\":{d}," ++
+                "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"abort_reason\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
+            .{
+                m.from,
+                m.run,
+                m.seq,
+                m.latency_us,
+                m.sample_count,
+                out.roll,
+                out.pitch,
+                out.yaw,
+                out.throttle,
+                out.mode,
+                out.phase,
+                out.abort_reason,
+                out.mission_seq,
+                out.crc32,
+            },
+        ) catch {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        };
+        sys.udpSendTo(self.bridge_udp_fd, mutated, self.cfg.out_addr);
+    }
+
     fn handleChildFrame(self: *SuperNode, raw: []const u8, now: u64) void {
         if (raw.len == 0) return;
         const tag = raw[0];
@@ -351,8 +499,8 @@ const SuperNode = struct {
                 self.handlePollReq();
             },
             wire.TAG_OUT_SEND => {
-                // Forward NodeToSim / FtToSim JSON directly over UDP to --out-addr.
-                sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+                // Forward NodeToSim / FtToSim JSON over UDP to --out-addr (applying any active output fault).
+                self.forwardOutSend(payload, now);
             },
             wire.TAG_WORKER_PIDS => {
                 self.updateWorkerPids(payload);
@@ -512,7 +660,7 @@ const SuperNode = struct {
             self.next_spawn_ms = now;
             return;
         }
-        if (std.mem.eql(u8, msg.type, "cut_link")) {
+        if (std.mem.eql(u8, msg.type, "cut_net") or std.mem.eql(u8, msg.type, "cut_link")) {
             const dur = msg.duration_ms orelse 4000;
             const peer = msg.peer orelse "*";
             if (std.mem.eql(u8, peer, "*")) {
@@ -530,6 +678,26 @@ const SuperNode = struct {
             const dur = msg.duration_ms orelse 4000;
             self.drop_pct = @min(msg.pct orelse 30, 100);
             self.drop_until_ms = now + dur;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "corrupt_out_crc")) {
+            const dur = msg.duration_ms orelse 4000;
+            self.corrupt_out_crc_until_ms = now + dur;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "rogue_out")) {
+            const dur = msg.duration_ms orelse 4000;
+            self.rogue_out_until_ms = now + dur;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "wipe_sqlite")) {
+            self.pending_disk_fault = .wipe;
+            self.killChildNow(msg.restart_ms orelse 3000, now);
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "damage_sqlite")) {
+            self.pending_disk_fault = .damage;
+            self.killChildNow(msg.restart_ms orelse 3000, now);
             return;
         }
     }
@@ -563,6 +731,7 @@ const SuperNode = struct {
             if (self.child_pid) |pid| {
                 if (sys.reapNonBlock(pid)) {
                     self.child_pid = null;
+                    self.frozen = null;
                     self.workers.clear();
                     self.dropChildSocket();
                     if (self.node_enabled and self.next_spawn_ms <= now) {
@@ -571,6 +740,7 @@ const SuperNode = struct {
                 }
             }
             if (self.child_pid == null and self.node_enabled and now >= self.next_spawn_ms) {
+                self.applyPendingDiskFault();
                 self.spawnChild() catch |err| {
                     std.debug.print("[super-{s}-{s}] spawn failed: {any}\n", .{
                         self.tagPrefix(), self.cfg.id, err,

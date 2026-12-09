@@ -25,9 +25,9 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
    - Persists every airshow maneuver before radio uplink and logs black-box snapshots and fault events every 1.5 seconds via `record_black_box`.
 
 3. **Zig Orchestration Layer (`demo/super/`)**
-   - **`super-node`** — One per cluster node (6 locally, or 3 on the Pis + 3 on `mac2`). Supervises its Rust `xt-node` or `ft-node`, proxies peer RPC frames over TCP or COBS-framed UART, caches latest UDP IMU and RF/GCS commands for embedded-style polling (`POLL_REQ`/`POLL_RES`), forwards pushed `TAG_OUT_SEND` messages over UDP to `--out-addr`, and runs the per-node **fault switchboard**.
-   - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (~300 lines, zero child processes). Reads X-Plane `RREF` datarefs (`SIM_DATAREFS`), fans out 3 independent IMU streams (supporting `corrupt_imu` injection), verifies each Xt node's `step.c` **output CRC32** and runs a **2-of-3 actuator voter** (`voter.zig`) across `Control` outputs emitted from `GateEvent::Sync` by all 3 Xt nodes before writing X-Plane `DREF` (with 500 ms fail-safe stick centering), and mirrors `sim_state` and Xt messages to `demo`.
-   - **`demo`** — Root show director. Spawns the chosen topology (local Xt/Ft `super-node`s + `flight-bridge`, skipping local Xt in `--external-xt` mode and skipping `flight-bridge` in `--no-xplane` smoke tests), listens for Ft `ft_change`/`maneuver_committed`/`black_box_stats` messages, runs the simulated 1-radio multi-drop RF bus, Ft-driven airshow scheduler, 9-fault Chaos Director, live console status, and (Milestone 4) the OBS HUD server. `step.wasm` boots directly into F-14 `ORBIT` (`9,000 ft`, `350 kt`, `25°` bank), so every RF command carries `mission_seq >= 1` through the normal Ft -> RF -> Xt path.
+   - **`super-node`** — One per cluster node (6 locally, or 3 on the Pis + 3 on `mac2`). Supervises its Rust `xt-node` or `ft-node`, proxies peer RPC frames over TCP or COBS-framed UART, caches latest UDP IMU and RF/GCS commands for embedded-style polling (`POLL_REQ`/`POLL_RES`), forwards pushed `TAG_OUT_SEND` messages over UDP to `--out-addr` (with optional `corrupt_out_crc` / `rogue_out` fault injection), and runs the per-node **fault switchboard** (including `wipe_sqlite` and `damage_sqlite` storage faults for Ft).
+   - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (~420 lines, zero child processes). Reads X-Plane `RREF` datarefs (`SIM_DATAREFS`), fans out 3 independent IMU streams (supporting `corrupt_imu` and `corrupt_imu_crc` injection), verifies each Xt node's `step.c` **output CRC32** and runs a **2-of-3 actuator voter** (`voter.zig`) across `Control` outputs emitted from `GateEvent::Sync` by all 3 Xt nodes before writing X-Plane `DREF` (with 500 ms fail-safe stick centering), auto-teleports to SF Bay via `PREL`, sets weather/time/Circle view, auto-refuels, auto-unpauses on ready and auto-pauses on exit, and mirrors `sim_state` and Xt messages to `demo`.
+   - **`demo`** — Root show director. Spawns the chosen topology (local Xt/Ft `super-node`s + `flight-bridge`, skipping local Xt in `--external-xt` mode and skipping `flight-bridge` in `--no-xplane` smoke tests), listens for Ft `ft_change`/`maneuver_committed`/`black_box_stats` messages, runs the simulated 1-radio multi-drop RF bus, Ft-driven airshow scheduler, **24-fault Chaos Director**, live console status, and the embedded HTTP/SSE **OBS Browser Source HUD** server (`hud.zig` + `hud.html` on port `49400`). `step.wasm` boots directly into F-14 `ORBIT` (`9,000 ft`, `350 kt`, `25°` bank), so every RF command carries `mission_seq >= 1` through the normal Ft -> RF -> Xt path.
 
 ---
 
@@ -59,35 +59,43 @@ demo/
 
 ---
 
-## 9-Fault Chaos Director
+## 24-Fault Chaos Director
 
-All faults are triggered by `demo` over UDP (`corrupt_imu` via `flight-bridge`, RF blackout in `demo`, and node/worker/link faults via each target `super-node`'s switchboard), so the exact same choreography runs locally on `mac2` and across remote Raspberry Pis:
+All faults are triggered by `demo` over UDP (`corrupt_imu` / `corrupt_imu_crc` via `flight-bridge`, RF faults in `demo`, and node/worker/network/output/SQLite faults via each target `super-node`'s switchboard), alternating evenly across both followers (round-robin) and interleaving Xt, Ft, and RF:
 
-1. **Corrupt IMU** — Injects a `+90°` roll spike on 1 Xt node for 4 s; rejected by triplex median voting.
-2. **Cosmic Ray Bit-Flip** — `super-node` sends `SIGUSR1` to Xt follower's `apply` worker, flipping live WASM RAM and roll output; caught by MonsterXt sync hash and repaired.
-3. **Local Worker Corruption** — `super-node` sends `SIGUSR1` to Xt follower's `procA`, flipping the last byte of its next reply frame to Gate (`LOCAL_DISAGREE` / `FRAME_CORRUPT`).
-4. **Local Worker Crash** — `super-node` sends `SIGKILL` to Xt follower's `procB` OS process; supervisor tears down and recovers the node while the cluster flies on 2/3.
-5. **Link Partition** — `super-node` drops all TX/RX peer frames (`cut_link`) on an Xt follower for 4 s, then restores it.
-6. **Xt Follower Power-Pull** — `super-node` `SIGKILL`s an Xt follower and all its workers for 3 s, then restarts it for online repair.
-7. **Xt Leader Power-Pull** — `super-node` `SIGKILL`s the active Xt leader; followers elect a new leader mid-flight.
-8. **Ft Ground Control Node Kill** — `super-node` `SIGKILL`s an Ft follower for 4 s; SQLite continues committing on 2/3 quorum and repairs on rejoin.
-9. **RF Blackout** — Drops the shared GCS <-> Aircraft radio link for 6 s; aircraft keeps flying autonomously on MonsterXt while Ft queues pending maneuvers until RF returns.
+### MonsterXt Faults (12)
+- **IMU Bad** — `+90°` roll spike on 1 Xt follower for 4 s; rejected by triplex median voting in `step.c`.
+- **IMU CRC Bad** — Flips CRC32 on 1 Xt follower's IMU stream for 4 s; dropped by `step.c` CRC32 check under `SYNC`.
+- **Cosmic Ray Bit-Flip** — `SIGUSR1` → Xt follower's `apply` worker flips live WASM RAM & output; caught by `SYNC` and repaired.
+- **Worker Damage (`procA`)** — `SIGUSR1` → flips last byte of `procA`'s reply frame to Gate.
+- **Worker Crash (`procB`)** — `SIGKILL` → kills `procB` OS process; supervisor recovers on 2/3.
+- **Worker Freeze (`procB`)** — `SIGSTOP` for 1.5 s → trips `LOCAL_TIMEOUT` watchdog; supervisor recovers.
+- **Net Partition (`cut_net`)** — Drops all TX/RX peer frames on 1 Xt follower for 4 s.
+- **Packet Loss (`drop_rate`)** — Drops 35% of peer frames on 1 Xt follower for 4.5 s.
+- **Actuator CRC Bad** — `super-node` corrupts outgoing `Control` CRC32 for 4 s; dropped by `voter.zig` while 2/3 fly.
+- **Actuator Disagree** — `super-node` rewrites outgoing `Control` to a valid-CRC32 rogue hard-left deflection (`roll = -1.0`); rejected by 2-of-3 `voter.zig`.
+- **Power-Off Xt Follower / Leader** — `SIGKILL` Xt follower or leader for 3 s; mid-flight Raft failover with run survival.
 
-`super-node` also supports `freeze_worker` (`SIGSTOP`/`SIGCONT` for `LOCAL_TIMEOUT`) and `drop_rate` (probabilistic link loss) for targeted tests.
+### MonsterFt Faults (9)
+- **Worker Damage (`procA`)**, **Worker Crash (`procB`)**, **Worker Freeze (`procB`)** — Exercises 5-process isolation & watchdog recovery on Ft.
+- **Net Partition (`cut_net`)** & **Packet Loss (`drop_rate`, 35%)** — Exercises Ft Raft resilience over degraded links.
+- **Power-Off Ft Follower / Leader** — `SIGKILL` Ft follower or leader for 4 s; SQLite commits on 2/3 and fails over cleanly.
+- **SQLite Disk Gone (`wipe_sqlite`)** — Power-offs an Ft follower and deletes all its SQLite DB1/DB2 files; node rebuilds from peers on restart.
+- **SQLite Disk Damage (`damage_sqlite`)** — Power-offs an Ft follower and corrupts its SQLite DB2 header on disk; MonsterFt detects `RepairStartup` and heals DB2 online via `sqlite_dbpage` peer repair.
+
+### RF Link Faults (3)
+- **Leader-Only RF Failure** — Drops RF uplink packets only to the active Xt leader for 10 s; followers relay the CRC32 command via `gate.sample()`.
+- **RF CRC Bad** — Broadcasts a spoofed RF command with invalid CRC32; rejected deterministically by `step.c` under `SYNC`.
+- **RF Link Blackout** — Drops the shared GCS ⇄ Aircraft radio link for 6 s; Xt flies autonomously while Ft queues pending maneuvers until RF returns.
 
 ---
 
 ## Future Fault & Recovery Modes Backlog
 
-Ideas to circle back to and wire into the Chaos Director / `super-node` switchboard:
-
-1. **Leader-Only RF Failure (Radio Borrowing)** — Drop RF uplink packets to the active Xt leader while followers still hear the radio; prove the leader receives the valid CRC32 command relayed via a follower's `gate.sample()` and executes the maneuver with zero interruption.
-2. **Corrupt RF / IMU Packet (Bad Checksum)** — Flip a byte in a broadcast RF command or an IMU sample; prove `step.c`'s deterministic CRC32 check rejects the corrupted frame under `SYNC` without affecting flight.
-3. **Corrupt Actuator Output CRC32 (Output Wire Glitch)** — Have `super-node` flip a bit in one node's outgoing `Control` packet on the way to `flight-bridge`; prove `voter.zig` catches the bad `step.c` CRC32 and drops the corrupted vote immediately while the other 2 nodes fly the plane.
-4. **Rogue Actuator Output Disagreement (Compromised Node/Gate)** — Have `super-node` rewrite one node's outgoing `Control` to a valid-CRC32 hard-left deflection (`roll = -1.0`) or spoofed future `seq`; prove `voter.zig` logs `ACTUATOR VOTE DISAGREEMENT`, refuses to move the yoke or advance `last_seq`, and applies the honest 2-of-3 majority output cleanly.
-5. **Single-Channel Output Loss** — Silence one Xt node's output path to `flight-bridge` while keeping its cluster UART/TCP link alive; prove `flight-bridge` keeps flying smoothly on the remaining 2-of-3 output channels (removing the leader output path as a single point of failure).
-6. **Worker Freeze (`LOCAL_TIMEOUT` / `APPLY_TIMEOUT`)** — Wire `super-node`'s existing `freeze_worker` (`SIGSTOP`/`SIGCONT`) into Chaos to demonstrate local watchdog recovery on hung workers.
-7. **Noisy UART / Probabilistic Loss (`drop_rate`)** — Wire `super-node`'s existing `drop_rate` into Chaos to show MonsterXt surviving intermittent serial packet loss over COBS UART.
+1. **Single-Channel Output Loss** — Silence the active Xt leader's output channel to `flight-bridge` while keeping its cluster link alive.
+2. **Single-Cable Asymmetric Cut** — Cut just 1 edge of the 3-node triangle (`cut_net` with `peer: "<id>"`, already supported in `super-node`).
+3. **Frozen / Stuck IMU Sensor** — Freeze 1 Xt node's IMU at a stale snapshot for 4 s mid-roll (gyro lockup).
+4. **Simultaneous Cross-Cluster Fault** — Fault 1 Ft follower and 1 Xt follower concurrently.
 
 ---
 
@@ -140,4 +148,4 @@ With MonsterXt run survival across leader failover enabled, none of the 9 single
 - **Milestone 1 (Done):** C11 WASM autopilot + X-Plane 12 UDP bridge + F-14 Tomcat aerobatics (`ORBIT`, `ROLL`, `BARREL`, `LOOP`).
 - **Milestone 2 (Done):** Live 3-node MonsterXt (4-proc) + 3-node MonsterFt (5-proc SQLite) clusters wrapped in Zig `super-node`, `flight-bridge`, and `demo` launcher with COBS UART framing and 9-fault Chaos Director.
 - **Milestone 3 (Next — Hardware):** Deploy `super-node` + `xt-node` onto 3× Raspberry Pi Zero 2 W with SC16IS752 dual-UART boards (`dtoverlay=sc16is752-spi1`), COBS UART mesh (`/dev/ttySC0`, `/dev/ttySC1`), and optional GPIO status LEDs.
-- **Milestone 4 (Next — Stream HUD):** Add an HTTP + SSE/WebSocket server to `demo` serving a transparent, glassmorphic HTML/CSS HUD overlay for OBS Browser Source streaming to YouTube Live.
+- **Milestone 4 (Done — Stream HUD):** Embedded HTTP + SSE server (`hud.zig` + `hud.html` on port `49400`) inside `demo` serving a transparent 1920×1080 flight-test HUD overlay for OBS Browser Source streaming to YouTube Live.
