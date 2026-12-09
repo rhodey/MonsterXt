@@ -595,6 +595,8 @@ pub fn main(init: std.process.Init) !void {
     var synth_voter: voter_mod.ActuatorVoter = .{};
     var stale_logged = false;
     var controls_applied: u64 = 0;
+    var last_sync_log_seq: i64 = -1;
+    var ever_unpaused = false;
 
     var ft_leader: SmallStr = .{};
     var ft_followers: SmallStr = .{};
@@ -840,35 +842,46 @@ pub fn main(init: std.process.Init) !void {
                     xt_followers = f_str;
                     if (run_changed) {
                         last_control_seq = 0;
+                        last_sync_log_seq = -1;
                     }
                     if (changed) {
                         show_idle_since_ms = null;
                         logLine(
-                            "[XT-FCC] NEW LEADER xt-{s} run={s} followers={s} clock={s}",
+                            "[XT-FC] NEW LEADER xt-{s} run={s} followers={s} clock={s}",
                             .{ from, run_s, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
                         );
                         if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                             sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, "leader_elected", run_s);
                         }
                     } else if (followers_changed) {
-                        logLine("[XT-FCC] FOLLOWERS leader=xt-{s} followers={s}", .{ from, f_str.slice() });
+                        logLine("[XT-FC] FOLLOWERS leader=xt-{s} followers={s}", .{ from, f_str.slice() });
                     }
                 } else if (m.leader) |l| {
                     if (xt_leader.isEmpty()) xt_leader.set(l);
                 }
             } else if (std.mem.eql(u8, m.type, "sync")) {
-                var a_str: SmallStr = .{};
-                var d_str: SmallStr = .{};
-                formatFollowers(&a_str, m.agree);
-                formatFollowers(&d_str, m.disagree);
-                logCallout(
-                    "[XT-FCC] *** SYNC DISAGREEMENT (via xt-{s}) seq={d} quorum={any} agree={s} disagree={s} ***",
-                    .{ from, m.cmd_seq, m.quorum, a_str.slice(), d_str.slice() },
-                );
+                if (m.cmd_seq != last_sync_log_seq) {
+                    last_sync_log_seq = m.cmd_seq;
+                    var a_str: SmallStr = .{};
+                    var d_str: SmallStr = .{};
+                    formatFollowers(&a_str, m.agree);
+                    formatFollowers(&d_str, m.disagree);
+                    if (m.quorum) {
+                        logLine(
+                            "[XT-FC] SYNC CAUGHT :{d} — quorum agree={s}, outlier={s} isolated & restarting",
+                            .{ m.cmd_seq, a_str.slice(), d_str.slice() },
+                        );
+                    } else {
+                        logLine(
+                            "[XT-FC] SYNC NO QUORUM :{d} — agree={s} disagree={s}",
+                            .{ m.cmd_seq, a_str.slice(), d_str.slice() },
+                        );
+                    }
+                }
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 const kind_s = m.kind orelse "?";
                 const detail_s = m.detail orelse "";
-                logLine("[XT-FCC] FAULT xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                logLine("[XT-FC] FAULT xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
                 if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                     sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
                 }
@@ -895,7 +908,7 @@ pub fn main(init: std.process.Init) !void {
                 logLine("[demo] Clusters ready — {s}auto-unpausing X-Plane", .{
                     if (cfg.teleport) "teleported to SF Bay (9000ft / 350kt), " else "",
                 });
-            } else if (sim.paused and (t - last_ready_send_ms) >= 1000) {
+            } else if (sim.paused and !ever_unpaused and (t - last_ready_send_ms) >= 1000) {
                 last_ready_send_ms = t;
                 sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"ready_to_fly\"}}", .{});
             }
@@ -906,7 +919,7 @@ pub fn main(init: std.process.Init) !void {
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
             xt_leader.clear();
-            logLine("[XT-FCC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects", .{});
+            logLine("[XT-FC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects", .{});
         }
 
         if (sim.paused) {
@@ -917,12 +930,13 @@ pub fn main(init: std.process.Init) !void {
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "electing..." else ft_leader.slice(),
                         if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
-                        if (bridge_ready_sent) "waiting for X-Plane unpause..." else "waiting for clusters...",
+                        if (ever_unpaused) "press 'p' in X-Plane to resume" else if (bridge_ready_sent) "waiting for X-Plane unpause..." else "waiting for clusters...",
                     },
                 );
             }
             continue;
         }
+        ever_unpaused = true;
 
         // 6. Periodic 1.5s black-box downlink: Xt -> Radio -> Ft SQLite.
         if (cfg.use_gcs and rf_up and control_fresh and (t - last_ft_black_box_ms) >= 1500 and !ft_leader.isEmpty()) {
