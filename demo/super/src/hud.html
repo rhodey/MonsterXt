@@ -61,42 +61,42 @@
   .telem-row {
     display: flex;
     align-items: center;
-    gap: 20px;
-    padding: 12px 16px;
+    gap: 24px;
+    padding: 14px 20px;
     background: var(--scrim);
     border: 1px solid var(--hairline-soft);
-    border-radius: 6px;
+    border-radius: 7px;
   }
 
   .readouts {
     display: grid;
     grid-template-columns: auto auto;
-    column-gap: 10px;
-    row-gap: 4px;
+    column-gap: 12px;
+    row-gap: 5px;
     align-items: baseline;
     text-shadow: var(--shadow);
   }
 
   .readout-val {
-    font-size: 24px;
+    font-size: 29px;
     font-weight: 600;
     letter-spacing: -0.02em;
     font-variant-numeric: tabular-nums;
     text-align: right;
-    min-width: 84px;
+    min-width: 102px;
     line-height: 1.15;
     color: var(--text);
   }
 
   .readout-val.sub {
-    font-size: 18px;
+    font-size: 22px;
     font-weight: 500;
     color: var(--text);
   }
 
   .readout-unit {
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 14px;
     font-weight: 500;
     letter-spacing: 0.06em;
     color: var(--text-dim);
@@ -108,15 +108,15 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
   }
 
   .stick-box {
     position: relative;
-    width: 92px;
-    height: 92px;
+    width: 110px;
+    height: 110px;
     border: 1px solid rgba(255, 255, 255, 0.34);
-    border-radius: 3px;
+    border-radius: 4px;
     background: rgba(0, 0, 0, 0.22);
   }
 
@@ -131,13 +131,13 @@
   .thr-wrap {
     display: flex;
     align-items: stretch;
-    gap: 10px;
-    height: 92px;
+    gap: 12px;
+    height: 110px;
   }
 
   .thr-track {
     position: relative;
-    width: 8px;
+    width: 10px;
     height: 100%;
     border: 1px solid var(--hairline);
     border-radius: 2px;
@@ -165,38 +165,38 @@
 
   .thr-label {
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 13px;
     font-weight: 500;
     letter-spacing: 0.08em;
     color: var(--text-dim);
   }
 
   .thr-pct {
-    font-size: 18px;
+    font-size: 22px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     margin-top: 2px;
-    min-width: 44px;
+    min-width: 54px;
   }
 
   /* ---- MID-LEFT: Maneuver + Chaos Toast ---- */
   .maneuver-block {
-    padding: 10px 14px;
+    padding: 12px 17px;
     background: var(--scrim);
     border: 1px solid var(--hairline-soft);
-    border-radius: 6px;
+    border-radius: 7px;
     text-shadow: var(--shadow);
     align-self: flex-start;
   }
 
   .maneuver-title {
-    font-size: 18px;
+    font-size: 22px;
     font-weight: 600;
     letter-spacing: 0.06em;
     text-transform: uppercase;
-    padding-bottom: 6px;
+    padding-bottom: 7px;
     border-bottom: 1px solid var(--hairline);
-    min-width: 248px;
+    min-width: 298px;
     display: inline-block;
     color: var(--text);
   }
@@ -206,15 +206,15 @@
   }
 
   .maneuver-phases {
-    margin-top: 7px;
+    margin-top: 8px;
     font-family: var(--mono);
-    font-size: 11.5px;
+    font-size: 14px;
     font-weight: 500;
     letter-spacing: 0.08em;
     color: var(--text-mute);
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
   }
 
   .maneuver-phases .phase.active {
@@ -228,14 +228,14 @@
 
   /* Chaos / Event Toast */
   .toast {
-    max-width: 390px;
-    padding: 10px 14px;
+    max-width: 470px;
+    padding: 12px 17px;
     background: var(--scrim-strong);
     border: 1px solid var(--hairline);
-    border-radius: 6px;
+    border-radius: 7px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
     opacity: 0;
     transform: translateY(-6px);
     transition: opacity 220ms ease, transform 220ms ease;
@@ -250,23 +250,23 @@
   .toast-line {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 13px;
+    gap: 10px;
+    font-size: 16px;
     line-height: 1.3;
     text-shadow: var(--shadow);
   }
 
   .toast-line.detail {
-    font-size: 12px;
-    color: rgba(255, 255, 255, 0.80);
+    font-size: 14px;
+    color: rgba(255, 255, 255, 0.85);
   }
 
   .toast-check {
     color: var(--dot-leader);
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 14px;
     font-weight: 700;
-    width: 8px;
+    width: 10px;
     text-align: center;
   }
 
@@ -276,17 +276,17 @@
     top: 28px;
     left: 50%;
     transform: translateX(-50%);
-    padding: 5px 14px;
+    padding: 6px 17px;
     background: var(--scrim-strong);
     border: 1px solid var(--hairline);
-    border-radius: 4px;
+    border-radius: 5px;
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 13.5px;
     letter-spacing: 0.14em;
     color: var(--text);
     display: none;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
   }
 
   .paused-tag.visible {
@@ -298,28 +298,28 @@
     position: absolute;
     top: 28px;
     right: 32px;
-    width: 244px;
+    width: 292px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
 
   .cluster-box {
     background: var(--scrim);
     border: 1px solid var(--hairline-soft);
-    border-radius: 6px;
-    padding: 9px 12px 10px;
+    border-radius: 7px;
+    padding: 11px 14px 12px;
   }
 
   .cluster-hdr {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    padding-bottom: 6px;
-    margin-bottom: 6px;
+    padding-bottom: 7px;
+    margin-bottom: 7px;
     border-bottom: 1px solid var(--hairline);
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 13px;
     font-weight: 600;
     letter-spacing: 0.07em;
     color: var(--text);
@@ -335,18 +335,18 @@
   .node-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
   }
 
   .node-card {
     display: grid;
-    grid-template-columns: 14px 42px 40px 1fr;
+    grid-template-columns: 16px 50px 48px 1fr;
     align-items: center;
-    column-gap: 6px;
-    padding: 4px 4px;
+    column-gap: 7px;
+    padding: 5px 5px;
     border-radius: 4px;
     font-family: var(--mono);
-    font-size: 13px;
+    font-size: 15.5px;
     font-variant-numeric: tabular-nums;
     text-shadow: var(--shadow);
     color: var(--text);
@@ -366,7 +366,7 @@
   }
 
   .node-role {
-    font-size: 11px;
+    font-size: 13px;
     font-weight: 500;
     letter-spacing: 0.06em;
     color: var(--text-dim);
@@ -379,7 +379,7 @@
 
   .node-detail {
     text-align: right;
-    font-size: 12px;
+    font-size: 14.5px;
     font-weight: 500;
     color: var(--text);
     white-space: nowrap;
@@ -392,13 +392,13 @@
   }
 
   .cluster-foot {
-    margin-top: 6px;
-    padding-top: 5px;
+    margin-top: 7px;
+    padding-top: 6px;
     border-top: 1px solid var(--hairline-soft);
     display: flex;
     justify-content: space-between;
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 13px;
     font-weight: 500;
     color: var(--text);
     font-variant-numeric: tabular-nums;
@@ -414,12 +414,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 12px;
+    padding: 7px 14px;
     background: var(--scrim);
     border: 1px solid var(--hairline-soft);
-    border-radius: 6px;
+    border-radius: 7px;
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 13.5px;
     letter-spacing: 0.08em;
     text-shadow: var(--shadow);
   }
@@ -427,11 +427,11 @@
   .rf-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
   }
 
   .rf-sub {
-    font-size: 11px;
+    font-size: 13px;
     font-weight: 500;
     color: var(--text);
     letter-spacing: 0.05em;
@@ -439,8 +439,8 @@
 
   /* 3-State Status Dot (Strictly Accent Only) */
   .dot {
-    width: 8px;
-    height: 8px;
+    width: 10px;
+    height: 10px;
     border-radius: 50%;
     flex-shrink: 0;
     display: inline-block;
@@ -452,7 +452,7 @@
 
   .dot.follower {
     background: transparent;
-    border: 1.5px solid #ffffff;
+    border: 2px solid #ffffff;
   }
 
   .dot.offline {
@@ -468,13 +468,13 @@
     position: absolute;
     right: 32px;
     bottom: 24px;
-    width: min(1040px, 60vw);
-    padding: 9px 13px;
+    width: min(1240px, 66vw);
+    padding: 11px 16px;
     background: var(--scrim-log);
     border: 1px solid var(--hairline-soft);
-    border-radius: 6px;
+    border-radius: 7px;
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 14.5px;
     line-height: 1.48;
     font-variant-numeric: tabular-nums;
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
