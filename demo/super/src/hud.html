@@ -194,7 +194,6 @@
 
   .maneuver-title.idle {
     color: rgba(255, 255, 255, 0.72);
-    font-size: 14px;
   }
 
   .maneuver-phases {
@@ -718,7 +717,7 @@
     const isStunt = m.mode && m.mode !== 'ORBIT' && m.phase !== 'IDLE';
     if (isStunt) {
       mTitle.classList.remove('idle');
-      mTitle.textContent = `M${m.mission_seq || 0} · ${maneuverDisplayName(m.mode, m.dir || '')}`;
+      mTitle.textContent = maneuverDisplayName(m.mode, m.dir || '');
       mPhases.style.opacity = '1';
       el('ph-entry').classList.toggle('active', m.phase === 'ENTRY');
       el('ph-exec').classList.toggle('active', m.phase === 'EXEC');
