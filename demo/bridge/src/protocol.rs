@@ -155,3 +155,44 @@ pub enum FtToSim {
         detail: String,
     },
 }
+
+/// Reply returned by Zig `super-node` when `xt-node` polls local hardware peripherals.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PollXtReply {
+    #[serde(default)]
+    pub imu: Option<ImuFrame>,
+    #[serde(default)]
+    pub rf_cmd: Option<RfCommand>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImuFrame {
+    pub tick: u64,
+    pub dt_s: f32,
+    pub sample: ImuSample,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RfCommand {
+    pub aircraft: u32,
+    pub mode: u32,
+    pub mission_seq: u64,
+    pub target_alt_ft: f32,
+    pub target_ias_kt: f32,
+    pub param_deg: f32,
+}
+
+/// Reply returned by Zig `super-node` when `ft-node` polls queued Ground Control commands.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PollFtReply {
+    #[serde(default)]
+    pub cmds: Vec<SimToFt>,
+}
+
+/// Worker PID map published by `xt-node` / `ft-node` to its local `super-node` on each attempt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerPids {
+    pub node_pid: u32,
+    pub ipc_dir: String,
+    pub workers: std::collections::BTreeMap<String, u32>,
+}

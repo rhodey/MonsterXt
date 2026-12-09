@@ -1,0 +1,294 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const posix = std.posix;
+const c = std.c;
+
+pub const fd_t = posix.fd_t;
+pub const pid_t = posix.pid_t;
+
+/// Global stop flag flipped by SIGINT or SIGTERM.
+pub var stop_requested = std.atomic.Value(bool).init(false);
+
+fn handleStopSignal(_: posix.SIG) callconv(.c) void {
+    stop_requested.store(true, .release);
+}
+
+pub fn installStopSignals() void {
+    const act = posix.Sigaction{
+        .handler = .{ .handler = handleStopSignal },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(.INT, &act, null);
+    posix.sigaction(.TERM, &act, null);
+
+    // Ignore SIGPIPE so dead peer sockets return EPIPE instead of killing us.
+    const ign = posix.Sigaction{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(.PIPE, &ign, null);
+}
+
+/// Monotonic milliseconds (never jumps backward).
+pub fn nowMs() u64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+    const sec: u64 = @intCast(@max(ts.sec, 0));
+    const nsec: u64 = @intCast(@max(ts.nsec, 0));
+    return sec * 1000 + nsec / 1_000_000;
+}
+
+pub fn sleepMs(ms: u32) void {
+    const req = c.timespec{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast(@as(u64, ms % 1000) * 1_000_000),
+    };
+    _ = c.nanosleep(&req, null);
+}
+
+/// IPv4 socket address ("a.b.c.d:port").
+pub const SockAddrV4 = struct {
+    ip: [4]u8,
+    port: u16,
+
+    pub fn parse(text: []const u8) !SockAddrV4 {
+        const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.InvalidAddress;
+        const host = text[0..colon];
+        const port_str = text[colon + 1 ..];
+        const port = try std.fmt.parseInt(u16, port_str, 10);
+
+        if (std.mem.eql(u8, host, "localhost")) {
+            return .{ .ip = .{ 127, 0, 0, 1 }, .port = port };
+        }
+        var ip: [4]u8 = undefined;
+        var it = std.mem.splitScalar(u8, host, '.');
+        var i: usize = 0;
+        while (it.next()) |part| {
+            if (i >= 4) return error.InvalidAddress;
+            ip[i] = try std.fmt.parseInt(u8, part, 10);
+            i += 1;
+        }
+        if (i != 4) return error.InvalidAddress;
+        return .{ .ip = ip, .port = port };
+    }
+
+    pub fn toPosix(self: SockAddrV4) posix.sockaddr.in {
+        return .{
+            .family = posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, self.port),
+            .addr = @bitCast(self.ip),
+            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        };
+    }
+
+    pub fn format(self: SockAddrV4, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{d}.{d}.{d}.{d}:{d}", .{
+            self.ip[0], self.ip[1], self.ip[2], self.ip[3], self.port,
+        });
+    }
+};
+
+pub fn setNonBlock(fd: fd_t) !void {
+    const flags = c.fcntl(fd, posix.F.GETFL);
+    if (flags < 0) return error.FcntlFailed;
+    const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+    if (c.fcntl(fd, posix.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
+}
+
+pub fn setReuseAddr(fd: fd_t) void {
+    const one: c_int = 1;
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
+}
+
+pub fn setTcpNoDelay(fd: fd_t) void {
+    const one: c_int = 1;
+    posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+}
+
+pub fn closeFd(fd: fd_t) void {
+    _ = c.close(fd);
+}
+
+pub fn udpBind(addr: SockAddrV4) !fd_t {
+    const fd = c.socket(posix.AF.INET, posix.SOCK.DGRAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer closeFd(fd);
+
+    setReuseAddr(fd);
+    try setNonBlock(fd);
+
+    var sa = addr.toPosix();
+    if (c.bind(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in)) < 0) {
+        return error.BindFailed;
+    }
+    return fd;
+}
+
+pub fn udpSendTo(fd: fd_t, data: []const u8, dest: SockAddrV4) void {
+    var sa = dest.toPosix();
+    _ = c.sendto(fd, data.ptr, data.len, 0, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+}
+
+/// Non-blocking UDP receive. Returns null when no packet is waiting.
+pub fn udpRecv(fd: fd_t, buf: []u8) ?[]const u8 {
+    const n = c.recvfrom(fd, buf.ptr, buf.len, 0, null, null);
+    if (n <= 0) return null;
+    return buf[0..@intCast(n)];
+}
+
+pub fn tcpListen(addr: SockAddrV4) !fd_t {
+    const fd = c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    errdefer closeFd(fd);
+
+    setReuseAddr(fd);
+    try setNonBlock(fd);
+
+    var sa = addr.toPosix();
+    if (c.bind(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in)) < 0) {
+        return error.BindFailed;
+    }
+    if (c.listen(fd, 16) < 0) {
+        return error.ListenFailed;
+    }
+    return fd;
+}
+
+/// Non-blocking accept. Returns null on EAGAIN/EWOULDBLOCK.
+pub fn tcpAccept(listen_fd: fd_t) ?fd_t {
+    const fd = c.accept(listen_fd, null, null);
+    if (fd < 0) return null;
+    setNonBlock(fd) catch {
+        closeFd(fd);
+        return null;
+    };
+    setTcpNoDelay(fd);
+    return fd;
+}
+
+pub const ConnectResult = struct {
+    fd: fd_t,
+    connected: bool,
+};
+
+/// Start a non-blocking TCP connect. Returns null if socket creation or immediate connect fails.
+pub fn tcpConnectNonBlock(dest: SockAddrV4) ?ConnectResult {
+    const fd = c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (fd < 0) return null;
+    setNonBlock(fd) catch {
+        closeFd(fd);
+        return null;
+    };
+    setTcpNoDelay(fd);
+
+    var sa = dest.toPosix();
+    const rc = c.connect(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+    if (rc == 0) {
+        return .{ .fd = fd, .connected = true };
+    }
+    const err = c.errno(rc);
+    if (err == .INPROGRESS or err == .AGAIN) {
+        return .{ .fd = fd, .connected = false };
+    }
+    closeFd(fd);
+    return null;
+}
+
+/// Check if an in-progress non-blocking TCP connect succeeded once POLLOUT fires.
+pub fn tcpConnectOk(fd: fd_t) bool {
+    var so_err: c_int = 0;
+    var len: posix.socklen_t = @sizeOf(c_int);
+    const rc = c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &so_err, &len);
+    return rc == 0 and so_err == 0;
+}
+
+pub const ReadResult = union(enum) {
+    bytes: usize,
+    would_block,
+    eof,
+    err,
+};
+
+pub fn fdRead(fd: fd_t, buf: []u8) ReadResult {
+    const n = c.read(fd, buf.ptr, buf.len);
+    if (n > 0) return .{ .bytes = @intCast(n) };
+    if (n == 0) return .eof;
+    const e = c.errno(n);
+    if (e == .AGAIN or e == .INTR) return .would_block;
+    return .err;
+}
+
+pub const WriteResult = union(enum) {
+    bytes: usize,
+    would_block,
+    err,
+};
+
+pub fn fdWrite(fd: fd_t, data: []const u8) WriteResult {
+    const n = c.write(fd, data.ptr, data.len);
+    if (n >= 0) return .{ .bytes = @intCast(n) };
+    const e = c.errno(n);
+    if (e == .AGAIN or e == .INTR) return .would_block;
+    return .err;
+}
+
+pub fn killPid(pid: pid_t, sig: posix.SIG) void {
+    if (pid <= 0) return;
+    posix.kill(pid, sig) catch {};
+}
+
+/// Non-blocking waitpid(pid, WNOHANG). Returns true if the child has exited and been reaped.
+pub fn reapNonBlock(pid: pid_t) bool {
+    if (pid <= 0) return true;
+    var status: c_int = 0;
+    const rc = c.waitpid(pid, &status, posix.W.NOHANG);
+    return rc == pid or rc < 0;
+}
+
+/// Open a POSIX UART serial device (e.g. /dev/ttySC0) in raw 8N1 non-blocking mode.
+/// Supports SC16IS752 SPI-UART speeds up to 921600 / 1000000 baud on Raspberry Pi OS.
+pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
+    const fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .NOCTTY = true,
+        .NONBLOCK = true,
+    }, 0);
+    errdefer closeFd(fd);
+
+    var tio = try posix.tcgetattr(fd);
+    // Raw 8N1, no flow control, no echo, no canonical line buffering.
+    tio.iflag = .{};
+    tio.oflag = .{};
+    tio.lflag = .{};
+    tio.cflag.CSIZE = .CS8;
+    tio.cflag.CREAD = true;
+    tio.cflag.CLOCAL = true;
+    tio.cflag.PARENB = false;
+    tio.cflag.CSTOPB = false;
+    tio.cc[@intFromEnum(posix.V.MIN)] = 0;
+    tio.cc[@intFromEnum(posix.V.TIME)] = 0;
+
+    if (builtin.os.tag == .linux) {
+        const speed: posix.speed_t = switch (baud) {
+            115200 => .B115200,
+            230400 => .B230400,
+            460800 => .B460800,
+            921600 => .B921600,
+            1000000 => .B1000000,
+            else => return error.UnsupportedBaudRate,
+        };
+        tio.ispeed = speed;
+        tio.ospeed = speed;
+    } else if (builtin.os.tag == .macos) {
+        // On macOS, speed_t is the literal integer baud rate in termios.
+        tio.ispeed = @enumFromInt(baud);
+        tio.ospeed = @enumFromInt(baud);
+    } else {
+        return error.UnsupportedOs;
+    }
+
+    try posix.tcsetattr(fd, .NOW, tio);
+    return fd;
+}
