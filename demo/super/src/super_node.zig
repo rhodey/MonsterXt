@@ -318,7 +318,7 @@ const SuperNode = struct {
     fn tryStartPeerConnect(self: *SuperNode, p: *PeerLink, now: u64) void {
         _ = self;
         if (p.fd != null or now < p.next_retry_ms) return;
-        p.next_retry_ms = now + 200;
+        p.next_retry_ms = now + 50;
         switch (p.kind) {
             .tcp => |addr| {
                 if (sys.tcpConnectNonBlock(addr)) |res| {
@@ -566,7 +566,7 @@ const SuperNode = struct {
                     self.workers.clear();
                     self.dropChildSocket();
                     if (self.node_enabled and self.next_spawn_ms <= now) {
-                        self.next_spawn_ms = now + 250;
+                        self.next_spawn_ms = now + 75;
                     }
                 }
             }

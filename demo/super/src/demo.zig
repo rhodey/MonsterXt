@@ -639,6 +639,7 @@ pub fn main(init: std.process.Init) !void {
                     ft_followers = f_str;
                     ft_follower_count = m.followers.len;
                     if (leader_changed) {
+                        ft_maneuver_inflight_ms = null;
                         std.debug.print("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}\n", .{ from, m.seq, f_str.slice() });
                     } else if (followers_changed) {
                         std.debug.print("[FT-GCS] FOLLOWERS leader=ft-{s} followers={s}\n", .{ from, f_str.slice() });
@@ -868,7 +869,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (ft_maneuver_inflight_ms) |at| {
-            if (t - at >= 2000) ft_maneuver_inflight_ms = null;
+            if (t - at >= 1000) ft_maneuver_inflight_ms = null;
         }
 
         // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.

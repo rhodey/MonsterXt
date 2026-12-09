@@ -77,9 +77,9 @@ fn laptop_timeouts_enabled() -> bool {
 fn proc_options() -> monsterxt::proc::Options {
     let mut opts = monsterxt::proc::Options::default();
     if laptop_timeouts_enabled() {
-        opts.protocol.election_timeout = 400;
-        opts.protocol.append_timeout = 500;
-        opts.local_timeout = Duration::from_millis(800);
+        opts.protocol.election_timeout = 180;
+        opts.protocol.append_timeout = 300;
+        opts.local_timeout = Duration::from_millis(400);
     }
     opts
 }
@@ -87,7 +87,10 @@ fn proc_options() -> monsterxt::proc::Options {
 fn gate_options() -> GateOptions {
     let mut opts = GateOptions::default();
     if laptop_timeouts_enabled() {
-        opts.local_timeout = Duration::from_millis(800);
+        opts.local_timeout = Duration::from_millis(400);
+        opts.apply_timeout = Some(Duration::from_millis(400));
+    } else {
+        opts.apply_timeout = Some(Duration::from_millis(250));
     }
     opts
 }

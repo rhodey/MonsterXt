@@ -68,16 +68,16 @@ fn endpoints(role: &str) -> (String, String) {
 
 fn proc_options() -> ProcOptions {
     let mut opts = ProcOptions::default();
-    opts.protocol.election_timeout = 500;
-    opts.protocol.append_timeout = 2_000;
-    opts.local_timeout = Duration::from_secs(2);
+    opts.protocol.election_timeout = 350;
+    opts.protocol.append_timeout = 1_000;
+    opts.local_timeout = Duration::from_secs(1);
     opts
 }
 
 fn gate_options() -> GateOptions {
     GateOptions {
-        local_timeout: Duration::from_secs(2),
-        apply_timeout: Some(Duration::from_secs(4)),
+        local_timeout: Duration::from_secs(1),
+        apply_timeout: Some(Duration::from_secs(2)),
         ..Default::default()
     }
 }
@@ -879,7 +879,10 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 factory_ipc.clone(),
             )
         },
-        SupervisorOptions::default(),
+        SupervisorOptions {
+            restart_delay: Duration::from_millis(100),
+            ..SupervisorOptions::default()
+        },
     )?;
 
     let diag_id = id.clone();
