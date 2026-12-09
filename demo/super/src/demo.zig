@@ -30,6 +30,13 @@ fn modeName(mode: u32) []const u8 {
     };
 }
 
+fn dirSuffix(mode: u32, dir: f32) []const u8 {
+    return switch (mode) {
+        MODE_AILERON_ROLL, MODE_BARREL_ROLL => if (dir < 0.0) " LEFT" else " RIGHT",
+        else => "",
+    };
+}
+
 fn phaseName(phase: u32) []const u8 {
     return switch (phase) {
         0 => "IDLE",
@@ -638,8 +645,8 @@ pub fn main(init: std.process.Init) !void {
                     if (pending_rf_cmd) |cmd| {
                         pending_rf_cmd = null;
                         logCallout(
-                            ">>> RF UPLINK RETRY (queued during blackout) #{d}: {s} <<<",
-                            .{ cmd.mission_seq, modeName(cmd.mode) },
+                            ">>> [RF->XT] RETRY m={d} {s}{s}",
+                            .{ cmd.mission_seq, modeName(cmd.mode), dirSuffix(cmd.mode, cmd.param_deg) },
                         );
                         broadcastRfCommand(dir_udp, cfg.xt_addrs, cmd);
                     }
@@ -705,14 +712,14 @@ pub fn main(init: std.process.Init) !void {
                 };
                 if (rf_up) {
                     logCallout(
-                        ">>> [FT-GCS -> RF -> XT] COMMITTED #{d} (ft_seq={d} via ft-{s}): {s} (dir={d:.0}) <<<",
-                        .{ m.mission_seq, m.ft_seq, from, modeName(m.mode), m.param_deg },
+                        ">>> [FT->RF->XT] m={d} {s}{s} (ft-{s} :{d})",
+                        .{ m.mission_seq, modeName(m.mode), dirSuffix(m.mode, m.param_deg), from, m.ft_seq },
                     );
                     broadcastRfCommand(dir_udp, cfg.xt_addrs, rf_cmd);
                 } else {
                     logCallout(
-                        ">>> [FT-GCS] COMMITTED #{d} ({s}) — RF BLACKOUT, queued for uplink! <<<",
-                        .{ m.mission_seq, modeName(m.mode) },
+                        ">>> [FT] m={d} {s}{s} (ft-{s} :{d}) — RF DOWN, queued",
+                        .{ m.mission_seq, modeName(m.mode), dirSuffix(m.mode, m.param_deg), from, m.ft_seq },
                     );
                     pending_rf_cmd = rf_cmd;
                 }
@@ -964,8 +971,8 @@ pub fn main(init: std.process.Init) !void {
                         } else if (rf_up) {
                             local_mission_seq += 1;
                             logCallout(
-                                ">>> RF UPLINK COMMAND #{d}: {s} (dir={d:.0}) <<<",
-                                .{ local_mission_seq, modeName(next_mode), dir },
+                                ">>> [RF->XT] m={d} {s}{s}",
+                                .{ local_mission_seq, modeName(next_mode), dirSuffix(next_mode, dir) },
                             );
                             broadcastRfCommand(dir_udp, cfg.xt_addrs, .{
                                 .mode = next_mode,
