@@ -751,7 +751,6 @@ pub fn main(init: std.process.Init) !void {
 
     var hud_toast: hud_mod.Toast = .{};
     var toast_buf: [160]u8 = undefined;
-    var detail_buf: [160]u8 = undefined;
     var hud_dirty = true;
 
     var next_chaos_ms: ?u64 = null;
@@ -786,7 +785,6 @@ pub fn main(init: std.process.Init) !void {
             const bad = corrupt_imu_node.?;
             logCallout("[CHAOS] <<< IMU corruption cleared on Xt node {s} >>>", .{bad});
             xt_node_notes[nodeIndex(bad)].clear();
-            hud_toast.updateDetail(.ok, "IMU corruption cleared — nominal 3/3", t, 3000);
             hud_dirty = true;
             corrupt_imu_node = null;
         }
@@ -796,7 +794,6 @@ pub fn main(init: std.process.Init) !void {
                     rf_up = true;
                     rf_restore_ms = null;
                     logCallout("[RADIO] <<< RF LINK RESTORED (GCS <-> Aircraft online) >>>", .{});
-                    hud_toast.updateDetail(.ok, "RF link restored — GCS ⇄ FC online", t, 3500);
                     hud_dirty = true;
                     if (pending_rf_cmd) |cmd| {
                         pending_rf_cmd = null;
@@ -1011,10 +1008,6 @@ pub fn main(init: std.process.Init) !void {
                             "[XT-FC] NEW LEADER xt-{s} run={s} followers={s} clock={s}",
                             .{ from, run_s, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
                         );
-                        if (hud_toast.isActive(t) and std.mem.indexOf(u8, hud_toast.title[0..hud_toast.title_len], "Leader") != null) {
-                            const d = std.fmt.bufPrint(&detail_buf, "Failover complete — xt-{s} leading seamlessly", .{from}) catch "Failover complete";
-                            hud_toast.updateDetail(.ok, d, t, 4500);
-                        }
                         hud_dirty = true;
                         if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                             sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, "leader_elected", run_s);
@@ -1038,12 +1031,6 @@ pub fn main(init: std.process.Init) !void {
                             "[XT-FC] SYNC CAUGHT :{d} — quorum agree={s}, outlier={s} isolated & restarting",
                             .{ m.cmd_seq, a_str.slice(), d_str.slice() },
                         );
-                        const d = std.fmt.bufPrint(&detail_buf, "Sync quorum {s} caught · outlier {s} isolating", .{ a_str.slice(), d_str.slice() }) catch "Sync quorum caught";
-                        if (hud_toast.isActive(t)) {
-                            hud_toast.updateDetail(.ok, d, t, 5000);
-                        } else {
-                            hud_toast.show(.ok, "XT-FC: SYNC Outlier Caught", d, t, 5000);
-                        }
                     } else {
                         logLine(
                             "[XT-FC] SYNC NO QUORUM :{d} — agree={s} disagree={s}",
@@ -1231,7 +1218,7 @@ pub fn main(init: std.process.Init) !void {
                         corrupt_imu_until_ms = t + 4000;
                         xt_node_notes[nodeIndex(xt_f)].set("imu +90°", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Corrupt IMU (+90° roll) on xt-{s}", .{xt_f}) catch "CHAOS: Corrupt IMU";
-                        hud_toast.show(.warn, ttl_txt, "Triplex median voter rejecting spike", t, 5500);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         if (!cfg.no_xplane) {
                             sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"corrupt_imu\",\"node\":\"{s}\",\"duration_ms\":4000}}", .{xt_f});
@@ -1241,7 +1228,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> COSMIC RAY BIT-FLIP (SIGUSR1 -> apply WASM RAM) on Xt node {s} <<<", .{xt_f});
                         xt_node_notes[nodeIndex(xt_f)].set("bit-flip", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Cosmic Ray Bit-Flip on xt-{s}", .{xt_f}) catch "CHAOS: Bit-Flip";
-                        hud_toast.show(.warn, ttl_txt, "SYNC verifier checking state hashes...", t, 6000);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"inject_bitflip\"}}", .{});
                         chaos_busy_until_ms = t + 4000;
@@ -1250,7 +1237,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> LOCAL WORKER CORRUPTION (SIGUSR1 -> procA reply bit-flip) on Xt node {s} <<<", .{xt_f});
                         xt_node_notes[nodeIndex(xt_f)].set("procA fault", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Local Worker Corrupt (procA) on xt-{s}", .{xt_f}) catch "CHAOS: procA Corrupt";
-                        hud_toast.show(.warn, ttl_txt, "Gate checksum rejects frame · auto-restarting", t, 5500);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"corrupt_proc\",\"role\":\"procA\"}}", .{});
                         chaos_busy_until_ms = t + 4000;
@@ -1259,7 +1246,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> LOCAL WORKER CRASH (SIGKILL -> procB OS process) on Xt node {s} <<<", .{xt_f});
                         xt_node_notes[nodeIndex(xt_f)].set("procB crash", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Local Worker Crash (procB) on xt-{s}", .{xt_f}) catch "CHAOS: procB Crash";
-                        hud_toast.show(.warn, ttl_txt, "Supervisor detects exit · auto-restarting", t, 5500);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_worker\",\"role\":\"procB\"}}", .{});
                         chaos_busy_until_ms = t + 4000;
@@ -1268,7 +1255,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> LINK PARTITION (cut_link 4s) on Xt node {s} <<<", .{xt_f});
                         xt_node_notes[nodeIndex(xt_f)].set("cut-link", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Network Partition (4s) on xt-{s}", .{xt_f}) catch "CHAOS: Link Partition";
-                        hud_toast.show(.warn, ttl_txt, "Cluster continues flying on 2/3 quorum", t, 5500);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"cut_link\",\"peer\":\"*\",\"duration_ms\":4000}}", .{});
                         chaos_busy_until_ms = t + 5000;
@@ -1277,7 +1264,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> KILLING Xt FOLLOWER node {s} (3s power-pull via super-node!) <<<", .{xt_f});
                         xt_node_notes[nodeIndex(xt_f)].set("restart", t, 4200);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Pull Xt Follower xt-{s}", .{xt_f}) catch "CHAOS: Kill Follower";
-                        hud_toast.show(.down, ttl_txt, "Cluster stays in control on 2/3 quorum", t, 5500);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
                         chaos_busy_until_ms = t + 5000;
@@ -1287,7 +1274,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> KILLING Xt LEADER node {s} (mid-flight leader election via super-node!) <<<", .{xt_l});
                         xt_node_notes[nodeIndex(xt_l)].set("restart", t, 4200);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Pull Xt Leader xt-{s}", .{xt_l}) catch "CHAOS: Kill Leader";
-                        hud_toast.show(.down, ttl_txt, "Mid-flight Raft failover in progress...", t, 6000);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(dir_udp, cfg.xt_addrs[nodeIndex(xt_l)], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
                         chaos_busy_until_ms = t + 5000;
@@ -1298,7 +1285,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> KILLING Ft GROUND CONTROL node {s} (SQLite 2/3, 4s restart via super-node!) <<<", .{ft_f});
                         ft_node_notes[nodeIndex(ft_f)].set("restart", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Pull Ft Node ft-{s}", .{ft_f}) catch "CHAOS: Kill Ft";
-                        hud_toast.show(.down, ttl_txt, "Ground Control SQLite live on 2/3 quorum", t, 5500);
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
                         chaos_busy_until_ms = t + 6000;
@@ -1310,7 +1297,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> SIMULATING RF BLACKOUT (6s) — aircraft flies autonomously on MonsterXt! <<<", .{});
                         rf_up = false;
                         rf_restore_ms = t + 6000;
-                        hud_toast.show(.down, "CHAOS: RF Link Blackout (6s)", "Aircraft flying autonomously on MonsterXt", t, 7500);
+                        hud_toast.show(.warn, "CHAOS: RF Link Blackout (6s)", "", t, 6000);
                         hud_dirty = true;
                         if (!ft_leader.isEmpty()) {
                             sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "radio", "rf", "rf_blackout", "6s blackout");
