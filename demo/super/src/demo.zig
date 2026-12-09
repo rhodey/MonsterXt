@@ -159,6 +159,16 @@ fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
     }
 }
 
+fn logLine(comptime fmt: []const u8, args: anytype) void {
+    var ts: [11]u8 = undefined;
+    std.debug.print("{s} " ++ fmt ++ "\n", .{sys.formatUtcTime(&ts)} ++ args);
+}
+
+fn logCallout(comptime fmt: []const u8, args: anytype) void {
+    var ts: [11]u8 = undefined;
+    std.debug.print("\n{s} " ++ fmt ++ "\n\n", .{sys.formatUtcTime(&ts)} ++ args);
+}
+
 fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, args: anytype) void {
     var buf: [2048]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt_str, args) catch return;
@@ -461,8 +471,8 @@ pub fn main(init: std.process.Init) !void {
     // 2. Spawn 3 local Xt super-nodes (unless talking to remote Raspberry Pis).
     const xt_push_port: u16 = if (cfg.no_xplane) DIRECTOR_UDP_PORT else BRIDGE_XT_PORT;
     if (cfg.external_xt_spec == null) {
-        std.debug.print(
-            "[demo] Spawning 3 local Xt super-nodes (4-proc xt-node, timeouts={s})...\n",
+        logLine(
+            "[demo] Spawning 3 local Xt super-nodes (4-proc xt-node, timeouts={s})...",
             .{if (cfg.laptop_timeouts) "laptop" else "strict"},
         );
         for (NODE_IDS, 0..) |id, idx| {
@@ -485,14 +495,14 @@ pub fn main(init: std.process.Init) !void {
             try spawned.append(alloc, pid);
         }
     } else {
-        std.debug.print("[demo] Using external Xt super-nodes ({s})\n", .{cfg.external_xt_spec.?});
+        logLine("[demo] Using external Xt super-nodes ({s})", .{cfg.external_xt_spec.?});
     }
 
     // 3. Spawn 3 local Ft Ground Control super-nodes (5-proc SQLite cluster).
     if (cfg.use_gcs) {
         var gcs_root_buf: [64]u8 = undefined;
         const gcs_root = try std.fmt.bufPrint(&gcs_root_buf, "/tmp/mxt-gcs-{d}", .{sys.nowMs() % 1_000_000});
-        std.debug.print("[demo] Spawning 3 local Ft super-nodes (5-proc ft-node, SQLite at {s})...\n", .{gcs_root});
+        logLine("[demo] Spawning 3 local Ft super-nodes (5-proc ft-node, SQLite at {s})...", .{gcs_root});
         for (NODE_IDS, 0..) |id, idx| {
             var dir_buf: [96]u8 = undefined;
             const data_dir = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ gcs_root, id });
@@ -516,9 +526,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    std.debug.print(
-        "[demo] Director active (F-14 airshow, gcs={any}, chaos={any}, xplane={any})\n",
-        .{ cfg.use_gcs, cfg.chaos, !cfg.no_xplane },
+    var date_buf: [10]u8 = undefined;
+    logLine(
+        "[demo] Director active ({s} UTC, F-14 airshow, gcs={any}, chaos={any}, xplane={any})",
+        .{ sys.formatUtcDate(&date_buf), cfg.use_gcs, cfg.chaos, !cfg.no_xplane },
     );
 
     var sim: SimState = .{};
@@ -581,7 +592,7 @@ pub fn main(init: std.process.Init) !void {
 
         // 1. Restore expired IMU corruption & RF blackout timers.
         if (corrupt_imu_node != null and t >= corrupt_imu_until_ms) {
-            std.debug.print("\n[CHAOS] <<< IMU corruption cleared on Xt node {s} >>>\n\n", .{corrupt_imu_node.?});
+            logCallout("[CHAOS] <<< IMU corruption cleared on Xt node {s} >>>", .{corrupt_imu_node.?});
             corrupt_imu_node = null;
         }
         if (!rf_up) {
@@ -589,11 +600,11 @@ pub fn main(init: std.process.Init) !void {
                 if (t >= restore) {
                     rf_up = true;
                     rf_restore_ms = null;
-                    std.debug.print("\n[RADIO] <<< RF LINK RESTORED (GCS <-> Aircraft online) >>>\n\n", .{});
+                    logCallout("[RADIO] <<< RF LINK RESTORED (GCS <-> Aircraft online) >>>", .{});
                     if (pending_rf_cmd) |cmd| {
                         pending_rf_cmd = null;
-                        std.debug.print(
-                            "\n>>> RF UPLINK RETRY (queued during blackout) #{d}: {s} <<<\n\n",
+                        logCallout(
+                            ">>> RF UPLINK RETRY (queued during blackout) #{d}: {s} <<<",
                             .{ cmd.mission_seq, modeName(cmd.mode) },
                         );
                         broadcastRfCommand(dir_udp, cfg.xt_addrs, cmd);
@@ -640,9 +651,9 @@ pub fn main(init: std.process.Init) !void {
                     if (m.seq > ft_seq) ft_seq = m.seq;
                     if (leader_changed) {
                         ft_maneuver_inflight_ms = null;
-                        std.debug.print("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}\n", .{ from, m.seq, f_str.slice() });
+                        logLine("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}", .{ from, m.seq, f_str.slice() });
                     } else if (followers_changed) {
-                        std.debug.print("[FT-GCS] FOLLOWERS leader=ft-{s} followers={s}\n", .{ from, f_str.slice() });
+                        logLine("[FT-GCS] FOLLOWERS leader=ft-{s} followers={s}", .{ from, f_str.slice() });
                     }
                 } else if (m.leader) |l| {
                     if (ft_leader.isEmpty()) ft_leader.set(l);
@@ -659,14 +670,14 @@ pub fn main(init: std.process.Init) !void {
                     .param_deg = m.param_deg,
                 };
                 if (rf_up) {
-                    std.debug.print(
-                        "\n>>> [FT-GCS -> RF -> XT] COMMITTED #{d} (ft_seq={d} via ft-{s}): {s} (dir={d:.0}) <<<\n\n",
+                    logCallout(
+                        ">>> [FT-GCS -> RF -> XT] COMMITTED #{d} (ft_seq={d} via ft-{s}): {s} (dir={d:.0}) <<<",
                         .{ m.mission_seq, m.ft_seq, from, modeName(m.mode), m.param_deg },
                     );
                     broadcastRfCommand(dir_udp, cfg.xt_addrs, rf_cmd);
                 } else {
-                    std.debug.print(
-                        "\n>>> [FT-GCS] COMMITTED #{d} ({s}) — RF BLACKOUT, queued for uplink! <<<\n\n",
+                    logCallout(
+                        ">>> [FT-GCS] COMMITTED #{d} ({s}) — RF BLACKOUT, queued for uplink! <<<",
                         .{ m.mission_seq, modeName(m.mode) },
                     );
                     pending_rf_cmd = rf_cmd;
@@ -675,7 +686,7 @@ pub fn main(init: std.process.Init) !void {
                 ft_missions = m.missions;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
             } else if (std.mem.eql(u8, m.type, "fault")) {
-                std.debug.print("[FT-GCS] FAULT ft-{s} kind={s}: {s}\n", .{ from, m.kind orelse "?", m.detail orelse "" });
+                logLine("[FT-GCS] FAULT ft-{s} kind={s}: {s}", .{ from, m.kind orelse "?", m.detail orelse "" });
             }
         }
 
@@ -762,8 +773,8 @@ pub fn main(init: std.process.Init) !void {
                             .crc32 = out.crc32,
                         });
                         if (vote.crc_bad) {
-                            std.debug.print(
-                                "\n[DEMO] *** CORRUPT CONTROL CRC32 from=xt-{s} run={s} seq={d} — DROPPED ***\n\n",
+                            logCallout(
+                                "[DEMO] *** CORRUPT CONTROL CRC32 from=xt-{s} run={s} seq={d} — DROPPED ***",
                                 .{ from, run_s, m.seq },
                             );
                         }
@@ -791,15 +802,15 @@ pub fn main(init: std.process.Init) !void {
                     }
                     if (changed) {
                         show_idle_since_ms = null;
-                        std.debug.print(
-                            "[XT-FCC] NEW LEADER xt-{s} run={s} followers={s} clock={s}\n",
+                        logLine(
+                            "[XT-FCC] NEW LEADER xt-{s} run={s} followers={s} clock={s}",
                             .{ from, run_s, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
                         );
                         if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                             sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, "leader_elected", run_s);
                         }
                     } else if (followers_changed) {
-                        std.debug.print("[XT-FCC] FOLLOWERS leader=xt-{s} followers={s}\n", .{ from, f_str.slice() });
+                        logLine("[XT-FCC] FOLLOWERS leader=xt-{s} followers={s}", .{ from, f_str.slice() });
                     }
                 } else if (m.leader) |l| {
                     if (xt_leader.isEmpty()) xt_leader.set(l);
@@ -809,14 +820,14 @@ pub fn main(init: std.process.Init) !void {
                 var d_str: SmallStr = .{};
                 formatFollowers(&a_str, m.agree);
                 formatFollowers(&d_str, m.disagree);
-                std.debug.print(
-                    "\n[XT-FCC] *** SYNC DISAGREEMENT (via xt-{s}) seq={d} quorum={any} agree={s} disagree={s} ***\n\n",
+                logCallout(
+                    "[XT-FCC] *** SYNC DISAGREEMENT (via xt-{s}) seq={d} quorum={any} agree={s} disagree={s} ***",
                     .{ from, m.cmd_seq, m.quorum, a_str.slice(), d_str.slice() },
                 );
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 const kind_s = m.kind orelse "?";
                 const detail_s = m.detail orelse "";
-                std.debug.print("[XT-FCC] FAULT xt-{s} kind={s}: {s}\n", .{ from, kind_s, detail_s });
+                logLine("[XT-FCC] FAULT xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
                 if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                     sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
                 }
@@ -839,14 +850,14 @@ pub fn main(init: std.process.Init) !void {
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
             xt_leader.clear();
-            std.debug.print("[XT-FCC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects\n", .{});
+            logLine("[XT-FCC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects", .{});
         }
 
         if (sim.paused) {
             if (t - last_print_ms >= 1000) {
                 last_print_ms = t;
-                std.debug.print(
-                    "PAUSED | FT[leader={s}] XT[leader={s}] | press 'p' in X-Plane to fly\n",
+                logLine(
+                    "PAUSED | FT[leader={s}] XT[leader={s}] | press 'p' in X-Plane to fly",
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "electing..." else ft_leader.slice(),
                         if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
@@ -902,8 +913,8 @@ pub fn main(init: std.process.Init) !void {
                             }
                         } else if (rf_up) {
                             local_mission_seq += 1;
-                            std.debug.print(
-                                "\n>>> RF UPLINK COMMAND #{d}: {s} (dir={d:.0}) <<<\n\n",
+                            logCallout(
+                                ">>> RF UPLINK COMMAND #{d}: {s} (dir={d:.0}) <<<",
                                 .{ local_mission_seq, modeName(next_mode), dir },
                             );
                             broadcastRfCommand(dir_udp, cfg.xt_addrs, .{
@@ -941,7 +952,7 @@ pub fn main(init: std.process.Init) !void {
 
                 switch (fault) {
                     0 => {
-                        std.debug.print("\n[CHAOS] >>> CORRUPT IMU (+90 deg roll spike) on Xt node {s} for 4s (triplex median voter!) <<<\n\n", .{xt_f});
+                        logCallout("[CHAOS] >>> CORRUPT IMU (+90 deg roll spike) on Xt node {s} for 4s (triplex median voter!) <<<", .{xt_f});
                         corrupt_imu_node = xt_f;
                         corrupt_imu_until_ms = t + 4000;
                         if (!cfg.no_xplane) {
@@ -949,40 +960,40 @@ pub fn main(init: std.process.Init) !void {
                         }
                     },
                     1 => {
-                        std.debug.print("\n[CHAOS] >>> COSMIC RAY BIT-FLIP (SIGUSR1 -> apply WASM RAM) on Xt node {s} <<<\n\n", .{xt_f});
+                        logCallout("[CHAOS] >>> COSMIC RAY BIT-FLIP (SIGUSR1 -> apply WASM RAM) on Xt node {s} <<<", .{xt_f});
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"inject_bitflip\"}}", .{});
                         chaos_busy_until_ms = t + 4000;
                     },
                     2 => {
-                        std.debug.print("\n[CHAOS] >>> LOCAL WORKER CORRUPTION (SIGUSR1 -> procA reply bit-flip) on Xt node {s} <<<\n\n", .{xt_f});
+                        logCallout("[CHAOS] >>> LOCAL WORKER CORRUPTION (SIGUSR1 -> procA reply bit-flip) on Xt node {s} <<<", .{xt_f});
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"corrupt_proc\",\"role\":\"procA\"}}", .{});
                         chaos_busy_until_ms = t + 4000;
                     },
                     3 => {
-                        std.debug.print("\n[CHAOS] >>> LOCAL WORKER CRASH (SIGKILL -> procB OS process) on Xt node {s} <<<\n\n", .{xt_f});
+                        logCallout("[CHAOS] >>> LOCAL WORKER CRASH (SIGKILL -> procB OS process) on Xt node {s} <<<", .{xt_f});
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_worker\",\"role\":\"procB\"}}", .{});
                         chaos_busy_until_ms = t + 4000;
                     },
                     4 => {
-                        std.debug.print("\n[CHAOS] >>> LINK PARTITION (cut_link 4s) on Xt node {s} <<<\n\n", .{xt_f});
+                        logCallout("[CHAOS] >>> LINK PARTITION (cut_link 4s) on Xt node {s} <<<", .{xt_f});
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"cut_link\",\"peer\":\"*\",\"duration_ms\":4000}}", .{});
                         chaos_busy_until_ms = t + 5000;
                     },
                     5 => {
-                        std.debug.print("\n[CHAOS] >>> KILLING Xt FOLLOWER node {s} (3s power-pull via super-node!) <<<\n\n", .{xt_f});
+                        logCallout("[CHAOS] >>> KILLING Xt FOLLOWER node {s} (3s power-pull via super-node!) <<<", .{xt_f});
                         sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
                         chaos_busy_until_ms = t + 5000;
                     },
                     6 => {
                         const xt_l = xt_leader.slice();
-                        std.debug.print("\n[CHAOS] >>> KILLING Xt LEADER node {s} (mid-flight leader election via super-node!) <<<\n\n", .{xt_l});
+                        logCallout("[CHAOS] >>> KILLING Xt LEADER node {s} (mid-flight leader election via super-node!) <<<", .{xt_l});
                         sendJson(dir_udp, cfg.xt_addrs[nodeIndex(xt_l)], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
                         chaos_busy_until_ms = t + 5000;
                     },
                     7 => {
                         const ft_l_opt: ?[]const u8 = if (ft_leader.isEmpty()) null else ft_leader.slice();
                         const ft_f = pickFollower(ft_l_opt);
-                        std.debug.print("\n[CHAOS] >>> KILLING Ft GROUND CONTROL node {s} (SQLite 2/3, 4s restart via super-node!) <<<\n\n", .{ft_f});
+                        logCallout("[CHAOS] >>> KILLING Ft GROUND CONTROL node {s} (SQLite 2/3, 4s restart via super-node!) <<<", .{ft_f});
                         sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
                         chaos_busy_until_ms = t + 6000;
                         if (!ft_leader.isEmpty()) {
@@ -990,7 +1001,7 @@ pub fn main(init: std.process.Init) !void {
                         }
                     },
                     8 => {
-                        std.debug.print("\n[CHAOS] >>> SIMULATING RF BLACKOUT (6s) — aircraft flies autonomously on MonsterXt! <<<\n\n", .{});
+                        logCallout("[CHAOS] >>> SIMULATING RF BLACKOUT (6s) — aircraft flies autonomously on MonsterXt! <<<", .{});
                         rf_up = false;
                         rf_restore_ms = t + 6000;
                         if (!ft_leader.isEmpty()) {
@@ -1007,8 +1018,8 @@ pub fn main(init: std.process.Init) !void {
             last_print_ms = t;
             const rf_tag: []const u8 = if (rf_up) "UP" else "DOWN";
             if (last_control) |out| {
-                std.debug.print(
-                    "FT[L={s} :{d} m={d}] RF={s} | XT[L={s} :{d} {d:.2}ms imu={d}/3 out={d}/3] | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
+                logLine(
+                    "FT[L={s} :{d} m={d}] RF={s} | XT[L={s} :{d} {d:.2}ms imu={d}/3 out={d}/3] | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}",
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
                         ft_seq,
@@ -1031,8 +1042,8 @@ pub fn main(init: std.process.Init) !void {
                     },
                 );
             } else {
-                std.debug.print(
-                    "FT[L={s}] RF={s} | XT[electing...] | alt={d:.0}ft ias={d:.0}kt | applied={d}\n",
+                logLine(
+                    "FT[L={s}] RF={s} | XT[electing...] | alt={d:.0}ft ias={d:.0}kt | applied={d}",
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
                         rf_tag,
@@ -1045,5 +1056,5 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    std.debug.print("[demo] Shutting down super-nodes and flight-bridge (controls applied: {d})...\n", .{controls_applied});
+    logLine("[demo] Shutting down super-nodes and flight-bridge (controls applied: {d})...", .{controls_applied});
 }

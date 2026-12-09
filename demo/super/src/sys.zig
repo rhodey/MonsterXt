@@ -40,6 +40,35 @@ pub fn nowMs() u64 {
     return sec * 1000 + nsec / 1_000_000;
 }
 
+/// Wall-clock UTC epoch seconds.
+pub fn nowUtcSec() u64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+    return @intCast(@max(ts.sec, 0));
+}
+
+/// Format current UTC time as "Z[HH:MM:SS]".
+pub fn formatUtcTime(buf: *[11]u8) []const u8 {
+    const day_secs = std.time.epoch.EpochSeconds.getDaySeconds(.{ .secs = nowUtcSec() });
+    return std.fmt.bufPrint(buf, "Z[{d:0>2}:{d:0>2}:{d:0>2}]", .{
+        day_secs.getHoursIntoDay(),
+        day_secs.getMinutesIntoHour(),
+        day_secs.getSecondsIntoMinute(),
+    }) catch "Z[00:00:00]";
+}
+
+/// Format current UTC date as "YYYY-MM-DD".
+pub fn formatUtcDate(buf: *[10]u8) []const u8 {
+    const epoch_day = std.time.epoch.EpochSeconds.getEpochDay(.{ .secs = nowUtcSec() });
+    const yd = epoch_day.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+    }) catch "0000-00-00";
+}
+
 pub fn sleepMs(ms: u32) void {
     const req = c.timespec{
         .sec = @intCast(ms / 1000),
