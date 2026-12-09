@@ -17,7 +17,7 @@ use monsterft::{
     storage::ProcRole,
     supervisor::{ChildSpec, Setup, Supervisor, SupervisorOptions},
 };
-use monsterxt_demo_bridge::{
+use monsterxt_demo_cluster::{
     protocol::{FtToSim, PollFtReply, SimToFt, WorkerPids},
     superlink::SuperLink,
 };

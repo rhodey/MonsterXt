@@ -1005,7 +1005,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "monsterxt-demo-bridge"
+name = "monsterxt-demo-cluster"
 version = "0.1.0"
 dependencies = [
  "bytes",

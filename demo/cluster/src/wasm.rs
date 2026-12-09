@@ -1,4 +1,3 @@
-use crate::xplane::FlightState;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -57,22 +56,6 @@ pub struct ImuSample {
     pub ias_kt: f32,
     pub alt_ft: f32,
     pub vsi_fpm: f32,
-}
-
-impl From<&FlightState> for ImuSample {
-    fn from(s: &FlightState) -> Self {
-        Self {
-            roll_deg: s.roll_deg,
-            pitch_deg: s.pitch_deg,
-            heading_deg: s.heading_deg,
-            roll_rate_dps: s.roll_rate_dps,
-            pitch_rate_dps: s.pitch_rate_dps,
-            yaw_rate_dps: s.yaw_rate_dps,
-            ias_kt: s.ias_kt,
-            alt_ft: s.alt_ft(),
-            vsi_fpm: s.vsi_fpm,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

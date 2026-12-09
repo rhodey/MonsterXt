@@ -1,12 +1,8 @@
 [package]
-name = "monsterxt-demo-bridge"
+name = "monsterxt-demo-cluster"
 version = "0.1.0"
 edition = "2024"
 publish = false
-
-[[bin]]
-name = "monsterxt-demo-bridge"
-path = "src/main.rs"
 
 [[bin]]
 name = "xt-node"

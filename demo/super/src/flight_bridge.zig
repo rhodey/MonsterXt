@@ -6,8 +6,9 @@ const xplane = @import("xplane.zig");
 const AIRCRAFT_C172: u32 = 0;
 const AIRCRAFT_F14: u32 = 1;
 
-const MODE_ORBIT: u32 = 0;
-const MODE_LEVEL_HOLD: u32 = 1;
+// Must match demo/autopilot/step.c & demo/cluster/src/wasm.rs!
+const MODE_LEVEL_HOLD: u32 = 0;
+const MODE_ORBIT: u32 = 1;
 const MODE_AILERON_ROLL: u32 = 2;
 const MODE_BARREL_ROLL: u32 = 3;
 const MODE_LOOP: u32 = 4;
@@ -22,8 +23,8 @@ const BRIDGE_FT_PORT: u16 = 49200;
 
 fn modeName(mode: u32) []const u8 {
     return switch (mode) {
-        MODE_ORBIT => "ORBIT",
         MODE_LEVEL_HOLD => "LEVEL",
+        MODE_ORBIT => "ORBIT",
         MODE_AILERON_ROLL => "ROLL",
         MODE_BARREL_ROLL => "BARREL",
         MODE_LOOP => "LOOP",
@@ -77,12 +78,7 @@ const Config = struct {
     hdg_deg: f32 = 0.0,
     chaos: bool = false,
     use_gcs: bool = true,
-    laptop_timeouts: bool = true,
     no_xplane: bool = false,
-    wasm_path: ?[]const u8 = null,
-    rust_bin_dir: ?[]const u8 = null,
-    super_node_bin: ?[]const u8 = null,
-    external_xt: bool = false,
     xt_addrs: [3]sys.SockAddrV4 = .{
         .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
         .{ .ip = .{ 127, 0, 0, 1 }, .port = 49102 },
@@ -154,75 +150,6 @@ fn formatFollowers(out: *SmallStr, list: []const []const u8) void {
     out.set(fbs.buffered());
 }
 
-fn spawnSuperNode(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    super_bin: []const u8,
-    kind: []const u8,
-    id: []const u8,
-    child_bin: []const u8,
-    extra_flag: []const u8,
-    extra_val: []const u8,
-    local_port: u16,
-    bridge_bind_port: u16,
-    bridge_target_port: u16,
-    tcp_base_port: u16,
-    laptop_timeouts: bool,
-) !sys.pid_t {
-    const idx = nodeIndex(id);
-
-    var local_port_s: [16]u8 = undefined;
-    var bridge_bind_s: [32]u8 = undefined;
-    var bridge_addr_s: [32]u8 = undefined;
-    var listen_tcp_s: [32]u8 = undefined;
-    var peer_s: [2][48]u8 = undefined;
-
-    const lp = try std.fmt.bufPrint(&local_port_s, "{d}", .{local_port});
-    const bb = try std.fmt.bufPrint(&bridge_bind_s, "127.0.0.1:{d}", .{bridge_bind_port});
-    const ba = try std.fmt.bufPrint(&bridge_addr_s, "127.0.0.1:{d}", .{bridge_target_port});
-    const lt = try std.fmt.bufPrint(&listen_tcp_s, "127.0.0.1:{d}", .{tcp_base_port + idx});
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(alloc);
-
-    try argv.appendSlice(alloc, &.{
-        super_bin,
-        "--kind",        kind,
-        "--id",          id,
-        "--child-bin",   child_bin,
-        extra_flag,      extra_val,
-        "--local-port",  lp,
-        "--bridge-bind", bb,
-        "--bridge-addr", ba,
-        "--listen-tcp",  lt,
-    });
-
-    var p_count: usize = 0;
-    for (NODE_IDS, 0..) |peer_id, p_idx| {
-        if (p_idx == idx) continue;
-        const spec = try std.fmt.bufPrint(
-            &peer_s[p_count],
-            "{s}=tcp://127.0.0.1:{d}",
-            .{ peer_id, tcp_base_port + p_idx },
-        );
-        try argv.append(alloc, "--peer");
-        try argv.append(alloc, spec);
-        p_count += 1;
-    }
-
-    if (laptop_timeouts) {
-        try argv.append(alloc, "--laptop-timeouts");
-    }
-
-    const child = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .ignore,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    });
-    return child.id orelse return error.SpawnNoPid;
-}
-
 fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, args: anytype) void {
     var buf: [2048]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt_str, args) catch return;
@@ -286,10 +213,10 @@ fn sendFtRecordFault(fd: sys.fd_t, dest: sys.SockAddrV4, cluster: []const u8, no
     );
 }
 
-fn parseExternalXt(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
+fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
     var it = std.mem.splitScalar(u8, spec, ',');
     while (it.next()) |entry| {
-        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidExternalXt;
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidAddrMap;
         const id = entry[0..eq];
         const addr = try sys.SockAddrV4.parse(entry[eq + 1 ..]);
         out[nodeIndex(id)] = addr;
@@ -299,9 +226,9 @@ fn parseExternalXt(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
 fn usage() noreturn {
     std.debug.print(
         \\Usage: flight-bridge [options]
-        \\  --addr HOST:PORT        X-Plane UDP address (default 127.0.0.1:49000)
+        \\  --addr HOST:PORT        X-Plane 12 UDP address (default 127.0.0.1:49000)
         \\  --hz N                  RREF telemetry frequency in Hz (default 30)
-        \\  --seconds N             Duration in seconds (default 0 = Ctrl+C)
+        \\  --seconds N             Run duration in seconds (default 0 = Ctrl+C)
         \\  --aircraft c172|f14     Aircraft profile (default f14)
         \\  --mode orbit|level|roll|barrel|loop|show  (default show)
         \\  --alt FT                Target altitude in feet (default 0 = box center)
@@ -310,11 +237,8 @@ fn usage() noreturn {
         \\  --hdg DEG               Target heading for --mode level
         \\  --chaos                 Enable automated 9-fault Chaos Director
         \\  --no-gcs                Run MonsterXt only (no MonsterFt Ground Control)
-        \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
-        \\  --wasm PATH             Path to step.wasm
-        \\  --rust-bin-dir PATH     Directory containing xt-node and ft-node binaries
-        \\  --super-node-bin PATH   Path to super-node binary (default sibling)
-        \\  --external-xt SPEC      Remote Pi super-nodes (1=IP:PORT,2=IP:PORT,3=IP:PORT)
+        \\  --xt SPEC               Xt super-node UDP map (default 1=127.0.0.1:49101,...)
+        \\  --ft SPEC               Ft super-node UDP map (default 1=127.0.0.1:49201,...)
         \\  --no-xplane             Headless synthetic IMU mode for cluster smoke tests
         \\
     , .{});
@@ -324,9 +248,7 @@ fn usage() noreturn {
 pub fn main(init: std.process.Init) !void {
     sys.installStopSignals();
     const alloc = init.gpa;
-    const arena = init.arena.allocator();
-    const io = init.io;
-    const args = try init.minimal.args.toSlice(arena);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var cfg: Config = .{};
     var i: usize = 1;
@@ -368,19 +290,12 @@ pub fn main(init: std.process.Init) !void {
             cfg.chaos = true;
         } else if (std.mem.eql(u8, a, "--no-gcs")) {
             cfg.use_gcs = false;
-        } else if (std.mem.eql(u8, a, "--strict-timeouts")) {
-            cfg.laptop_timeouts = false;
         } else if (std.mem.eql(u8, a, "--no-xplane")) {
             cfg.no_xplane = true;
-        } else if (std.mem.eql(u8, a, "--wasm")) {
-            cfg.wasm_path = next(args, &i);
-        } else if (std.mem.eql(u8, a, "--rust-bin-dir")) {
-            cfg.rust_bin_dir = next(args, &i);
-        } else if (std.mem.eql(u8, a, "--super-node-bin")) {
-            cfg.super_node_bin = next(args, &i);
-        } else if (std.mem.eql(u8, a, "--external-xt")) {
-            cfg.external_xt = true;
-            try parseExternalXt(next(args, &i), &cfg.xt_addrs);
+        } else if (std.mem.eql(u8, a, "--xt")) {
+            try parseAddrMap(next(args, &i), &cfg.xt_addrs);
+        } else if (std.mem.eql(u8, a, "--ft")) {
+            try parseAddrMap(next(args, &i), &cfg.ft_addrs);
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             usage();
         } else {
@@ -388,15 +303,6 @@ pub fn main(init: std.process.Init) !void {
             usage();
         }
     }
-
-    // Resolve paths relative to our own binary directory (demo/zig/zig-out/bin/flight-bridge).
-    const exe_path = try std.process.executablePathAlloc(io, arena);
-    const exe_dir = std.fs.path.dirname(exe_path) orelse ".";
-    const super_bin = cfg.super_node_bin orelse try std.fs.path.join(arena, &.{ exe_dir, "super-node" });
-    const rust_dir = cfg.rust_bin_dir orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../bridge/target/release" });
-    const wasm_path = cfg.wasm_path orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../autopilot/target/step.wasm" });
-    const xt_bin = try std.fs.path.join(arena, &.{ rust_dir, "xt-node" });
-    const ft_bin = try std.fs.path.join(arena, &.{ rust_dir, "ft-node" });
 
     // Bind UDP sockets receiving events pushed by Xt and Ft super-nodes.
     const xt_udp = try sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = BRIDGE_XT_PORT });
@@ -411,90 +317,6 @@ pub fn main(init: std.process.Init) !void {
         xp.unsubscribeTelemetry();
         xp.close();
     };
-
-    var spawned_pids: std.ArrayList(sys.pid_t) = .empty;
-    defer {
-        for (spawned_pids.items) |pid| sys.killPid(pid, .TERM);
-        const deadline = sys.nowMs() + 2000;
-        var remaining = spawned_pids.items.len;
-        while (remaining > 0 and sys.nowMs() < deadline) {
-            remaining = 0;
-            for (spawned_pids.items) |*pid| {
-                if (pid.* <= 0) continue;
-                if (sys.reapNonBlock(pid.*)) {
-                    pid.* = 0;
-                } else {
-                    remaining += 1;
-                }
-            }
-            if (remaining > 0) sys.sleepMs(25);
-        }
-        for (spawned_pids.items) |pid| {
-            if (pid > 0) {
-                sys.killPid(pid, .KILL);
-                _ = sys.reapNonBlock(pid);
-            }
-        }
-        spawned_pids.deinit(alloc);
-    }
-
-    // Spawn 3 local Xt super-nodes (unless talking to remote Raspberry Pi super-nodes).
-    if (!cfg.external_xt) {
-        std.debug.print(
-            "Launching 3 Zig super-nodes -> MonsterXt onboard nodes (1, 2, 3, timeouts={s})...\n",
-            .{if (cfg.laptop_timeouts) "laptop" else "strict"},
-        );
-        for (NODE_IDS, 0..) |id, idx| {
-            const pid = try spawnSuperNode(
-                alloc,
-                io,
-                super_bin,
-                "xt",
-                id,
-                xt_bin,
-                "--wasm",
-                wasm_path,
-                @intCast(34101 + idx),
-                @intCast(49101 + idx),
-                BRIDGE_XT_PORT,
-                32401,
-                cfg.laptop_timeouts,
-            );
-            try spawned_pids.append(alloc, pid);
-        }
-    } else {
-        std.debug.print("Connecting to 3 external Xt super-nodes...\n", .{});
-    }
-
-    // Spawn 3 local Ft super-nodes (5-process SQLite Ground Control cluster).
-    var gcs_root_buf: [64]u8 = undefined;
-    const gcs_root = try std.fmt.bufPrint(&gcs_root_buf, "/tmp/mxt-gcs-{d}", .{sys.nowMs() % 1_000_000});
-    if (cfg.use_gcs) {
-        std.debug.print(
-            "Launching 3 Zig super-nodes -> MonsterFt 5-proc Ground Control nodes (SQLite at {s})...\n",
-            .{gcs_root},
-        );
-        for (NODE_IDS, 0..) |id, idx| {
-            var dir_buf: [96]u8 = undefined;
-            const data_dir = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ gcs_root, id });
-            const pid = try spawnSuperNode(
-                alloc,
-                io,
-                super_bin,
-                "ft",
-                id,
-                ft_bin,
-                "--data-dir",
-                data_dir,
-                @intCast(34201 + idx),
-                @intCast(49201 + idx),
-                BRIDGE_FT_PORT,
-                33401,
-                false,
-            );
-            try spawned_pids.append(alloc, pid);
-        }
-    }
 
     if (xp_opt) |xp| {
         xp.subscribeTelemetry(cfg.hz);
@@ -515,7 +337,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     std.debug.print(
-        "Zig flight-bridge active (aircraft={s}, mode={s}, gcs={any}, chaos={any}, xplane={any})\n",
+        "flight-bridge active (aircraft={s}, mode={s}, gcs={any}, chaos={any}, xplane={any})\n",
         .{
             if (cfg.aircraft == AIRCRAFT_F14) "f14" else "c172",
             if (cfg.show) "SHOW" else modeName(cfg.mode),
@@ -583,7 +405,7 @@ pub fn main(init: std.process.Init) !void {
         const now = sys.nowMs();
         if (cfg.seconds > 0 and (now - start_ms) >= cfg.seconds * 1000) break;
 
-        // 1. Poll X-Plane UDP + Xt UDP + Ft UDP (10ms timeout keeps synthetic & timers responsive).
+        // 1. Poll Xt UDP, Ft UDP, and X-Plane UDP.
         var nfds: usize = 0;
         pollfds[nfds] = .{ .fd = xt_udp, .events = posix.POLL.IN, .revents = 0 };
         nfds += 1;
@@ -800,7 +622,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("[XT-FCC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects\n", .{});
         }
 
-        // 6. Receive X-Plane telemetry (or synthesize at 30 Hz in --no-xplane mode).
+        // 6. Receive X-Plane telemetry (or synthesize at --hz in --no-xplane mode).
         var got_frame = false;
         if (xp_opt) |xp| {
             var total_fields: usize = 0;
@@ -1035,5 +857,5 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    std.debug.print("Stopping Zig flight-bridge cleanly (controls applied: {d})...\n", .{controls_applied});
+    std.debug.print("Stopping flight-bridge cleanly (controls applied: {d})...\n", .{controls_applied});
 }

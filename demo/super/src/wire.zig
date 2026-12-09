@@ -12,11 +12,69 @@ pub const TAG_WORKER_PIDS: u8 = 0x06; // payload: JSON (WorkerPids)
 
 pub const MAX_FRAME_BYTES: usize = 512 * 1024; // 512 KiB (room for SQLite page snapshots)
 
-/// UART frame sync header for SC16IS752 /dev/ttySC0 & /dev/ttySC1 links.
-/// Format: [0xAA][0x55][2-byte LE length][payload...][4-byte LE CRC32(payload)]
-pub const UART_MAGIC_0: u8 = 0xAA;
-pub const UART_MAGIC_1: u8 = 0x55;
-pub const MAX_UART_FRAME_BYTES: usize = 65535;
+/// UART links use COBS (Consistent Overhead Byte Stuffing) with 0x00 as the
+/// sole packet delimiter. No extra CRC32 is added because MonsterXt and MonsterFt
+/// already attach an 8-byte XXH3 checksum to every cluster frame before send().
+pub const UART_DELIM: u8 = 0x00;
+pub const MAX_UART_FRAME_BYTES: usize = 65536;
+
+/// Encode `src` using COBS and append a trailing `0x00` packet delimiter into `out`.
+/// Encoded bytes never contain `0x00` except for the final delimiter.
+pub fn cobsEncodeAppend(alloc: std.mem.Allocator, out: *std.ArrayList(u8), src: []const u8) !void {
+    if (src.len > MAX_UART_FRAME_BYTES) return error.FrameTooLarge;
+
+    // Reserve space for the first code byte.
+    var code_idx = out.items.len;
+    try out.append(alloc, 0);
+    var code: u8 = 1;
+
+    for (src) |b| {
+        if (b == 0) {
+            out.items[code_idx] = code;
+            code_idx = out.items.len;
+            try out.append(alloc, 0);
+            code = 1;
+        } else {
+            try out.append(alloc, b);
+            code += 1;
+            if (code == 0xFF) {
+                out.items[code_idx] = code;
+                code_idx = out.items.len;
+                try out.append(alloc, 0);
+                code = 1;
+            }
+        }
+    }
+    out.items[code_idx] = code;
+    try out.append(alloc, UART_DELIM);
+}
+
+/// Decode one COBS-encoded slice (excluding the trailing `0x00` delimiter) into `out`.
+/// Returns `error.InvalidCobs` if the frame is truncated or contains a zero byte.
+pub fn cobsDecode(alloc: std.mem.Allocator, encoded: []const u8, out: *std.ArrayList(u8)) !void {
+    out.clearRetainingCapacity();
+    if (encoded.len == 0) return error.InvalidCobs;
+
+    var i: usize = 0;
+    while (i < encoded.len) {
+        const code = encoded[i];
+        if (code == 0) return error.InvalidCobs;
+        i += 1;
+
+        const data_len: usize = code - 1;
+        if (i + data_len > encoded.len) return error.InvalidCobs;
+        for (encoded[i .. i + data_len]) |b| {
+            if (b == 0) return error.InvalidCobs;
+        }
+        try out.appendSlice(alloc, encoded[i .. i + data_len]);
+        i += data_len;
+
+        // Every block with code < 0xFF implies a trailing 0x00 unless it ends the packet.
+        if (code < 0xFF and i < encoded.len) {
+            try out.append(alloc, 0);
+        }
+    }
+}
 
 /// Growable non-blocking stream read/write buffer used for local TCP, peer TCP, and UART.
 pub const StreamBuf = struct {
@@ -87,21 +145,12 @@ pub const StreamBuf = struct {
         try self.tx.appendSlice(alloc, payload);
     }
 
-    /// Append a CRC32-protected UART frame: [0xAA][0x55][u16 LE len][payload][u32 LE crc32].
+    /// Append a COBS-encoded UART frame terminated by `0x00`.
     pub fn pushUartFrame(self: *StreamBuf, alloc: std.mem.Allocator, payload: []const u8) !void {
-        if (payload.len > MAX_UART_FRAME_BYTES) return error.FrameTooLarge;
-        var hdr: [4]u8 = .{ UART_MAGIC_0, UART_MAGIC_1, 0, 0 };
-        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .little);
-        var crc_bytes: [4]u8 = undefined;
-        std.mem.writeInt(u32, &crc_bytes, std.hash.Crc32.hash(payload), .little);
-
-        try self.tx.appendSlice(alloc, &hdr);
-        try self.tx.appendSlice(alloc, payload);
-        try self.tx.appendSlice(alloc, &crc_bytes);
+        try cobsEncodeAppend(alloc, &self.tx, payload);
     }
 
-    /// Pop one `[u32 BE len][body]` frame from `rx` into `out_buf`.
-    /// Returns null if incomplete, or error.FrameTooLarge if corrupt.
+    /// Pop one `[u32 BE len][body]` frame from `rx` into `out`.
     pub fn popLenFrame(self: *StreamBuf, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !bool {
         if (self.rx.items.len < 4) return false;
         const body_len: usize = std.mem.readInt(u32, self.rx.items[0..4], .big);
@@ -114,48 +163,29 @@ pub const StreamBuf = struct {
         return true;
     }
 
-    /// Pop one `[0xAA][0x55][u16 LE len][payload][u32 LE crc32]` frame from `rx`.
-    /// Automatically resynchronizes past line noise or CRC mismatches!
+    /// Pop one COBS-encoded, `0x00`-delimited UART frame from `rx` into `out`.
+    /// Empty delimiters or invalid COBS blocks are dropped cleanly, automatically
+    /// resynchronizing on the next `0x00` boundary.
     pub fn popUartFrame(self: *StreamBuf, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !bool {
         while (true) {
-            // Find 0xAA 0x55 sync header.
-            var start: usize = 0;
-            while (start + 1 < self.rx.items.len) : (start += 1) {
-                if (self.rx.items[start] == UART_MAGIC_0 and self.rx.items[start + 1] == UART_MAGIC_1) {
-                    break;
-                }
-            }
-            if (start > 0) {
-                self.consumeRx(start);
-            }
-            if (self.rx.items.len < 4) return false;
-            if (self.rx.items[0] != UART_MAGIC_0 or self.rx.items[1] != UART_MAGIC_1) {
-                // Keep trailing 0xAA in case 0x55 arrives in the next read.
-                if (self.rx.items[self.rx.items.len - 1] == UART_MAGIC_0) {
-                    self.consumeRx(self.rx.items.len - 1);
-                } else {
+            const delim_idx = std.mem.indexOfScalar(u8, self.rx.items, UART_DELIM) orelse {
+                // Guard against unbounded garbage if a line floats high without 0x00.
+                if (self.rx.items.len > MAX_UART_FRAME_BYTES + 1024) {
                     self.rx.clearRetainingCapacity();
                 }
                 return false;
-            }
-
-            const payload_len: usize = std.mem.readInt(u16, self.rx.items[2..4], .little);
-            const total_len = 4 + payload_len + 4;
-            if (self.rx.items.len < total_len) return false;
-
-            const payload = self.rx.items[4 .. 4 + payload_len];
-            const got_crc = std.mem.readInt(u32, self.rx.items[4 + payload_len .. total_len][0..4], .little);
-            const want_crc = std.hash.Crc32.hash(payload);
-            if (got_crc != want_crc) {
-                // Corrupt frame (or false sync inside noise): skip 2 bytes and keep hunting.
-                self.consumeRx(2);
+            };
+            const encoded = self.rx.items[0..delim_idx];
+            if (encoded.len == 0) {
+                self.consumeRx(1);
                 continue;
             }
-
-            out.clearRetainingCapacity();
-            try out.appendSlice(alloc, payload);
-            self.consumeRx(total_len);
-            return true;
+            const ok = blk: {
+                cobsDecode(alloc, encoded, out) catch break :blk false;
+                break :blk true;
+            };
+            self.consumeRx(delim_idx + 1);
+            if (ok) return true;
         }
     }
 
@@ -183,18 +213,57 @@ test "super frame roundtrip" {
     try std.testing.expectEqualStrings("{\"imu\":null}", frame.items[1..]);
 }
 
-test "uart frame resyncs past noise and verifies crc32" {
+test "cobs uart roundtrip with zeros and long non-zero runs" {
     const gpa = std.testing.allocator;
     var buf: StreamBuf = .{};
     defer buf.deinit(gpa);
 
-    // Leading garbage + false sync + valid frame.
-    try buf.rx.appendSlice(gpa, &.{ 0x00, 0xFF, 0xAA, 0x12, 0x34 });
-    try buf.pushUartFrame(gpa, "hello-monsterxt");
+    const cases = [_][]const u8{
+        &.{0x00},
+        &.{ 0x00, 0x00, 0x00 },
+        &.{ 0x11, 0x00, 0x22, 0x33, 0x00 },
+        "hello-monsterxt-uart",
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    for (cases) |payload| {
+        buf.clear();
+        try buf.pushUartFrame(gpa, payload);
+        // Delimiter 0x00 must appear ONLY as the final byte.
+        try std.testing.expectEqual(UART_DELIM, buf.tx.items[buf.tx.items.len - 1]);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, buf.tx.items[0 .. buf.tx.items.len - 1], 0));
+
+        try buf.rx.appendSlice(gpa, buf.tx.items);
+        try std.testing.expect(try buf.popUartFrame(gpa, &out));
+        try std.testing.expectEqualSlices(u8, payload, out.items);
+    }
+
+    // 300-byte run with no zero bytes tests the 0xFF block boundary.
+    var long_msg: [300]u8 = undefined;
+    for (&long_msg, 0..) |*b, i| {
+        b.* = @intCast((i % 250) + 1);
+    }
+    buf.clear();
+    try buf.pushUartFrame(gpa, &long_msg);
+    try buf.rx.appendSlice(gpa, buf.tx.items);
+    try std.testing.expect(try buf.popUartFrame(gpa, &out));
+    try std.testing.expectEqualSlices(u8, &long_msg, out.items);
+}
+
+test "cobs uart resyncs cleanly past truncated noise" {
+    const gpa = std.testing.allocator;
+    var buf: StreamBuf = .{};
+    defer buf.deinit(gpa);
+
+    // Truncated invalid COBS chunk (code=99 with only 2 bytes) + 0x00 + valid frame.
+    try buf.rx.appendSlice(gpa, &.{ 99, 0xAA, 0xBB, 0x00, 0x00 });
+    try buf.pushUartFrame(gpa, "clean-frame-after-noise");
     try buf.rx.appendSlice(gpa, buf.tx.items);
 
-    var frame: std.ArrayList(u8) = .empty;
-    defer frame.deinit(gpa);
-    try std.testing.expect(try buf.popUartFrame(gpa, &frame));
-    try std.testing.expectEqualStrings("hello-monsterxt", frame.items);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try std.testing.expect(try buf.popUartFrame(gpa, &out));
+    try std.testing.expectEqualStrings("clean-frame-after-noise", out.items);
 }
