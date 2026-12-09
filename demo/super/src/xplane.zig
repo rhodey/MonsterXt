@@ -303,6 +303,11 @@ pub const XPlaneUdp = struct {
         self.sendDref("sim/graphics/view/visibility_math_level", @floatFromInt(level));
     }
 
+    /// Switch camera to 3rd-person external Circle view (Shift+4).
+    pub fn setCircleView(self: XPlaneUdp) void {
+        self.sendCommand("sim/view/circle");
+    }
+
     /// Relocate user aircraft (p_idx=0) via X-Plane 12 PREL (loc_specify_lle = 6),
     /// keeping X-Plane's flight physics active.
     pub fn sendPrel(

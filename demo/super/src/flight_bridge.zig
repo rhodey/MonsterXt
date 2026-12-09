@@ -327,12 +327,14 @@ pub fn main(init: std.process.Init) !void {
                 if (cfg.physics_visual) |lvl| {
                     xp.setPhysicsVisual(lvl);
                 }
+                xp.setCircleView();
             }
             if (!teleport_done) {
                 teleport_done = true;
                 teleport_at_ms = t;
                 xp.sendPrel(SF_LAT_DEG, SF_LON_DEG, SF_ELE_MTR, SF_PSI_TRU, SF_SPD_MSC);
                 xp.retractLandingGear();
+                xp.setCircleView();
             }
             if (teleport_done and ready_to_fly and !auto_unpaused and (t - teleport_at_ms) >= 1500) {
                 if (!state.paused) {
@@ -341,6 +343,7 @@ pub fn main(init: std.process.Init) !void {
                     const retry_ok = if (unpause_sent_ms) |at| (t - at) >= 1500 else true;
                     if (retry_ok) {
                         unpause_sent_ms = t;
+                        xp.setCircleView();
                         xp.togglePause();
                     }
                 }
