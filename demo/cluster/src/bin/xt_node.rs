@@ -18,7 +18,7 @@ use monsterxt::{
 use monsterxt_demo_cluster::{
     protocol::{NodeToSim, PollXtReply, SimToNode, WorkerPids, decode_imu_wire, encode_imu_wire},
     superlink::SuperLink,
-    wasm::{decode_control_output, encode_command_input, encode_sensor_input},
+    autopilot::{decode_control_output, encode_command_input, encode_sensor_input},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -1048,7 +1048,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 continue;
             }
 
-            let mut latest_by_node: BTreeMap<String, (f32, monsterxt_demo_cluster::wasm::ImuSample)> =
+            let mut latest_by_node: BTreeMap<String, (f32, monsterxt_demo_cluster::autopilot::ImuSample)> =
                 BTreeMap::new();
             let mut dt_s = 0.033f32;
             for (from, _ts_ns, data) in entries {

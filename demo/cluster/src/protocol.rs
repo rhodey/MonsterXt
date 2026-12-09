@@ -1,4 +1,4 @@
-use crate::wasm::{ControlOutput, ImuSample};
+use crate::autopilot::{ControlOutput, ImuSample};
 use serde::{Deserialize, Serialize};
 
 pub const IMU_SAMPLE_WIRE_SIZE: usize = 40; // dt_s (4B) + 9*f32 (36B)

@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::path::Path;
-use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 
 pub const INPUT_KIND_SENSOR: u32 = 1;
 pub const INPUT_KIND_COMMAND: u32 = 2;
@@ -132,23 +130,25 @@ pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
     })
 }
 
-pub struct AutopilotWasm {
-    store: Store<()>,
-    memory: Memory,
-    input_buffer: TypedFunc<u32, u32>,
-    output_buffer: TypedFunc<(), u32>,
-    step_fn: TypedFunc<(u32, u32, u64, u32), u32>,
+#[cfg(test)]
+struct AutopilotWasm {
+    store: wasmtime::Store<()>,
+    memory: wasmtime::Memory,
+    input_buffer: wasmtime::TypedFunc<u32, u32>,
+    output_buffer: wasmtime::TypedFunc<(), u32>,
+    step_fn: wasmtime::TypedFunc<(u32, u32, u64, u32), u32>,
     seq: u64,
 }
 
+#[cfg(test)]
 impl AutopilotWasm {
-    pub fn load(path: &Path) -> io::Result<Self> {
+    fn load(path: &std::path::Path) -> io::Result<Self> {
         let wasm_bytes = std::fs::read(path)?;
-        let engine = Engine::default();
-        let module = Module::new(&engine, &wasm_bytes).map_err(io::Error::other)?;
-        let mut store = Store::new(&engine, ());
-        let instance: Instance =
-            Instance::new(&mut store, &module, &[]).map_err(io::Error::other)?;
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &wasm_bytes).map_err(io::Error::other)?;
+        let mut store = wasmtime::Store::new(&engine, ());
+        let instance: wasmtime::Instance =
+            wasmtime::Instance::new(&mut store, &module, &[]).map_err(io::Error::other)?;
 
         if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
             init.call(&mut store, ()).map_err(io::Error::other)?;

@@ -1,9 +1,240 @@
 const std = @import("std");
+const posix = std.posix;
 const sys = @import("sys.zig");
 
+const AIRCRAFT_C172: u32 = 0;
+const AIRCRAFT_F14: u32 = 1;
+
+// Must match demo/autopilot/step.c & demo/cluster/src/autopilot.rs!
+const MODE_LEVEL_HOLD: u32 = 0;
+const MODE_ORBIT: u32 = 1;
+const MODE_AILERON_ROLL: u32 = 2;
+const MODE_BARREL_ROLL: u32 = 3;
+const MODE_LOOP: u32 = 4;
+
+const PHASE_IDLE: u32 = 0;
+
 const NODE_IDS = [_][]const u8{ "1", "2", "3" };
+const SHOW_SEQUENCE = [_]u32{ MODE_AILERON_ROLL, MODE_BARREL_ROLL, MODE_LOOP };
+
 const BRIDGE_XT_PORT: u16 = 49100;
 const BRIDGE_FT_PORT: u16 = 49200;
+const DIRECTOR_UDP_PORT: u16 = 49300;
+const BRIDGE_CTRL_PORT: u16 = 49301;
+
+fn modeName(mode: u32) []const u8 {
+    return switch (mode) {
+        MODE_LEVEL_HOLD => "LEVEL",
+        MODE_ORBIT => "ORBIT",
+        MODE_AILERON_ROLL => "ROLL",
+        MODE_BARREL_ROLL => "BARREL",
+        MODE_LOOP => "LOOP",
+        else => "UNKNOWN",
+    };
+}
+
+fn phaseName(phase: u32) []const u8 {
+    return switch (phase) {
+        0 => "IDLE",
+        1 => "ENTRY",
+        2 => "EXEC",
+        3 => "RECOVER",
+        else => "?",
+    };
+}
+
+fn insideStartBox(aircraft: u32, alt_ft: f32) bool {
+    if (aircraft == AIRCRAFT_F14) {
+        return alt_ft >= 7000.0 and alt_ft <= 12000.0;
+    }
+    return alt_ft >= 2800.0 and alt_ft <= 5000.0;
+}
+
+fn nodeIndex(id: []const u8) usize {
+    if (std.mem.eql(u8, id, "1")) return 0;
+    if (std.mem.eql(u8, id, "2")) return 1;
+    return 2;
+}
+
+fn pickFollower(leader: ?[]const u8) []const u8 {
+    for (NODE_IDS) |id| {
+        if (leader) |l| {
+            if (std.mem.eql(u8, l, id)) continue;
+        }
+        return id;
+    }
+    return "2";
+}
+
+const Config = struct {
+    xplane_addr: []const u8 = "127.0.0.1:49000",
+    hz: i32 = 30,
+    seconds: u64 = 0,
+    aircraft: u32 = AIRCRAFT_F14,
+    mode: u32 = MODE_ORBIT,
+    show: bool = true,
+    target_alt_ft: f32 = 0.0,
+    ias_kt: ?f32 = null,
+    bank_deg: ?f32 = null,
+    hdg_deg: f32 = 0.0,
+    chaos: bool = false,
+    use_gcs: bool = true,
+    laptop_timeouts: bool = true,
+    no_xplane: bool = false,
+    wasm_path: ?[]const u8 = null,
+    cluster_bin_dir: ?[]const u8 = null,
+    external_xt_spec: ?[]const u8 = null,
+    xt_addrs: [3]sys.SockAddrV4 = .{
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49102 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49103 },
+    },
+    ft_addrs: [3]sys.SockAddrV4 = .{
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49201 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49202 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49203 },
+    },
+};
+
+const ControlOutput = struct {
+    roll: f32 = 0,
+    pitch: f32 = 0,
+    yaw: f32 = 0,
+    throttle: f32 = 0.6,
+    mode: u32 = 0,
+    phase: u32 = 0,
+    abort_reason: u32 = 0,
+    mission_seq: u64 = 0,
+};
+
+const PendingRfCmd = struct {
+    aircraft: u32,
+    mode: u32,
+    mission_seq: u64,
+    target_alt_ft: f32,
+    target_ias_kt: f32,
+    param_deg: f32,
+};
+
+const Telemetry = struct {
+    paused: bool = true,
+    alt_ft: f32 = 0,
+    ias_kt: f32 = 0,
+    roll_deg: f32 = 0,
+    pitch_deg: f32 = 0,
+};
+
+const SmallStr = struct {
+    buf: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *SmallStr, s: []const u8) void {
+        const n = @min(s.len, self.buf.len);
+        @memcpy(self.buf[0..n], s[0..n]);
+        self.len = n;
+    }
+
+    fn clear(self: *SmallStr) void {
+        self.len = 0;
+    }
+
+    fn slice(self: *const SmallStr) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn isEmpty(self: *const SmallStr) bool {
+        return self.len == 0;
+    }
+
+    fn eql(self: *const SmallStr, other: []const u8) bool {
+        return std.mem.eql(u8, self.slice(), other);
+    }
+};
+
+fn formatFollowers(out: *SmallStr, list: []const []const u8) void {
+    var tmp: [64]u8 = undefined;
+    var fbs: std.Io.Writer = .fixed(&tmp);
+    fbs.writeByte('[') catch {};
+    for (list, 0..) |item, i| {
+        if (i > 0) fbs.writeAll(", ") catch {};
+        fbs.writeAll(item) catch {};
+    }
+    fbs.writeByte(']') catch {};
+    out.set(fbs.buffered());
+}
+
+fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidAddrMap;
+        const id = entry[0..eq];
+        const addr = try sys.SockAddrV4.parse(entry[eq + 1 ..]);
+        out[nodeIndex(id)] = addr;
+    }
+}
+
+fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, args: anytype) void {
+    var buf: [2048]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt_str, args) catch return;
+    sys.udpSendTo(fd, msg, dest);
+}
+
+fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, tm: Telemetry, corrupt: bool) void {
+    const roll: f32 = if (corrupt) 90.0 else tm.roll_deg;
+    const roll_rate: f32 = if (corrupt) 120.0 else 0.0;
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d:.4},\"sample\":{{\"roll_deg\":{d:.4},\"pitch_deg\":{d:.4},\"heading_deg\":0.0,\"roll_rate_dps\":{d:.4},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d:.4},\"alt_ft\":{d:.4},\"vsi_fpm\":0.0}}}}",
+        .{ tick, dt_s, roll, tm.pitch_deg, roll_rate, tm.ias_kt, tm.alt_ft },
+    );
+}
+
+fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd) void {
+    for (addrs) |dest| {
+        sendJson(
+            fd,
+            dest,
+            "{{\"type\":\"command\",\"aircraft\":{d},\"mode\":{d},\"mission_seq\":{d},\"target_alt_ft\":{d:.2},\"target_ias_kt\":{d:.2},\"param_deg\":{d:.2}}}",
+            .{ cmd.aircraft, cmd.mode, cmd.mission_seq, cmd.target_alt_ft, cmd.target_ias_kt, cmd.param_deg },
+        );
+    }
+}
+
+fn sendFtIssueManeuver(fd: sys.fd_t, dest: sys.SockAddrV4, aircraft: u32, mode: u32, param_deg: f32) void {
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"issue_maneuver\",\"aircraft\":{d},\"mode\":{d},\"target_alt_ft\":0.0,\"target_ias_kt\":0.0,\"param_deg\":{d:.2}}}",
+        .{ aircraft, mode, param_deg },
+    );
+}
+
+fn sendFtRecordTelemetry(
+    fd: sys.fd_t,
+    dest: sys.SockAddrV4,
+    xt_run: []const u8,
+    xt_seq: i64,
+    mode: []const u8,
+    tm: Telemetry,
+    imu_count: u32,
+) void {
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"record_telemetry\",\"xt_run\":\"{s}\",\"xt_seq\":{d},\"mode\":\"{s}\",\"alt_ft\":{d:.1},\"ias_kt\":{d:.1},\"roll_deg\":{d:.1},\"pitch_deg\":{d:.1},\"imu_count\":{d}}}",
+        .{ xt_run, xt_seq, mode, tm.alt_ft, tm.ias_kt, tm.roll_deg, tm.pitch_deg, imu_count },
+    );
+}
+
+fn sendFtRecordFault(fd: sys.fd_t, dest: sys.SockAddrV4, cluster: []const u8, node: []const u8, kind: []const u8, detail: []const u8) void {
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"record_fault\",\"cluster\":\"{s}\",\"node\":\"{s}\",\"kind\":\"{s}\",\"detail\":\"{s}\"}}",
+        .{ cluster, node, kind, detail },
+    );
+}
 
 fn spawnSuperNode(
     alloc: std.mem.Allocator,
@@ -73,6 +304,37 @@ fn spawnSuperNode(
     return child.id orelse return error.SpawnNoPid;
 }
 
+fn spawnFlightBridge(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    bridge_bin: []const u8,
+    cfg: Config,
+) !sys.pid_t {
+    var hz_s: [16]u8 = undefined;
+    const hz = try std.fmt.bufPrint(&hz_s, "{d}", .{cfg.hz});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(alloc);
+
+    try argv.appendSlice(alloc, &.{
+        bridge_bin,
+        "--addr", cfg.xplane_addr,
+        "--hz",   hz,
+    });
+    if (cfg.external_xt_spec) |spec| {
+        try argv.append(alloc, "--xt");
+        try argv.append(alloc, spec);
+    }
+
+    const child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    return child.id orelse return error.SpawnNoPid;
+}
+
 fn stopAll(pids: []sys.pid_t) void {
     for (pids) |pid| {
         if (pid > 0) sys.killPid(pid, .TERM);
@@ -103,32 +365,32 @@ fn stopAll(pids: []sys.pid_t) void {
 fn usage() noreturn {
     std.debug.print(
         \\Usage: demo [options]
-        \\
-        \\Topology options (handled by demo):
-        \\  --external-xt SPEC      Use remote Raspberry Pi Xt super-nodes
-        \\                          (e.g. 1=192.168.1.51:49101,2=...,3=...)
-        \\  --no-gcs                Do not spawn MonsterFt Ground Control super-nodes
-        \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
-        \\  --wasm PATH             Path to autopilot step.wasm
-        \\  --cluster-bin-dir PATH  Directory containing xt-node and ft-node
-        \\
-        \\Flight & chaos options (forwarded to flight-bridge):
         \\  --addr HOST:PORT        X-Plane 12 UDP address (default 127.0.0.1:49000)
-        \\  --hz N                  RREF telemetry frequency in Hz (default 30)
+        \\  --hz N                  Telemetry frequency in Hz (default 30)
         \\  --seconds N             Run duration in seconds (default 0 = Ctrl+C)
         \\  --aircraft c172|f14     Aircraft profile (default f14)
         \\  --mode orbit|level|roll|barrel|loop|show  (default show)
         \\  --alt FT                Target altitude in feet (default 0 = box center)
-        \\  --ias KT                Target IAS in knots
-        \\  --bank DEG              Orbit bank angle in degrees
+        \\  --ias KT                Target IAS in knots (default 100 c172, 350 f14)
+        \\  --bank DEG              Orbit bank angle (default 20 c172, 25 f14)
         \\  --hdg DEG               Target heading for --mode level
         \\  --chaos                 Enable automated 9-fault Chaos Director
-        \\  --no-xplane             Headless synthetic IMU smoke-test mode
+        \\  --no-gcs                Run MonsterXt only (no MonsterFt Ground Control)
+        \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
+        \\  --external-xt SPEC      Use remote Pi Xt super-nodes (1=IP:PORT,2=...,3=...)
+        \\  --no-xplane             Headless synthetic IMU smoke-test mode (no flight-bridge)
+        \\  --wasm PATH             Path to step.wasm
+        \\  --cluster-bin-dir PATH  Directory containing xt-node and ft-node
         \\
     , .{});
     std.process.exit(2);
 }
 
+/// Root show director:
+/// - Spawns local super-nodes (Xt unless --external-xt, Ft unless --no-gcs) and flight-bridge
+///   (unless --no-xplane).
+/// - Runs the simulated 1-radio RF bus, Ft-driven airshow scheduler, 9-fault Chaos Director,
+///   and live console status dashboard.
 pub fn main(init: std.process.Init) !void {
     sys.installStopSignals();
     const alloc = init.gpa;
@@ -136,21 +398,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(arena);
 
-    var external_xt: ?[]const u8 = null;
-    var use_gcs = true;
-    var laptop_timeouts = true;
-    var wasm_opt: ?[]const u8 = null;
-    var cluster_dir_opt: ?[]const u8 = null;
-
-    var bridge_args: std.ArrayList([]const u8) = .empty;
-    defer bridge_args.deinit(alloc);
-
-    const exe_path = try std.process.executablePathAlloc(io, arena);
-    const exe_dir = std.fs.path.dirname(exe_path) orelse ".";
-    const super_bin = try std.fs.path.join(arena, &.{ exe_dir, "super-node" });
-    const bridge_bin = try std.fs.path.join(arena, &.{ exe_dir, "flight-bridge" });
-    try bridge_args.append(alloc, bridge_bin);
-
+    var cfg: Config = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -162,31 +410,71 @@ pub fn main(init: std.process.Init) !void {
             }
         }.f;
 
-        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-            usage();
-        } else if (std.mem.eql(u8, a, "--external-xt")) {
-            external_xt = next(args, &i);
-            try bridge_args.append(alloc, "--xt");
-            try bridge_args.append(alloc, external_xt.?);
+        if (std.mem.eql(u8, a, "--addr")) {
+            cfg.xplane_addr = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--hz")) {
+            cfg.hz = try std.fmt.parseInt(i32, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--seconds")) {
+            cfg.seconds = try std.fmt.parseInt(u64, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--aircraft")) {
+            const v = next(args, &i);
+            if (std.mem.eql(u8, v, "c172")) cfg.aircraft = AIRCRAFT_C172 else if (std.mem.eql(u8, v, "f14")) cfg.aircraft = AIRCRAFT_F14 else usage();
+        } else if (std.mem.eql(u8, a, "--mode")) {
+            const v = next(args, &i);
+            cfg.show = false;
+            if (std.mem.eql(u8, v, "orbit")) cfg.mode = MODE_ORBIT else if (std.mem.eql(u8, v, "level")) cfg.mode = MODE_LEVEL_HOLD else if (std.mem.eql(u8, v, "roll")) cfg.mode = MODE_AILERON_ROLL else if (std.mem.eql(u8, v, "barrel")) cfg.mode = MODE_BARREL_ROLL else if (std.mem.eql(u8, v, "loop")) cfg.mode = MODE_LOOP else if (std.mem.eql(u8, v, "show")) {
+                cfg.mode = MODE_ORBIT;
+                cfg.show = true;
+            } else usage();
+        } else if (std.mem.eql(u8, a, "--alt")) {
+            cfg.target_alt_ft = try std.fmt.parseFloat(f32, next(args, &i));
+        } else if (std.mem.eql(u8, a, "--ias")) {
+            cfg.ias_kt = try std.fmt.parseFloat(f32, next(args, &i));
+        } else if (std.mem.eql(u8, a, "--bank")) {
+            cfg.bank_deg = try std.fmt.parseFloat(f32, next(args, &i));
+        } else if (std.mem.eql(u8, a, "--hdg")) {
+            cfg.hdg_deg = try std.fmt.parseFloat(f32, next(args, &i));
+        } else if (std.mem.eql(u8, a, "--chaos")) {
+            cfg.chaos = true;
         } else if (std.mem.eql(u8, a, "--no-gcs")) {
-            use_gcs = false;
-            try bridge_args.append(alloc, "--no-gcs");
+            cfg.use_gcs = false;
         } else if (std.mem.eql(u8, a, "--strict-timeouts")) {
-            laptop_timeouts = false;
+            cfg.laptop_timeouts = false;
+        } else if (std.mem.eql(u8, a, "--no-xplane")) {
+            cfg.no_xplane = true;
         } else if (std.mem.eql(u8, a, "--wasm")) {
-            wasm_opt = next(args, &i);
+            cfg.wasm_path = next(args, &i);
         } else if (std.mem.eql(u8, a, "--cluster-bin-dir")) {
-            cluster_dir_opt = next(args, &i);
+            cfg.cluster_bin_dir = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--external-xt")) {
+            const spec = next(args, &i);
+            cfg.external_xt_spec = spec;
+            try parseAddrMap(spec, &cfg.xt_addrs);
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            usage();
         } else {
-            // Forward all flight-bridge flags untouched.
-            try bridge_args.append(alloc, a);
+            std.debug.print("unknown flag: {s}\n", .{a});
+            usage();
         }
     }
 
-    const cluster_dir = cluster_dir_opt orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../cluster/target/release" });
-    const wasm_path = wasm_opt orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../autopilot/target/step.wasm" });
+    const exe_path = try std.process.executablePathAlloc(io, arena);
+    const exe_dir = std.fs.path.dirname(exe_path) orelse ".";
+    const super_bin = try std.fs.path.join(arena, &.{ exe_dir, "super-node" });
+    const bridge_bin = try std.fs.path.join(arena, &.{ exe_dir, "flight-bridge" });
+    const cluster_dir = cfg.cluster_bin_dir orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../cluster/target/release" });
+    const wasm_path = cfg.wasm_path orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../autopilot/target/step.wasm" });
     const xt_bin = try std.fs.path.join(arena, &.{ cluster_dir, "xt-node" });
     const ft_bin = try std.fs.path.join(arena, &.{ cluster_dir, "ft-node" });
+
+    // Director UDP sockets:
+    // - dir_udp (49300): receives mirrored Xt events + telemetry from flight-bridge (or direct Xt in --no-xplane).
+    // - ft_udp (49200): receives Ft Ground Control events directly from Ft super-nodes.
+    const dir_udp = try sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = DIRECTOR_UDP_PORT });
+    defer sys.closeFd(dir_udp);
+    const ft_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_FT_PORT });
+    defer sys.closeFd(ft_udp);
+    const bridge_ctrl_addr = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_CTRL_PORT };
 
     var spawned: std.ArrayList(sys.pid_t) = .empty;
     defer {
@@ -194,11 +482,18 @@ pub fn main(init: std.process.Init) !void {
         spawned.deinit(alloc);
     }
 
-    // 1. Spawn 3 local Xt super-nodes unless talking to external Raspberry Pis.
-    if (external_xt == null) {
+    // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).
+    if (!cfg.no_xplane) {
+        const pid = try spawnFlightBridge(alloc, io, bridge_bin, cfg);
+        try spawned.append(alloc, pid);
+    }
+
+    // 2. Spawn 3 local Xt super-nodes (unless talking to remote Raspberry Pis).
+    const xt_push_port: u16 = if (cfg.no_xplane) DIRECTOR_UDP_PORT else BRIDGE_XT_PORT;
+    if (cfg.external_xt_spec == null) {
         std.debug.print(
             "[demo] Spawning 3 local Xt super-nodes (4-proc xt-node, timeouts={s})...\n",
-            .{if (laptop_timeouts) "laptop" else "strict"},
+            .{if (cfg.laptop_timeouts) "laptop" else "strict"},
         );
         for (NODE_IDS, 0..) |id, idx| {
             const pid = try spawnSuperNode(
@@ -213,18 +508,18 @@ pub fn main(init: std.process.Init) !void {
                 wasm_path,
                 @intCast(34101 + idx),
                 @intCast(49101 + idx),
-                BRIDGE_XT_PORT,
+                xt_push_port,
                 32401,
-                laptop_timeouts,
+                cfg.laptop_timeouts,
             );
             try spawned.append(alloc, pid);
         }
     } else {
-        std.debug.print("[demo] Using external Xt super-nodes ({s})\n", .{external_xt.?});
+        std.debug.print("[demo] Using external Xt super-nodes ({s})\n", .{cfg.external_xt_spec.?});
     }
 
-    // 2. Spawn 3 local Ft Ground Control super-nodes (5-proc SQLite cluster).
-    if (use_gcs) {
+    // 3. Spawn 3 local Ft Ground Control super-nodes (5-proc SQLite cluster).
+    if (cfg.use_gcs) {
         var gcs_root_buf: [64]u8 = undefined;
         const gcs_root = try std.fmt.bufPrint(&gcs_root_buf, "/tmp/mxt-gcs-{d}", .{sys.nowMs() % 1_000_000});
         std.debug.print("[demo] Spawning 3 local Ft super-nodes (5-proc ft-node, SQLite at {s})...\n", .{gcs_root});
@@ -251,23 +546,515 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // 3. Spawn flight-bridge and supervise until it exits or Ctrl+C arrives.
-    const bridge_child = try std.process.spawn(io, .{
-        .argv = bridge_args.items,
-        .stdin = .ignore,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    });
-    const bridge_pid = bridge_child.id orelse return error.SpawnNoPid;
-    try spawned.append(alloc, bridge_pid);
+    const ias_kt = cfg.ias_kt orelse (if (cfg.aircraft == AIRCRAFT_F14) @as(f32, 350.0) else @as(f32, 100.0));
+    const bank_deg = cfg.bank_deg orelse (if (cfg.aircraft == AIRCRAFT_F14) @as(f32, 25.0) else @as(f32, 20.0));
+    const base_mode = if (cfg.show) MODE_ORBIT else cfg.mode;
+    const base_param = if (base_mode == MODE_LEVEL_HOLD) cfg.hdg_deg else bank_deg;
+    const base_cmd = PendingRfCmd{
+        .aircraft = cfg.aircraft,
+        .mode = base_mode,
+        .mission_seq = 0,
+        .target_alt_ft = cfg.target_alt_ft,
+        .target_ias_kt = ias_kt,
+        .param_deg = base_param,
+    };
 
-    while (!sys.stop_requested.load(.acquire)) {
-        if (sys.reapNonBlock(bridge_pid)) {
-            spawned.items[spawned.items.len - 1] = 0;
-            break;
-        }
-        sys.sleepMs(50);
+    std.debug.print(
+        "[demo] Director active (aircraft={s}, mode={s}, gcs={any}, chaos={any}, xplane={any})\n",
+        .{
+            if (cfg.aircraft == AIRCRAFT_F14) "f14" else "c172",
+            if (cfg.show) "SHOW" else modeName(cfg.mode),
+            cfg.use_gcs,
+            cfg.chaos,
+            !cfg.no_xplane,
+        },
+    );
+
+    var tm: Telemetry = .{};
+    if (cfg.no_xplane) {
+        tm = .{ .paused = false, .alt_ft = 9500.0, .ias_kt = ias_kt, .roll_deg = 0.0, .pitch_deg = 2.0 };
     }
 
-    std.debug.print("[demo] Shutting down super-nodes and flight-bridge...\n", .{});
+    const start_ms = sys.nowMs();
+    var last_print_ms = start_ms;
+    var last_synth_ms = start_ms;
+    var last_ft_telem_ms = start_ms;
+    var synth_tick: u64 = 0;
+
+    var xt_leader: SmallStr = .{};
+    var xt_run: SmallStr = .{};
+    var xt_followers: SmallStr = .{};
+    var last_control: ?ControlOutput = null;
+    var last_control_from: SmallStr = .{};
+    var last_control_seq: i64 = 0;
+    var last_control_lat_us: u64 = 0;
+    var last_control_samples: u32 = 0;
+    var last_control_ms: ?u64 = null;
+    var stale_logged = false;
+    var controls_applied: u64 = 0;
+
+    var ft_leader: SmallStr = .{};
+    var ft_followers: SmallStr = .{};
+    var ft_follower_count: usize = 0;
+    var ft_missions: i64 = 0;
+    var ft_db_rows: i64 = 0;
+    var ft_faults: i64 = 0;
+    var ft_maneuver_inflight_ms: ?u64 = null;
+
+    var rf_up = true;
+    var rf_restore_ms: ?u64 = null;
+    var pending_rf_cmd: ?PendingRfCmd = null;
+    var show_idle_since_ms: ?u64 = null;
+    var show_idx: usize = 0;
+    var local_mission_seq: u64 = 0;
+
+    var next_chaos_ms: ?u64 = null;
+    var chaos_step: usize = 0;
+    var corrupt_imu_node: ?[]const u8 = null;
+    var corrupt_imu_until_ms: u64 = 0;
+    var chaos_busy_until_ms: u64 = 0;
+
+    var udp_buf: [8192]u8 = undefined;
+    var pollfds: [2]posix.pollfd = undefined;
+    const synth_period_ms: u64 = @intCast(@max(@divTrunc(1000, @max(cfg.hz, 1)), 10));
+
+    while (!sys.stop_requested.load(.acquire)) {
+        const now = sys.nowMs();
+        if (cfg.seconds > 0 and (now - start_ms) >= cfg.seconds * 1000) break;
+
+        pollfds[0] = .{ .fd = dir_udp, .events = posix.POLL.IN, .revents = 0 };
+        pollfds[1] = .{ .fd = ft_udp, .events = posix.POLL.IN, .revents = 0 };
+        _ = posix.poll(&pollfds, 10) catch 0;
+        const t = sys.nowMs();
+
+        // 1. Restore expired IMU corruption & RF blackout timers.
+        if (corrupt_imu_node != null and t >= corrupt_imu_until_ms) {
+            std.debug.print("\n[CHAOS] <<< IMU corruption cleared on Xt node {s} >>>\n\n", .{corrupt_imu_node.?});
+            corrupt_imu_node = null;
+        }
+        if (!rf_up) {
+            if (rf_restore_ms) |restore| {
+                if (t >= restore) {
+                    rf_up = true;
+                    rf_restore_ms = null;
+                    std.debug.print("\n[RADIO] <<< RF LINK RESTORED (GCS <-> Aircraft online) >>>\n\n", .{});
+                    if (pending_rf_cmd) |cmd| {
+                        pending_rf_cmd = null;
+                        std.debug.print(
+                            "\n>>> RF UPLINK RETRY (queued during blackout) #{d}: {s} <<<\n\n",
+                            .{ cmd.mission_seq, modeName(cmd.mode) },
+                        );
+                        broadcastRfCommand(dir_udp, cfg.xt_addrs, cmd);
+                    }
+                }
+            }
+        }
+
+        // 2. Drain MonsterFt Ground Control events.
+        while (sys.udpRecv(ft_udp, &udp_buf)) |pkt| {
+            const FtMsg = struct {
+                type: []const u8,
+                from: ?[]const u8 = null,
+                state: ?[]const u8 = null,
+                leader: ?[]const u8 = null,
+                seq: i64 = 0,
+                followers: []const []const u8 = &.{},
+                ft_seq: i64 = 0,
+                mission_seq: u64 = 0,
+                aircraft: u32 = 0,
+                mode: u32 = 0,
+                target_alt_ft: f32 = 0,
+                target_ias_kt: f32 = 0,
+                param_deg: f32 = 0,
+                missions: i64 = 0,
+                telemetry_rows: i64 = 0,
+                faults: i64 = 0,
+                kind: ?[]const u8 = null,
+                detail: ?[]const u8 = null,
+            };
+            const parsed = std.json.parseFromSlice(FtMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
+            defer parsed.deinit();
+            const m = parsed.value;
+            const from = m.from orelse "?";
+
+            if (std.mem.eql(u8, m.type, "status")) {
+                if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    var f_str: SmallStr = .{};
+                    formatFollowers(&f_str, m.followers);
+                    const leader_changed = !ft_leader.eql(from);
+                    const followers_changed = !ft_followers.eql(f_str.slice());
+                    ft_leader.set(from);
+                    ft_followers = f_str;
+                    ft_follower_count = m.followers.len;
+                    if (leader_changed) {
+                        std.debug.print("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}\n", .{ from, m.seq, f_str.slice() });
+                    } else if (followers_changed) {
+                        std.debug.print("[FT-GCS] FOLLOWERS leader=ft-{s} followers={s}\n", .{ from, f_str.slice() });
+                    }
+                } else if (m.leader) |l| {
+                    if (ft_leader.isEmpty()) ft_leader.set(l);
+                }
+            } else if (std.mem.eql(u8, m.type, "maneuver_committed")) {
+                ft_maneuver_inflight_ms = null;
+                ft_missions = @intCast(m.mission_seq);
+                const rf_cmd = PendingRfCmd{
+                    .aircraft = m.aircraft,
+                    .mode = m.mode,
+                    .mission_seq = m.mission_seq,
+                    .target_alt_ft = m.target_alt_ft,
+                    .target_ias_kt = m.target_ias_kt,
+                    .param_deg = m.param_deg,
+                };
+                if (rf_up) {
+                    std.debug.print(
+                        "\n>>> [FT-GCS -> RF -> XT] COMMITTED #{d} (ft_seq={d} via ft-{s}): {s} (dir={d:.0}) <<<\n\n",
+                        .{ m.mission_seq, m.ft_seq, from, modeName(m.mode), m.param_deg },
+                    );
+                    broadcastRfCommand(dir_udp, cfg.xt_addrs, rf_cmd);
+                } else {
+                    std.debug.print(
+                        "\n>>> [FT-GCS] COMMITTED #{d} ({s}) — RF BLACKOUT, queued for uplink! <<<\n\n",
+                        .{ m.mission_seq, modeName(m.mode) },
+                    );
+                    pending_rf_cmd = rf_cmd;
+                }
+            } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
+                ft_missions = m.missions;
+                ft_db_rows = m.telemetry_rows;
+                ft_faults = m.faults;
+            } else if (std.mem.eql(u8, m.type, "fault")) {
+                std.debug.print("[FT-GCS] FAULT ft-{s} kind={s}: {s}\n", .{ from, m.kind orelse "?", m.detail orelse "" });
+            }
+        }
+
+        // 3. Drain mirrored Xt events and X-Plane telemetry snapshots from flight-bridge (or direct Xt).
+        while (sys.udpRecv(dir_udp, &udp_buf)) |pkt| {
+            const DirMsg = struct {
+                type: []const u8,
+                // Telemetry fields (from flight-bridge)
+                paused: bool = false,
+                alt_ft: f32 = 0,
+                ias_kt: f32 = 0,
+                roll_deg: f32 = 0,
+                pitch_deg: f32 = 0,
+                // Xt event fields
+                from: ?[]const u8 = null,
+                state: ?[]const u8 = null,
+                leader: ?[]const u8 = null,
+                run: ?[]const u8 = null,
+                seq: i64 = 0,
+                latency_us: u64 = 0,
+                sample_count: u32 = 0,
+                followers: []const []const u8 = &.{},
+                clock_ready: bool = false,
+                output: ?ControlOutput = null,
+                cmd_seq: i64 = 0,
+                quorum: bool = true,
+                agree: []const []const u8 = &.{},
+                disagree: []const []const u8 = &.{},
+                kind: ?[]const u8 = null,
+                detail: ?[]const u8 = null,
+            };
+            const parsed = std.json.parseFromSlice(DirMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
+            defer parsed.deinit();
+            const m = parsed.value;
+
+            if (std.mem.eql(u8, m.type, "telemetry")) {
+                tm = .{
+                    .paused = m.paused,
+                    .alt_ft = m.alt_ft,
+                    .ias_kt = m.ias_kt,
+                    .roll_deg = m.roll_deg,
+                    .pitch_deg = m.pitch_deg,
+                };
+                if (tm.paused) show_idle_since_ms = null;
+                continue;
+            }
+
+            const from = m.from orelse "?";
+            if (std.mem.eql(u8, m.type, "control")) {
+                if (m.output) |out| {
+                    controls_applied += 1;
+                    xt_leader.set(from);
+                    if (m.run) |r| xt_run.set(r);
+                    last_control = out;
+                    last_control_from.set(from);
+                    last_control_seq = m.seq;
+                    last_control_lat_us = m.latency_us;
+                    last_control_samples = m.sample_count;
+                    last_control_ms = t;
+                    stale_logged = false;
+                }
+            } else if (std.mem.eql(u8, m.type, "status")) {
+                if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    var f_str: SmallStr = .{};
+                    formatFollowers(&f_str, m.followers);
+                    const run_s = m.run orelse "-";
+                    const changed = !xt_leader.eql(from) or !xt_run.eql(run_s);
+                    const followers_changed = !xt_followers.eql(f_str.slice());
+                    xt_leader.set(from);
+                    xt_run.set(run_s);
+                    xt_followers = f_str;
+                    if (changed) {
+                        show_idle_since_ms = null;
+                        std.debug.print(
+                            "[XT-FCC] NEW LEADER xt-{s} run={s} followers={s} clock={s}\n",
+                            .{ from, run_s, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
+                        );
+                        if (rf_up) {
+                            broadcastRfCommand(dir_udp, cfg.xt_addrs, base_cmd);
+                        }
+                        if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, "leader_elected", run_s);
+                        }
+                    } else if (followers_changed) {
+                        std.debug.print("[XT-FCC] FOLLOWERS leader=xt-{s} followers={s}\n", .{ from, f_str.slice() });
+                    }
+                } else if (m.leader) |l| {
+                    if (xt_leader.isEmpty()) xt_leader.set(l);
+                }
+            } else if (std.mem.eql(u8, m.type, "sync")) {
+                var a_str: SmallStr = .{};
+                var d_str: SmallStr = .{};
+                formatFollowers(&a_str, m.agree);
+                formatFollowers(&d_str, m.disagree);
+                std.debug.print(
+                    "\n[XT-FCC] *** SYNC DISAGREEMENT (via xt-{s}) seq={d} quorum={any} agree={s} disagree={s} ***\n\n",
+                    .{ from, m.cmd_seq, m.quorum, a_str.slice(), d_str.slice() },
+                );
+            } else if (std.mem.eql(u8, m.type, "fault")) {
+                const kind_s = m.kind orelse "?";
+                const detail_s = m.detail orelse "";
+                std.debug.print("[XT-FCC] FAULT xt-{s} kind={s}: {s}\n", .{ from, kind_s, detail_s });
+                if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
+                    sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
+                }
+            }
+        }
+
+        // 4. Synthesize 30 Hz IMU frames in headless --no-xplane mode.
+        if (cfg.no_xplane and (t - last_synth_ms) >= synth_period_ms) {
+            last_synth_ms = t;
+            synth_tick += 1;
+            const dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
+            for (NODE_IDS, 0..) |id, idx| {
+                const corrupt = if (corrupt_imu_node) |bad| std.mem.eql(u8, bad, id) else false;
+                sendSynthImu(dir_udp, cfg.xt_addrs[idx], synth_tick, dt_s, tm, corrupt);
+            }
+        }
+
+        // 5. Log stale control notice when flight-bridge centers stick during election.
+        const control_fresh = if (last_control_ms) |at| (t - at) < 500 else false;
+        if (!tm.paused and !control_fresh and last_control_ms != null and !stale_logged) {
+            stale_logged = true;
+            xt_leader.clear();
+            std.debug.print("[XT-FCC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects\n", .{});
+        }
+
+        if (tm.paused) {
+            if (t - last_print_ms >= 1000) {
+                last_print_ms = t;
+                std.debug.print(
+                    "PAUSED | XT[leader={s}] FT[leader={s}] | press 'p' in X-Plane to fly\n",
+                    .{
+                        if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
+                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "electing..." else ft_leader.slice(),
+                    },
+                );
+            }
+            continue;
+        }
+
+        // 6. Periodic 1.5s black-box telemetry downlink: Xt -> Radio -> Ft SQLite.
+        if (cfg.use_gcs and rf_up and control_fresh and (t - last_ft_telem_ms) >= 1500 and !ft_leader.isEmpty()) {
+            if (last_control) |out| {
+                last_ft_telem_ms = t;
+                sendFtRecordTelemetry(
+                    ft_udp,
+                    cfg.ft_addrs[nodeIndex(ft_leader.slice())],
+                    if (xt_run.isEmpty()) "-" else xt_run.slice(),
+                    last_control_seq,
+                    modeName(out.mode),
+                    tm,
+                    last_control_samples,
+                );
+            }
+        }
+
+        if (ft_maneuver_inflight_ms) |at| {
+            if (t - at >= 2000) ft_maneuver_inflight_ms = null;
+        }
+
+        // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
+        if (cfg.show and control_fresh and insideStartBox(cfg.aircraft, tm.alt_ft)) {
+            if (last_control) |out| {
+                if (out.phase == PHASE_IDLE) {
+                    const idle_start = show_idle_since_ms orelse blk: {
+                        show_idle_since_ms = t;
+                        break :blk t;
+                    };
+                    if ((t - idle_start) >= 6000 and ft_maneuver_inflight_ms == null) {
+                        const next_mode = SHOW_SEQUENCE[show_idx % SHOW_SEQUENCE.len];
+                        show_idx += 1;
+                        const dir: f32 = if (show_idx % 2 == 0) -1.0 else 1.0;
+                        show_idle_since_ms = null;
+
+                        if (cfg.use_gcs) {
+                            if (!ft_leader.isEmpty()) {
+                                ft_maneuver_inflight_ms = t;
+                                sendFtIssueManeuver(
+                                    ft_udp,
+                                    cfg.ft_addrs[nodeIndex(ft_leader.slice())],
+                                    cfg.aircraft,
+                                    next_mode,
+                                    dir,
+                                );
+                            }
+                        } else if (rf_up) {
+                            local_mission_seq += 1;
+                            std.debug.print(
+                                "\n>>> RF UPLINK COMMAND #{d}: {s} (dir={d:.0}) <<<\n\n",
+                                .{ local_mission_seq, modeName(next_mode), dir },
+                            );
+                            broadcastRfCommand(dir_udp, cfg.xt_addrs, .{
+                                .aircraft = cfg.aircraft,
+                                .mode = next_mode,
+                                .mission_seq = local_mission_seq,
+                                .target_alt_ft = 0.0,
+                                .target_ias_kt = 0.0,
+                                .param_deg = dir,
+                            });
+                        }
+                    }
+                } else {
+                    show_idle_since_ms = null;
+                }
+            }
+        }
+
+        // 8. 9-Fault Chaos Director: fires only when both clusters are healthy & prior fault settled.
+        const xt_healthy = control_fresh and !xt_leader.isEmpty() and corrupt_imu_node == null and last_control_samples == 3 and t >= chaos_busy_until_ms;
+        const ft_healthy = !cfg.use_gcs or (!ft_leader.isEmpty() and ft_follower_count == 2);
+        if (cfg.chaos and xt_healthy and ft_healthy and rf_up) {
+            const scheduled = next_chaos_ms orelse blk: {
+                next_chaos_ms = t + 10_000;
+                break :blk t + 10_000;
+            };
+            if (t >= scheduled) {
+                const total_faults: usize = if (cfg.use_gcs) 9 else 7;
+                const fault = chaos_step % total_faults;
+                chaos_step += 1;
+                next_chaos_ms = t + 14_000;
+
+                const leader_opt: ?[]const u8 = if (xt_leader.isEmpty()) null else xt_leader.slice();
+                const xt_f = pickFollower(leader_opt);
+                const xt_f_addr = cfg.xt_addrs[nodeIndex(xt_f)];
+
+                switch (fault) {
+                    0 => {
+                        std.debug.print("\n[CHAOS] >>> CORRUPT IMU (+90 deg roll spike) on Xt node {s} for 4s (triplex median voter!) <<<\n\n", .{xt_f});
+                        corrupt_imu_node = xt_f;
+                        corrupt_imu_until_ms = t + 4000;
+                        if (!cfg.no_xplane) {
+                            sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"corrupt_imu\",\"node\":\"{s}\",\"duration_ms\":4000}}", .{xt_f});
+                        }
+                    },
+                    1 => {
+                        std.debug.print("\n[CHAOS] >>> COSMIC RAY BIT-FLIP (SIGUSR1 -> apply WASM RAM) on Xt node {s} <<<\n\n", .{xt_f});
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"inject_bitflip\"}}", .{});
+                        chaos_busy_until_ms = t + 4000;
+                    },
+                    2 => {
+                        std.debug.print("\n[CHAOS] >>> LOCAL WORKER CORRUPTION (SIGUSR1 -> procA reply bit-flip) on Xt node {s} <<<\n\n", .{xt_f});
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"corrupt_proc\",\"role\":\"procA\"}}", .{});
+                        chaos_busy_until_ms = t + 4000;
+                    },
+                    3 => {
+                        std.debug.print("\n[CHAOS] >>> LOCAL WORKER CRASH (SIGKILL -> procB OS process) on Xt node {s} <<<\n\n", .{xt_f});
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_worker\",\"role\":\"procB\"}}", .{});
+                        chaos_busy_until_ms = t + 4000;
+                    },
+                    4 => {
+                        std.debug.print("\n[CHAOS] >>> LINK PARTITION (cut_link 4s) on Xt node {s} <<<\n\n", .{xt_f});
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"cut_link\",\"peer\":\"*\",\"duration_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    5 => {
+                        std.debug.print("\n[CHAOS] >>> KILLING Xt FOLLOWER node {s} (3s power-pull via super-node!) <<<\n\n", .{xt_f});
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    6 => {
+                        const xt_l = xt_leader.slice();
+                        std.debug.print("\n[CHAOS] >>> KILLING Xt LEADER node {s} (mid-flight leader election via super-node!) <<<\n\n", .{xt_l});
+                        sendJson(dir_udp, cfg.xt_addrs[nodeIndex(xt_l)], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    7 => {
+                        const ft_l_opt: ?[]const u8 = if (ft_leader.isEmpty()) null else ft_leader.slice();
+                        const ft_f = pickFollower(ft_l_opt);
+                        std.debug.print("\n[CHAOS] >>> KILLING Ft GROUND CONTROL node {s} (SQLite 2/3, 4s restart via super-node!) <<<\n\n", .{ft_f});
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 6000;
+                        if (!ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "ft", ft_f, "node_killed", "GCS follower killed for 4s");
+                        }
+                    },
+                    8 => {
+                        std.debug.print("\n[CHAOS] >>> SIMULATING RF BLACKOUT (6s) — aircraft flies autonomously on MonsterXt! <<<\n\n", .{});
+                        rf_up = false;
+                        rf_restore_ms = t + 6000;
+                        if (!ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "radio", "rf", "rf_blackout", "6s blackout");
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        // 9. Compact 1-line console status every 500ms.
+        if (t - last_print_ms >= 500) {
+            last_print_ms = t;
+            const rf_tag: []const u8 = if (rf_up) "UP" else "BLACKOUT";
+            if (last_control) |out| {
+                std.debug.print(
+                    "XT[L={s} #{d} {d:.2}ms imu={d}/3] FT[L={s} m={d} db={d} f={d}] RF={s} | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
+                    .{
+                        last_control_from.slice(),
+                        last_control_seq,
+                        @as(f64, @floatFromInt(last_control_lat_us)) / 1000.0,
+                        last_control_samples,
+                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
+                        ft_missions,
+                        ft_db_rows,
+                        ft_faults,
+                        rf_tag,
+                        modeName(out.mode),
+                        phaseName(out.phase),
+                        tm.alt_ft,
+                        tm.ias_kt,
+                        tm.roll_deg,
+                        tm.pitch_deg,
+                        out.roll,
+                        out.pitch,
+                        out.throttle,
+                    },
+                );
+            } else {
+                std.debug.print(
+                    "XT[electing...] FT[L={s}] RF={s} | alt={d:.0}ft ias={d:.0}kt | applied={d}\n",
+                    .{
+                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
+                        rf_tag,
+                        tm.alt_ft,
+                        tm.ias_kt,
+                        controls_applied,
+                    },
+                );
+            }
+        }
+    }
+
+    std.debug.print("[demo] Shutting down super-nodes and flight-bridge (controls applied: {d})...\n", .{controls_applied});
 }

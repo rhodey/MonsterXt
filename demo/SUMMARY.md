@@ -21,9 +21,9 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
    - Persists every airshow maneuver before radio uplink and logs black-box telemetry and fault events every 1.5 seconds.
 
 3. **Zig Orchestration Layer (`demo/super/`)**
-   - **`super-node`** — One per cluster node (6 locally, or 3 on the Pis + 3 on `mac2`). Supervises its Rust `xt-node` or `ft-node`, proxies peer RPC frames over TCP or COBS-framed UART, caches latest UDP IMU and RF/GCS commands for embedded-style polling (`POLL_REQ`/`POLL_RES`), forwards pushed events over UDP to `flight-bridge`, and runs the per-node **fault switchboard**.
-   - **`flight-bridge`** — Pure UDP bridge (spawns zero child processes). Talks to X-Plane 12 (`RREF`/`DREF`), fans out 3 independent IMU streams, applies voted control outputs (with 500 ms stale-control stick centering), simulates the shared 1-radio multi-drop RF bus between GCS and Aircraft, drives the Ft-backed airshow scheduler, and runs the automated 9-fault Chaos Director.
-   - **`demo`** — Root launcher that spawns the chosen topology (6 local `super-node`s + `flight-bridge`, or `--external-xt` for 3 remote Pis + 3 local Ft `super-node`s + `flight-bridge`) and tears everything down cleanly on `Ctrl+C`.
+   - **`super-node`** — One per cluster node (6 locally, or 3 on the Pis + 3 on `mac2`). Supervises its Rust `xt-node` or `ft-node`, proxies peer RPC frames over TCP or COBS-framed UART, caches latest UDP IMU and RF/GCS commands for embedded-style polling (`POLL_REQ`/`POLL_RES`), forwards pushed events over UDP, and runs the per-node **fault switchboard**.
+   - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (~200 lines, zero child processes). Reads X-Plane `RREF` telemetry, fans out 3 independent IMU streams (supporting `corrupt_imu` injection), applies Xt `Control` outputs directly to X-Plane `DREF` (with 500 ms fail-safe stick centering), and mirrors telemetry and Xt events to `demo`.
+   - **`demo`** — Root show director. Spawns the chosen topology (local Xt/Ft `super-node`s + `flight-bridge`, skipping local Xt in `--external-xt` mode and skipping `flight-bridge` in `--no-xplane` smoke tests), runs the simulated 1-radio multi-drop RF bus, Ft-driven airshow scheduler, 9-fault Chaos Director, live console status, and (Milestone 4) the OBS HUD server.
 
 ---
 
@@ -35,7 +35,8 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 | Rust node <-> local Zig `super-node` | Localhost TCP (`--super-addr`) | `[u32 BE len][u8 tag][payload]` (`PEER_SEND`, `PEER_RECV`, `POLL_REQ`, `POLL_RES`, `EVENT_PUSH`, `WORKER_PIDS`) |
 | `super-node` <-> `super-node` (mac2 local) | TCP | `[u32 BE len][from_len][from_id][cluster_frame]` |
 | `super-node` <-> `super-node` (3× Pi Zero 2 W) | UART (`/dev/ttySC0`, `/dev/ttySC1`) | **COBS** + `0x00` delimiter (raw 8N1, up to 921600 baud) |
-| `flight-bridge` <-> `super-node`s | UDP (localhost or LAN/WiFi) | JSON (IMU frames, RF commands, Ft commands, Chaos commands, pushed events) |
+| `flight-bridge` <-> `super-node`s (Xt) | UDP (localhost or LAN/WiFi) | JSON (3× IMU fan-out, direct `Control` hot path) |
+| `demo` <-> `super-node`s / `flight-bridge` | UDP (localhost or LAN/WiFi) | JSON (RF commands, Ft SQLite commands, Chaos switchboard, mirrored events/telemetry) |
 | `flight-bridge` <-> X-Plane 12 | Localhost UDP (`127.0.0.1:49000`) | X-Plane native `RREF` (subscribe/telemetry) & `DREF` (yoke/throttle/override) |
 
 ---
@@ -48,15 +49,15 @@ demo/
   sync-mac2.sh            # Syncs step.wasm + Rust & Zig binaries to mac2
   wasi/                   # WASI SDK fetch script (toolchain gitignored)
   autopilot/              # Pure C11 WASM autopilot (step.c -> target/step.wasm)
-  cluster/                # Rust consensus engines (xt-node, ft-node)
-  super/                  # Zig orchestration (demo, super-node, flight-bridge)
+  cluster/                # Rust consensus engines (xt-node, ft-node) + autopilot.rs ABI/tests
+  super/                  # Zig orchestration (demo director, super-node, minimal flight-bridge)
 ```
 
 ---
 
 ## 9-Fault Chaos Director
 
-All faults are triggered by `flight-bridge` over UDP (either directly on the IMU/RF streams or via each target `super-node`'s fault switchboard), so the exact same choreography runs locally on `mac2` and across remote Raspberry Pis:
+All faults are triggered by `demo` over UDP (`corrupt_imu` via `flight-bridge`, RF blackout in `demo`, and node/worker/link faults via each target `super-node`'s switchboard), so the exact same choreography runs locally on `mac2` and across remote Raspberry Pis:
 
 1. **Corrupt IMU** — Injects a `+90°` roll spike on 1 Xt node for 4 s; rejected by triplex median voting.
 2. **Cosmic Ray Bit-Flip** — `super-node` sends `SIGUSR1` to Xt follower's `apply` worker, flipping live WASM RAM and roll output; caught by MonsterXt sync hash and repaired.
@@ -107,4 +108,4 @@ ssh mac2 "cd ~/dev/nitro/monsterxt && ./demo/super/zig-out/bin/demo --aircraft f
 - **Milestone 1 (Done):** C11 WASM autopilot + X-Plane 12 UDP bridge + Cessna 172 & F-14 aerobatics (`ORBIT`, `ROLL`, `BARREL`, `LOOP`).
 - **Milestone 2 (Done):** Live 3-node MonsterXt (4-proc) + 3-node MonsterFt (5-proc SQLite) clusters wrapped in Zig `super-node`, `flight-bridge`, and `demo` launcher with COBS UART framing and 9-fault Chaos Director.
 - **Milestone 3 (Next — Hardware):** Deploy `super-node` + `xt-node` onto 3× Raspberry Pi Zero 2 W with SC16IS752 dual-UART boards (`dtoverlay=sc16is752-spi1`), COBS UART mesh (`/dev/ttySC0`, `/dev/ttySC1`), and optional GPIO status LEDs.
-- **Milestone 4 (Next — Stream HUD):** Add an HTTP + SSE/WebSocket server to `flight-bridge` serving a transparent, glassmorphic HTML/CSS HUD overlay for OBS Browser Source streaming to YouTube Live.
+- **Milestone 4 (Next — Stream HUD):** Add an HTTP + SSE/WebSocket server to `demo` serving a transparent, glassmorphic HTML/CSS HUD overlay for OBS Browser Source streaming to YouTube Live.
