@@ -58,14 +58,18 @@ fn nodeIndex(id: []const u8) usize {
     return 2;
 }
 
-fn pickFollower(leader: ?[]const u8) []const u8 {
+fn pickFollower(leader: ?[]const u8, turn: usize) []const u8 {
+    var followers: [3][]const u8 = undefined;
+    var count: usize = 0;
     for (NODE_IDS) |id| {
         if (leader) |l| {
             if (std.mem.eql(u8, l, id)) continue;
         }
-        return id;
+        followers[count] = id;
+        count += 1;
     }
-    return "2";
+    if (count == 0) return "2";
+    return followers[turn % count];
 }
 
 const Config = struct {
@@ -755,6 +759,7 @@ pub fn main(init: std.process.Init) !void {
 
     var next_chaos_ms: ?u64 = null;
     var chaos_step: usize = 0;
+    var ft_chaos_turn: usize = 0;
     var corrupt_imu_node: ?[]const u8 = null;
     var corrupt_imu_until_ms: u64 = 0;
     var chaos_busy_until_ms: u64 = 0;
@@ -1208,7 +1213,7 @@ pub fn main(init: std.process.Init) !void {
                 next_chaos_ms = t + 14_000;
 
                 const leader_opt: ?[]const u8 = if (xt_leader.isEmpty()) null else xt_leader.slice();
-                const xt_f = pickFollower(leader_opt);
+                const xt_f = pickFollower(leader_opt, chaos_step);
                 const xt_f_addr = cfg.xt_addrs[nodeIndex(xt_f)];
 
                 switch (fault) {
@@ -1281,7 +1286,8 @@ pub fn main(init: std.process.Init) !void {
                     },
                     7 => {
                         const ft_l_opt: ?[]const u8 = if (ft_leader.isEmpty()) null else ft_leader.slice();
-                        const ft_f = pickFollower(ft_l_opt);
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
                         logCallout("[CHAOS] >>> KILLING Ft GROUND CONTROL node {s} (SQLite 2/3, 4s restart via super-node!) <<<", .{ft_f});
                         ft_node_notes[nodeIndex(ft_f)].set("restart", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Pull Ft Node ft-{s}", .{ft_f}) catch "CHAOS: Kill Ft";
