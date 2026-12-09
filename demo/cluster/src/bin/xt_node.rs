@@ -48,6 +48,30 @@ use tokio::{
 
 const NODES: [&str; 3] = ["1", "2", "3"];
 
+// TDMA schedule on MonsterXt's synchronized RunClock (gate.now()):
+//   - All 3 nodes poll their IMU/RF peripherals together at phase 0 ms (mod 33 ms).
+//   - The leader drains Gate::samples() at phase +12 ms so followers' samples arrive first.
+const TDMA_PERIOD_NS: u64 = 33_000_000;
+const TDMA_POLL_PHASE_NS: u64 = 0;
+const TDMA_FLIGHT_PHASE_NS: u64 = 12_000_000;
+const IMU_FRESHNESS_WINDOW: Duration = Duration::from_millis(100);
+
+fn next_tdma_delay(gate: Option<&Gate>, period_ns: u64, phase_ns: u64) -> Duration {
+    if let Some(Ok(Some(now_ns))) = gate.map(Gate::now) {
+        let rem = now_ns % period_ns;
+        let mut wait_ns = if rem < phase_ns {
+            phase_ns - rem
+        } else {
+            period_ns - rem + phase_ns
+        };
+        if wait_ns < 2_000_000 {
+            wait_ns += period_ns;
+        }
+        return Duration::from_nanos(wait_ns);
+    }
+    Duration::from_nanos(period_ns)
+}
+
 static CORRUPT_NEXT: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_sigusr1(_sig: libc::c_int) {
@@ -913,9 +937,13 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     continue;
                 };
                 match msg {
-                    SimToNode::Imu { dt_s, sample, .. } => {
+                    SimToNode::Imu {
+                        tick,
+                        dt_s,
+                        sample,
+                    } => {
                         if let Some(gate) = rx_gate.borrow().as_ref() {
-                            let wire = encode_imu_sample(dt_s, &sample);
+                            let wire = encode_imu_sample(tick, dt_s, &sample);
                             let _ = gate.sample(Bytes::copy_from_slice(&wire));
                         }
                     }
@@ -960,17 +988,19 @@ async fn run_parent(args: &[String]) -> Result<()> {
         })
     });
 
-    // Mode B (Super-node polling): fixed-rate embedded-style peripheral polling (IMU + RF FIFO).
-    // Every node (leader AND followers) feeds both IMU and RF commands into gate.sample(),
-    // so the leader can borrow a follower's radio link if its own RF link is down.
+    // Mode B (Super-node polling): TDMA phase-aligned peripheral polling via Gate::now().
+    // All 3 nodes wake together at phase 0 ms (mod 33 ms) so their IMU samples land in the
+    // same leader drain window. Every node also forwards RF commands via gate.sample().
     let poll_task = super_link_opt.map(|link| {
         let p_gate = active_gate.clone();
         tokio::task::spawn_local(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(33));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_tick: u64 = 0;
             loop {
-                ticker.tick().await;
+                let delay = {
+                    let g = p_gate.borrow();
+                    next_tdma_delay(g.as_ref(), TDMA_PERIOD_NS, TDMA_POLL_PHASE_NS)
+                };
+                tokio::time::sleep(delay).await;
                 let Ok(reply) = link.poll::<PollXtReply>().await else {
                     break;
                 };
@@ -993,7 +1023,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 {
                     last_tick = imu.tick;
                     if let Some(gate) = p_gate.borrow().as_ref() {
-                        let wire = encode_imu_sample(imu.dt_s, &imu.sample);
+                        let wire = encode_imu_sample(imu.tick, imu.dt_s, &imu.sample);
                         let _ = gate.sample(Bytes::copy_from_slice(&wire));
                     }
                 }
@@ -1001,21 +1031,28 @@ async fn run_parent(args: &[String]) -> Result<()> {
         })
     });
 
-    // Leader flight loop: drains Gate::samples() (IMU + follower/leader RF commands)
-    // and submits batches to step.c so both IMU voting and RF voting happen under MonsterXt SYNC.
+    // Leader flight loop: wakes at phase +12 ms (mod 33 ms) on Gate::now() so followers'
+    // phase-0 IMU samples have arrived, drains Gate::samples(), and submits batches to step.c.
     // Verified Control outputs are emitted by EVERY node (leader + followers) in EventKind::Sync.
     let loop_gate = active_gate.clone();
     let loop_tick_meta = last_append_meta.clone();
     let loop_sink = sink.clone();
     let loop_id = id.clone();
     let flight_task = tokio::task::spawn_local(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(33));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_append_run: Option<String> = None;
         let mut last_append_seq: u64 = 0;
+        let mut last_stepped_tick: u64 = 0;
+        let mut fresh_imu: BTreeMap<
+            String,
+            (Instant, u64, f32, monsterxt_demo_cluster::autopilot::ImuSample),
+        > = BTreeMap::new();
 
         loop {
-            ticker.tick().await;
+            let delay = {
+                let g = loop_gate.borrow();
+                next_tdma_delay(g.as_ref(), TDMA_PERIOD_NS, TDMA_FLIGHT_PHASE_NS)
+            };
+            tokio::time::sleep(delay).await;
             let Some(gate) = loop_gate.borrow().clone() else {
                 continue;
             };
@@ -1030,6 +1067,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
             if last_append_run.as_deref() != Some(active_run.as_str()) {
                 last_append_run = Some(active_run.clone());
                 last_append_seq = 0;
+                last_stepped_tick = 0;
+                fresh_imu.clear();
             }
 
             let Ok(Some((_sample_run, entries))) = gate.samples() else {
@@ -1039,14 +1078,14 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 continue;
             }
 
-            let mut latest_by_node: BTreeMap<String, (f32, monsterxt_demo_cluster::autopilot::ImuSample)> =
-                BTreeMap::new();
+            let now = Instant::now();
             let mut rf_batches: BTreeMap<u64, BTreeMap<String, [u8; COMMAND_INPUT_SIZE]>> =
                 BTreeMap::new();
+            let mut newest_tick: u64 = 0;
             let mut dt_s = 0.033f32;
             for (from, _ts_ns, data) in entries {
                 match decode_sample_wire(&data) {
-                    Some(SamplePayload::Imu(dt, sample)) => {
+                    Some(SamplePayload::Imu(tick, dt, sample)) => {
                         if sample.crc32 != imu_sample_crc32(&sample) {
                             loop_sink.emit(&NodeToSim::Fault {
                                 from: loop_id.clone(),
@@ -1055,8 +1094,11 @@ async fn run_parent(args: &[String]) -> Result<()> {
                             });
                             continue;
                         }
-                        dt_s = dt;
-                        latest_by_node.insert(from, (dt, sample));
+                        if tick >= newest_tick {
+                            newest_tick = tick;
+                            dt_s = dt;
+                        }
+                        fresh_imu.insert(from, (now, tick, dt, sample));
                     }
                     Some(SamplePayload::RfCmd(cmd)) => {
                         if !verify_command_crc(&cmd) {
@@ -1090,13 +1132,22 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 }
             }
 
-            if latest_by_node.is_empty() {
+            fresh_imu.retain(|_, (at, _, _, _)| now.duration_since(*at) <= IMU_FRESHNESS_WINDOW);
+            if newest_tick == 0 || fresh_imu.is_empty() {
                 continue;
             }
-            let samples: Vec<_> = latest_by_node
-                .into_values()
+            if newest_tick < last_stepped_tick {
+                last_stepped_tick = 0;
+            }
+            if newest_tick <= last_stepped_tick {
+                continue;
+            }
+            last_stepped_tick = newest_tick;
+
+            let samples: Vec<_> = fresh_imu
+                .values()
                 .take(3)
-                .map(|(_, s)| s)
+                .map(|(_, _, _, s)| *s)
                 .collect();
             let sample_count = samples.len() as u32;
             let input = encode_sensor_input(dt_s, &samples);

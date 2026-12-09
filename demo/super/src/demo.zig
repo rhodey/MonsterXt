@@ -551,7 +551,6 @@ pub fn main(init: std.process.Init) !void {
     var ft_follower_count: usize = 0;
     var ft_missions: i64 = 0;
     var ft_db_rows: i64 = 0;
-    var ft_faults: i64 = 0;
     var ft_maneuver_inflight_ms: ?u64 = null;
 
     var rf_up = true;
@@ -673,7 +672,6 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
                 ft_missions = m.missions;
                 ft_db_rows = m.black_box_rows;
-                ft_faults = m.faults;
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 std.debug.print("[FT-GCS] FAULT ft-{s} kind={s}: {s}\n", .{ from, m.kind orelse "?", m.detail orelse "" });
             }
@@ -846,10 +844,10 @@ pub fn main(init: std.process.Init) !void {
             if (t - last_print_ms >= 1000) {
                 last_print_ms = t;
                 std.debug.print(
-                    "PAUSED | XT[leader={s}] FT[leader={s}] | press 'p' in X-Plane to fly\n",
+                    "PAUSED | FT[leader={s}] XT[leader={s}] | press 'p' in X-Plane to fly\n",
                     .{
-                        if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "electing..." else ft_leader.slice(),
+                        if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
                     },
                 );
             }
@@ -1005,21 +1003,20 @@ pub fn main(init: std.process.Init) !void {
         // 9. Compact 1-line console status every 500ms.
         if (t - last_print_ms >= 500) {
             last_print_ms = t;
-            const rf_tag: []const u8 = if (rf_up) "UP" else "BLACKOUT";
+            const rf_tag: []const u8 = if (rf_up) "UP" else "DOWN";
             if (last_control) |out| {
                 std.debug.print(
-                    "XT[L={s} #{d} {d:.2}ms imu={d}/3 vote={d}/3] FT[L={s} m={d} db={d} f={d}] RF={s} | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
+                    "FT[L={s} bb={d} m={d}] RF={s} | XT[L={s} :{d} {d:.2}ms imu={d}/3 out={d}/3] | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
                     .{
+                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
+                        ft_db_rows,
+                        ft_missions,
+                        rf_tag,
                         if (xt_leader.isEmpty()) last_control_from.slice() else xt_leader.slice(),
                         last_control_seq,
                         @as(f64, @floatFromInt(last_control_lat_us)) / 1000.0,
                         last_control_samples,
                         actuator_voters,
-                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
-                        ft_missions,
-                        ft_db_rows,
-                        ft_faults,
-                        rf_tag,
                         modeName(out.mode),
                         phaseName(out.phase),
                         sim.alt_ft,
@@ -1033,7 +1030,7 @@ pub fn main(init: std.process.Init) !void {
                 );
             } else {
                 std.debug.print(
-                    "XT[electing...] FT[L={s}] RF={s} | alt={d:.0}ft ias={d:.0}kt | applied={d}\n",
+                    "FT[L={s}] RF={s} | XT[electing...] | alt={d:.0}ft ias={d:.0}kt | applied={d}\n",
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
                         rf_tag,

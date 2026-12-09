@@ -1,29 +1,30 @@
 use crate::autopilot::{COMMAND_INPUT_SIZE, ControlOutput, ImuSample};
 use serde::{Deserialize, Serialize};
 
-pub const IMU_SAMPLE_WIRE_SIZE: usize = 44; // dt_s (4B) + 9*f32 (36B) + crc32 (4B)
+pub const IMU_SAMPLE_WIRE_SIZE: usize = 52; // tick (8B) + dt_s (4B) + 9*f32 (36B) + crc32 (4B)
 pub const SAMPLE_TAG_IMU: u8 = 1;
 pub const SAMPLE_TAG_RF_CMD: u8 = 2;
 
 pub enum SamplePayload {
-    Imu(f32, ImuSample),
+    Imu(u64, f32, ImuSample),
     RfCmd([u8; COMMAND_INPUT_SIZE]),
 }
 
-pub fn encode_imu_sample(dt_s: f32, s: &ImuSample) -> [u8; 1 + IMU_SAMPLE_WIRE_SIZE] {
+pub fn encode_imu_sample(tick: u64, dt_s: f32, s: &ImuSample) -> [u8; 1 + IMU_SAMPLE_WIRE_SIZE] {
     let mut buf = [0u8; 1 + IMU_SAMPLE_WIRE_SIZE];
     buf[0] = SAMPLE_TAG_IMU;
-    buf[1..5].copy_from_slice(&dt_s.to_le_bytes());
-    buf[5..9].copy_from_slice(&s.roll_deg.to_le_bytes());
-    buf[9..13].copy_from_slice(&s.pitch_deg.to_le_bytes());
-    buf[13..17].copy_from_slice(&s.heading_deg.to_le_bytes());
-    buf[17..21].copy_from_slice(&s.roll_rate_dps.to_le_bytes());
-    buf[21..25].copy_from_slice(&s.pitch_rate_dps.to_le_bytes());
-    buf[25..29].copy_from_slice(&s.yaw_rate_dps.to_le_bytes());
-    buf[29..33].copy_from_slice(&s.ias_kt.to_le_bytes());
-    buf[33..37].copy_from_slice(&s.alt_ft.to_le_bytes());
-    buf[37..41].copy_from_slice(&s.vsi_fpm.to_le_bytes());
-    buf[41..45].copy_from_slice(&s.crc32.to_le_bytes());
+    buf[1..9].copy_from_slice(&tick.to_le_bytes());
+    buf[9..13].copy_from_slice(&dt_s.to_le_bytes());
+    buf[13..17].copy_from_slice(&s.roll_deg.to_le_bytes());
+    buf[17..21].copy_from_slice(&s.pitch_deg.to_le_bytes());
+    buf[21..25].copy_from_slice(&s.heading_deg.to_le_bytes());
+    buf[25..29].copy_from_slice(&s.roll_rate_dps.to_le_bytes());
+    buf[29..33].copy_from_slice(&s.pitch_rate_dps.to_le_bytes());
+    buf[33..37].copy_from_slice(&s.yaw_rate_dps.to_le_bytes());
+    buf[37..41].copy_from_slice(&s.ias_kt.to_le_bytes());
+    buf[41..45].copy_from_slice(&s.alt_ft.to_le_bytes());
+    buf[45..49].copy_from_slice(&s.vsi_fpm.to_le_bytes());
+    buf[49..53].copy_from_slice(&s.crc32.to_le_bytes());
     buf
 }
 
@@ -38,20 +39,22 @@ pub fn decode_sample_wire(buf: &[u8]) -> Option<SamplePayload> {
     match buf.first().copied()? {
         SAMPLE_TAG_IMU if buf.len() == 1 + IMU_SAMPLE_WIRE_SIZE => {
             let b = &buf[1..];
+            let tick = u64::from_le_bytes(b[0..8].try_into().unwrap());
             let f = |off: usize| f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-            let crc = u32::from_le_bytes(b[40..44].try_into().unwrap());
+            let crc = u32::from_le_bytes(b[48..52].try_into().unwrap());
             Some(SamplePayload::Imu(
-                f(0),
+                tick,
+                f(8),
                 ImuSample {
-                    roll_deg: f(4),
-                    pitch_deg: f(8),
-                    heading_deg: f(12),
-                    roll_rate_dps: f(16),
-                    pitch_rate_dps: f(20),
-                    yaw_rate_dps: f(24),
-                    ias_kt: f(28),
-                    alt_ft: f(32),
-                    vsi_fpm: f(36),
+                    roll_deg: f(12),
+                    pitch_deg: f(16),
+                    heading_deg: f(20),
+                    roll_rate_dps: f(24),
+                    pitch_rate_dps: f(28),
+                    yaw_rate_dps: f(32),
+                    ias_kt: f(36),
+                    alt_ft: f(40),
+                    vsi_fpm: f(44),
                     crc32: crc,
                 },
             ))
