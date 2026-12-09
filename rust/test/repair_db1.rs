@@ -15,6 +15,7 @@ fn donor() -> Result<ProtocolStore> {
     for _ in 0..12 {
         store.log.append(
             &monsterxt::log::LogEntry {
+                term: 1,
                 entry: vec![5; 5000],
             },
             None,
@@ -27,6 +28,7 @@ fn donor() -> Result<ProtocolStore> {
     .encode()?;
     let seq = store.log.append(
         &monsterxt::log::LogEntry {
+            term: 1,
             entry: entry.clone(),
         },
         None,
@@ -48,6 +50,7 @@ fn private_snapshot_survives_live_append_pruning_and_closure() -> Result<()> {
     assert_eq!(reader.pin(&store, &run(), seq)?, info);
     store.log.append(
         &monsterxt::log::LogEntry {
+            term: 1,
             entry: vec![9; 100],
         },
         None,

@@ -16,7 +16,11 @@ class RepairTarget {
   }
 
   start(leader, message) {
-    if (this.active !== null) { return }
+    if (this.active !== null) {
+      if (this.active.leader === leader && this.active.run === message.run) { return }
+      if (this.active.phase === PHASE_INSTALL || this.active.phase === PHASE_CONFIRM) { return }
+      this.close()
+    }
     const engine = this.engine
     if (this.completed?.leader === leader && this.completed.run === message.run) {
       engine.send(leader, {

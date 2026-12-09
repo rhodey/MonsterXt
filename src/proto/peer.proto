@@ -36,10 +36,19 @@ message Peer {
   }
 }
 
-message VoteRequest { optional int64 term = 1; }
+message VoteRequest {
+  optional int64 term = 1;
+  optional sint64 term_p = 2;
+  optional sint64 seq_p = 3;
+}
 message Vote {
   optional int64 term = 1;
   optional bool vote_granted = 2;
+}
+
+message AppendEntry {
+  optional int64 term = 1;
+  bytes entry = 2;
 }
 
 message Append {
@@ -50,7 +59,8 @@ message Append {
   optional bool established = 5;
   // Heartbeats carry repl_cancelled. Data appends carry encoded log entries.
   optional bool repl_cancelled = 6;
-  repeated bytes data = 7;
+  repeated AppendEntry data = 7;
+  optional sint64 term_p = 8;
 }
 // A one-way commit position for a follower already serving this run.
 message Commit {

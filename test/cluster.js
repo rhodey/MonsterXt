@@ -210,7 +210,7 @@ test('old-startup heartbeat cannot affect a restarted member', async (t) => {
   } finally { await c.close() }
 })
 
-test('leader loss requires old-run followers to restart before a fresh election', async (t) => {
+test('leader loss elects a surviving follower and continues the same run, while a fresh quorum starts a new run', async (t) => {
   const c = cluster({ opts: { electionTimeout: 350 } })
   try {
     await admitted(c)
@@ -220,10 +220,13 @@ test('leader loss requires old-run followers to restart before a fresh election'
     c.blocked.add(oldLeader.id)
     await c.stopNode(oldLeader.id)
     const survivors = c.ids.filter(id => id !== oldLeader.id)
-    await until(() => survivors.every(id => !c.nodes.get(id).gate.isOpen), 'old-run followers stop')
-    for (const id of survivors) {
-      t.equal(c.nodes.get(id).procA.engine.run, oldRun, 'old startup never starts another run')
-    }
+    const failoverLeader = await until(() => c.leader([oldLeader.id]), 'surviving leader elected')
+    t.equal(failoverLeader.run, oldRun, 'surviving leader keeps the active run')
+    const [sameRun, , continuedValue] = await failoverLeader.append(input(3))
+    t.equal(sameRun, oldRun, 'subsequent commands stay on the same run')
+    t.equal(continuedValue.readUInt32LE(), 23, 'WASM RAM survives leader failover')
+
+    // Restarting both survivors fresh forms a fresh quorum and begins a brand-new run at seq 1.
     await Promise.all(survivors.map(id => c.restart(id)))
     const newLeader = await until(() => c.leader([oldLeader.id]), 'replacement readiness')
     const newId = newLeader.id
@@ -384,7 +387,7 @@ test('boot initialization supplies sequence-zero RAM without another Apply reque
   t.end()
 })
 
-test('leader loss while a follower Apply is executing cannot start another local run', async t => {
+test('leader loss while a follower Apply is executing finishes Apply and continues the same run', async t => {
   let slow
   let started = false
   let release
@@ -392,7 +395,7 @@ test('leader loss while a follower Apply is executing cannot start another local
   const c = cluster({ createGuest(id) {
     const guest = counterGuest()
     return { ...guest, async step(bytes, seq, idx) {
-      if (id === slow) { started = true; await waiting }
+      if (id === slow && !started) { started = true; await waiting }
       return guest.step(bytes, seq, idx)
     } }
   } })
@@ -401,18 +404,19 @@ test('leader loss while a follower Apply is executing cannot start another local
     const leader = c.leader()
     slow = c.ids.find(id => id !== leader.id)
     const node = c.nodes.get(slow)
-    const term = node.procA.engine.term
     const run = node.procA.engine.run
     await leader.append(input(5))
     await until(() => started, 'slow follower execution started')
     c.blocked.add(leader.id)
     await c.stopNode(leader.id)
-    await until(() => !node.gate.isOpen, 'slow follower stops before campaigning')
-    t.equal(node.procA.engine.term, term)
-    t.equal(node.procA.engine.run, run)
-    t.ok(c.errors.some(item => item.id === slow && item.error.code === Err.NOT_LEADER))
+    const nextLeader = await until(() => c.leader([leader.id]), 'surviving leader elected while Apply busy')
+    t.equal(nextLeader.run, run, 'surviving leader keeps the same run')
+    release()
+    const [nextRun, , nextValue] = await nextLeader.append(input(7))
+    t.equal(nextRun, run)
+    t.equal(nextValue.readUInt32LE(), 12, 'cluster continues from the completed Apply RAM')
     t.notOk(c.errors.some(item => item.id === slow && item.error.code === Err.MONSTER_ILLEGAL),
-      'outstanding Apply never collides with a new run setup')
+      'outstanding Apply never collides with failover')
   } finally { release(); await c.close() }
   t.end()
 })

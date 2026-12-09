@@ -374,7 +374,9 @@ class MonsterEngine extends RaftEngine {
     if (this.state !== LEADER || (this.leaderCommand && this.leaderCommand.term !== this.term)) {
       const err = failure('node not leader', Err.NOT_LEADER)
       this.executor.cancel(this.reportTimer)
+      this.executor.cancel(this.decisionTimer)
       this.reportTimer = null
+      this.decisionTimer = null
       this.reply(this.leaderCommand?.request, err)
       this.leaderCommand = null
       for (const request of this.commands.splice(0)) {
@@ -410,7 +412,7 @@ class MonsterEngine extends RaftEngine {
       }
       return
     }
-    if (this.appliedSeq < this.commitSeq || this.pendingApply) {
+    if (this.commitTerm !== this.term || this.appliedSeq < this.commitSeq || this.pendingApply) {
       return
     }
     if (this.repairState !== Err.REPAIR_NONE) {

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import test from 'tape'
 import * as wirePeer from '../src/wire-peer.js'
 
-const bigints = new Set(['cid', 'term', 'seq', 'cmdSeq', 'seqP', 'commitSeq', 'logSeq'])
+const bigints = new Set(['cid', 'term', 'termP', 'seq', 'cmdSeq', 'seqP', 'commitSeq', 'logSeq'])
 const large = Buffer.alloc(32 * 1024, 0x5a)
 const digest = Buffer.alloc(16, 0xee)
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/peer-rpcs.json', import.meta.url), 'utf8'),

@@ -173,7 +173,7 @@ class MonsterApply extends EventEmitter {
       if (this._snapshot?.run === run && this._snapshot.seq === seq) { this._snapshot = null }
       this._ack(message)
     } else if (message.type === 'repair_ram_stage') {
-      if (this._staging === null) {
+      if (this._staging === null || (message.offset === 0 && (this._staging.run !== run || this._staging.seq !== seq))) {
         this._staging = { run, seq, checkpointDigest: message.checkpointDigest,
           image: Buffer.alloc(message.size), offset: 0 }
       }

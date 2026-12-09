@@ -45,7 +45,7 @@ no findings
 
 ## `pumpLeader`
 
-Schedules a repair boundary after outstanding command agreement.
+Schedules a repair boundary after the current term has committed and outstanding command agreement settles.
 
 ### findings
 
@@ -53,7 +53,7 @@ no findings
 
 ## `applyControl`
 
-Applies a repair marker and starts the corresponding checkpoint capture or report.
+Applies a repair marker and starts the corresponding checkpoint capture or report. On a leader that inherited an uncommitted `repair_begin` from a dead leader on the same run, treats the orphaned marker as a no-op.
 
 ### findings
 

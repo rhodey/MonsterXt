@@ -227,6 +227,7 @@ fn reporting_follower() -> (Protocol, Rpc) {
             cid: 1,
             term: 1,
             seq_p: 0,
+            term_p: 0,
             commit_seq: 0,
             repair_required: false,
             established: false,
@@ -238,11 +239,13 @@ fn reporting_follower() -> (Protocol, Rpc) {
         cid: 2,
         term: 1,
         seq_p: 0,
+        term_p: 0,
         commit_seq: 1,
         repair_required: false,
         established: true,
         repl_cancelled: None,
         data: Some(vec![LogEntry {
+            term: 1,
             entry: Entry::RepairBegin {
                 target: "b".into(),
                 repair_nonce: run_id("b"),
@@ -288,6 +291,7 @@ fn next_applied_command_invalidates_pending_report_retry() {
     let (mut p, _) = reporting_follower();
     p.at(90);
     let data = LogEntry {
+        term: 1,
         entry: Entry::Cmd {
             items: vec![Bytes::new()],
             match_index: vec![1, 1, 1],
@@ -301,6 +305,7 @@ fn next_applied_command_invalidates_pending_report_retry() {
             cid: 3,
             term: 1,
             seq_p: 1,
+            term_p: 1,
             commit_seq: 2,
             repair_required: false,
             established: true,

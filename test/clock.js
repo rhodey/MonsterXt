@@ -355,19 +355,30 @@ test('cluster end-to-end: synced run clock, Gate-only bypass of ProcA/B, samplin
     t.equal(localClusterFrames.length, 0, 'clock and sample frames never entered ProcA or ProcB')
     t.equal(c.errors.length, 0, 'no errors')
 
-    // Stop the old leader; survivors fence on leadership loss, then restart into a fresh run.
+    // Stop the old leader; survivors elect a new leader on the SAME run and carry the clock forward monotonically!
     const oldRun = leader.run
+    const prevLeaderNow = leader.now()
     const survivors = c.ids.filter((id) => id !== leader.id)
+    const prevFollowerNow = new Map(survivors.map((id) => [id, c.nodes.get(id).gate.now()]))
     c.blocked.add(leader.id)
     await c.stopNode(leader.id)
-    await until(() => survivors.every((id) => !c.nodes.get(id).gate.isOpen), 'old-run followers stop')
-    for (const id of survivors) {
-      t.equal(c.nodes.get(id).gate.now(), null, `stopped follower ${id} now() returns null`)
-    }
+    const failoverLeader = await until(() => c.leader([leader.id]), 'failover leader elected')
+    const failoverFollower = c.nodes.get(survivors.find((id) => id !== failoverLeader.id)).gate
+    t.equal(failoverLeader.run, oldRun, 'failover leader keeps the same run')
+    t.ok(failoverLeader.now() >= prevFollowerNow.get(failoverLeader.id),
+      'promoted leader clock continues monotonically without resetting to zero')
+    t.ok(failoverLeader.now() + 50_000_000n >= prevLeaderNow,
+      'promoted leader clock stays near the old leader timeline')
+    await until(() => failoverFollower.leader === failoverLeader.id && failoverFollower.now() !== null,
+      'surviving follower follows new leader on same run')
+    t.ok(failoverFollower.now() >= prevFollowerNow.get(failoverFollower.id),
+      'surviving follower clock continues monotonically across leader switch')
+
+    // Restarting BOTH survivors fresh (run = null) starts a brand-new run and re-anchors clock near zero.
     await Promise.all(survivors.map((id) => c.restart(id)))
     const nextLeader = await until(() => c.leader([leader.id]), 'new leader elected')
     const nextFollower = c.nodes.get(survivors.find((id) => id !== nextLeader.id)).gate
-    t.notEqual(nextLeader.run, oldRun, 'new leader started a fresh run')
+    t.notEqual(nextLeader.run, oldRun, 'fresh quorum started a new run')
     t.ok(nextLeader.now() !== null && nextLeader.now() < 2_000_000_000n, 'new run clock re-anchored near zero')
     await until(() => nextFollower.run === nextLeader.run && nextFollower.now() !== null, 'follower synced to new run')
     t.deepEqual(nextLeader.samples(), [nextLeader.run, []], 'new leader starts with empty sample buffer')

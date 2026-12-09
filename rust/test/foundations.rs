@@ -284,7 +284,7 @@ fn executor_failed_input_skips_completion_and_clears_runnable_work() -> Result<(
 }
 
 #[test]
-fn log_is_private_exclusive_and_has_no_entry_terms() -> Result<()> {
+fn log_is_private_exclusive_and_tracks_entry_terms() -> Result<()> {
     use monsterxt::log::{LogEntry, SqliteLog};
     let mut a = SqliteLog::new(2)?;
     let mut b = SqliteLog::new(2)?;
@@ -294,33 +294,57 @@ fn log_is_private_exclusive_and_has_no_entry_terms() -> Result<()> {
         .db()?
         .pragma_query_value(None, "locking_mode", |r| r.get(0))?;
     assert_eq!(mode, "exclusive");
-    assert_eq!(a.append(&LogEntry { entry: vec![] }, None)?, 0);
+    assert_eq!(a.term, -1);
+    assert_eq!(
+        a.append(
+            &LogEntry {
+                term: 0,
+                entry: vec![]
+            },
+            None
+        )?,
+        0
+    );
+    assert_eq!(a.term, 0);
     assert_eq!(b.seq, -1);
+    assert_eq!(b.term, -1);
     assert_eq!(a.head, Some(vec![]));
     assert_eq!(
-        a.append_batch(&[LogEntry { entry: vec![1] }], None)
-            .unwrap_err()
-            .code,
+        a.append_batch(
+            &[LogEntry {
+                term: 1,
+                entry: vec![1]
+            }],
+            None
+        )
+        .unwrap_err()
+        .code,
         Some(Code::RaftIllegal)
     );
     a.db()?.execute_batch("BEGIN")?;
     a.append_batch(
         &(1..7)
-            .map(|n| LogEntry { entry: vec![n] })
+            .map(|n| LogEntry {
+                term: n as i64,
+                entry: vec![n],
+            })
             .collect::<Vec<_>>(),
         None,
     )?;
     a.db()?.execute_batch("COMMIT")?;
+    assert_eq!(a.term, 6);
     assert_eq!(a.iter(0)?.collect::<Result<Vec<_>>>()?.len(), 7);
     assert_eq!(a.sizes(0, 3)?, [0, 1, 1]);
     a.db()?.execute("DELETE FROM raft_log WHERE seq=2", [])?;
     assert_eq!(a.range(1, 4, 4).unwrap_err().code, Some(Code::LogCorrupt));
     a.trim(1)?;
     assert_eq!(a.seq, 1);
+    assert_eq!(a.term, 1);
     a.election(3, Some("B".into()))?;
     a.close()?;
     a.open(|_| Ok(()))?;
     assert_eq!(a.seq, -1);
+    assert_eq!(a.term, -1);
     assert_eq!(a.election.term, 0);
     Ok(())
 }
@@ -330,11 +354,20 @@ fn log_overflow_and_missing_trailing_range_are_bounded() -> Result<()> {
     let mut log = SqliteLog::new(2)?;
     log.open(|_| Ok(()))?;
     log.db()?.execute(
-        "INSERT INTO raft_log(seq,entry) VALUES(?,x'01')",
+        "INSERT INTO raft_log(seq,term,entry) VALUES(?,1,x'01')",
         [i64::MAX],
     )?;
     log.read_head()?;
-    assert!(log.append(&LogEntry { entry: vec![] }, None).is_err());
+    assert!(
+        log.append(
+            &LogEntry {
+                term: 1,
+                entry: vec![]
+            },
+            None
+        )
+        .is_err()
+    );
     assert_eq!(log.iter(i64::MAX)?.collect::<Result<Vec<_>>>()?.len(), 1);
     assert_eq!(
         log.iter(0)?.next().unwrap().unwrap_err().code,

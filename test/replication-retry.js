@@ -169,11 +169,12 @@ test('retransmission cannot extend commitment past appendTimeout despite healthy
     t.equal(leader.engine.followers.length, 2, 'both followers continue acknowledging heartbeats')
     t.equal(leader.engine.fatalError, null, 'the original budget is still available')
     advance(f, 10)
-    t.ok(leader.engine.fatalError, 'failure to commit ends the run at the original deadline')
+    t.equal(leader.engine.state, 'follower', 'failure to commit steps the leader down at the original deadline')
+    t.equal(leader.engine.fatalError, null, 'stepping down preserves the run without fencing')
     t.ok(leader.results.some(message => message.code === Err.APPEND_TIMEOUT),
       'the quorum commitment deadline retains the caller append classification')
     t.equal(leader.engine.commitSeq, 0n)
-    t.equal(leader.proc.executor.timers.size, 0, 'fatal clears resends and all other runnable work')
+    t.equal(leader.engine.replication.size, 0, 'step-down cancels replication and periodic resends')
   } finally { f.close() }
   t.end()
 })

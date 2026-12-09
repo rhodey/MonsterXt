@@ -22,6 +22,7 @@ class SQLiteLog {
     this.iterStepSize = opts.iterStepSize
     this.db = null
     this._statements = null
+    this.term = null
     this.head = null
     this.seq = null
     this.begin = null
@@ -60,6 +61,7 @@ class SQLiteLog {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) {
       throw new Err.ErrorWithCode('data must be object', code)
     }
+    this._validateSeq(data.term, false, code, 'term')
     if (!Buffer.isBuffer(data.entry)) {
       throw new Err.ErrorWithCode('entry must be buffer', code)
     }
@@ -80,7 +82,7 @@ class SQLiteLog {
       throw new Err.ErrorWithCode(`seq ${row.seq} !== ${expected}`, Err.LOG_CORRUPT)
     }
     const entry = Buffer.from(row.entry.buffer, row.entry.byteOffset, row.entry.byteLength)
-    return { entry }
+    return { term: row.term, entry }
   }
 
   sizes(seq, limit) {
@@ -101,11 +103,13 @@ class SQLiteLog {
   readHead() {
     const row = this._statements.head.get()
     let seq = -1n
+    let term = -1n
     let head = null
 
     if (row !== undefined) {
       const data = this._entryFromRow(row)
       seq = row.seq
+      term = data.term
       head = data.entry
     }
 
@@ -116,6 +120,7 @@ class SQLiteLog {
     util.validate(util.logSchemas.election, election, 'stored election', Err.LOG_CORRUPT)
 
     this.seq = seq
+    this.term = term
     this.head = head
     this.elec.term = election.term
     this.elec.votedFor = election.votedFor
@@ -203,8 +208,9 @@ class SQLiteLog {
           `next ${next} !== ${seq}`, Err.ARGUMENT_ILLEGAL)
       }
 
-      const { entry: head } = data
-      this._statements.insert.run(seq, head.length ? head : EMPTY_ENTRY)
+      const { term, entry: head } = data
+      this._statements.insert.run(seq, term, head.length ? head : EMPTY_ENTRY)
+      this.term = term
       this.head = head
       this.seq = seq
       if (this.begin < 0n) { this.begin = seq }
@@ -237,15 +243,16 @@ class SQLiteLog {
       const end = seq + BigInt(data.length - 1)
       this._validateSeq(end)
       const last = data[data.length - 1]
-      const { entry: head } = last
+      const { term, entry: head } = last
 
       if (!this.db.isTransaction) {
         throw new Err.ErrorWithCode('appendBatch requires a transaction', Err.RAFT_ILLEGAL)
       }
-      data.forEach(({ entry }, idx) => {
-        this._statements.insert.run(seq + BigInt(idx), entry.length ? entry : EMPTY_ENTRY)
+      data.forEach(({ term, entry }, idx) => {
+        this._statements.insert.run(seq + BigInt(idx), term, entry.length ? entry : EMPTY_ENTRY)
       })
 
+      this.term = term
       this.head = head
       this.seq = end
       if (this.begin < 0n) { this.begin = seq }
@@ -266,6 +273,7 @@ class SQLiteLog {
 
     this.db = null
     this._statements = null
+    this.term = null
     this.head = null
     this.seq = null
     this.begin = null
@@ -291,6 +299,7 @@ class SQLiteLog {
           BEGIN IMMEDIATE;
           CREATE TABLE raft_log (
             seq INTEGER PRIMARY KEY,
+            term INTEGER NOT NULL,
             entry BLOB NOT NULL
           ) STRICT;
 
@@ -315,11 +324,11 @@ class SQLiteLog {
 
       this.db = db
       this._statements = {
-        insert: db.prepare('INSERT INTO raft_log (seq, entry) VALUES (?, ?)'),
-        head: db.prepare('SELECT seq, entry FROM raft_log ORDER BY seq DESC LIMIT 1'),
+        insert: db.prepare('INSERT INTO raft_log (seq, term, entry) VALUES (?, ?, ?)'),
+        head: db.prepare('SELECT seq, term, entry FROM raft_log ORDER BY seq DESC LIMIT 1'),
         begin: db.prepare('SELECT seq FROM raft_log ORDER BY seq LIMIT 1'),
         range: db.prepare(`
-          SELECT seq, entry FROM raft_log
+          SELECT seq, term, entry FROM raft_log
           WHERE seq >= ? AND seq <= ?
           ORDER BY seq
           LIMIT ?
@@ -347,6 +356,7 @@ class SQLiteLog {
     } catch (err) {
       this.db = null
       this._statements = null
+      this.term = null
       this.head = null
       this.seq = null
       this.begin = null

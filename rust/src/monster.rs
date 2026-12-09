@@ -480,7 +480,10 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|c| c.term != self.term)
         {
-            if let Some(timer) = self.report_timer.take() {
+            for timer in [self.report_timer.take(), self.decision_timer.take()]
+                .into_iter()
+                .flatten()
+            {
                 ctx.executor.cancel(timer);
             }
             let error = Error::new(Code::NotLeader, "node not leader");
@@ -502,6 +505,7 @@ impl Engine {
             || !self.ready
             || self.repair_needed
             || self.fatal_error.is_some()
+            || self.commit_term != self.term
         {
             return Ok(());
         }

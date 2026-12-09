@@ -23,7 +23,7 @@ class ProtocolStore {
   resetRun(run) {
     util.validate(util.schemas.run, run, 'run', Err.MONSTER_ILLEGAL)
     this.log.trim(-1n)
-    this.log.append({ entry: Buffer.alloc(0) })
+    this.log.append({ term: 0n, entry: Buffer.alloc(0) })
     this.db.prepare(`UPDATE monsterft_meta SET run = ?, applied_seq = 0,
       applied_entry_hash = ?, applied_local_digest = ?, pending_cmd_seq = NULL,
       repair_state = 0 WHERE id = 1`).run(run, digestEntry(run, 0n, Buffer.alloc(0)), Buffer.alloc(util.CMD_CHK_BYTES))

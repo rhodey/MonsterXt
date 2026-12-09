@@ -98,8 +98,23 @@ impl Engine {
         leader: String,
         run: String,
     ) -> Result<()> {
-        if self.repair.target.is_some() {
-            return Ok(());
+        if let Some(existing) = &self.repair.target {
+            if existing.leader == leader && existing.run == run {
+                return Ok(());
+            }
+            if existing.phase != TargetPhase::Transfer {
+                return Ok(());
+            }
+            let old = self.repair.target.take().unwrap();
+            ctx.executor.cancel(old.timer);
+            if let Some(retry) = old.retry {
+                ctx.executor.cancel(retry);
+            }
+            if let Some(cid) = old.request
+                && let Some(w) = self.requests.remove(&cid)
+            {
+                ctx.executor.cancel(w.timer);
+            }
         }
         if let Some((seq, repair_nonce)) = self
             .repair
@@ -393,6 +408,12 @@ impl Engine {
         self.voted_for = store.log.election.voted_for.clone();
         self.applied_seq = seq;
         self.commit_seq = seq;
+        self.commit_term = store
+            .log
+            .range(seq, seq, 1)?
+            .into_iter()
+            .next()
+            .map_or(0, |row| row.term);
         self.pending_apply = None;
         self.pending_command = None;
         self.repair_state = 0;

@@ -33,9 +33,11 @@ no findings
 
 ## `RunClock.onStatus`
 
-Anchors `t = 0` on leader run adoption (returning `readyRun`), prepares
+Anchors `t = 0` on fresh leader run adoption (returning `readyRun`), prepares
 burst-then-steady probing on follower run adoption (returning `shouldProbe`),
-and resets on leadership loss or run exit.
+preserves monotonic run time across role and leader transitions within the same
+run without emitting duplicate `clock` events, and resets on run exit or run
+replacement.
 
 ### findings
 

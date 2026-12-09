@@ -195,7 +195,16 @@ fn body(rpc: Rpc) -> Result<Body> {
             term: Some(term),
             seq: Some(seq),
         }),
-        Rpc::VoteRequest { term, .. } => Body::VoteRequest(proto::VoteRequest { term: Some(term) }),
+        Rpc::VoteRequest {
+            term,
+            term_p,
+            seq_p,
+            ..
+        } => Body::VoteRequest(proto::VoteRequest {
+            term: Some(term),
+            term_p: Some(term_p),
+            seq_p: Some(seq_p),
+        }),
         Rpc::Vote {
             term, vote_granted, ..
         } => Body::Vote(proto::Vote {
@@ -205,6 +214,7 @@ fn body(rpc: Rpc) -> Result<Body> {
         Rpc::Append {
             term,
             seq_p,
+            term_p,
             commit_seq,
             repair_required,
             established,
@@ -214,6 +224,7 @@ fn body(rpc: Rpc) -> Result<Body> {
         } => Body::Append(proto::Append {
             term: Some(term),
             seq_p: Some(seq_p),
+            term_p: Some(term_p),
             commit_seq: Some(commit_seq),
             repair_required: Some(repair_required),
             established: Some(established),
@@ -221,7 +232,10 @@ fn body(rpc: Rpc) -> Result<Body> {
             data: data
                 .unwrap_or_default()
                 .into_iter()
-                .map(|record| record.entry.into())
+                .map(|record| proto::AppendEntry {
+                    term: Some(record.term),
+                    entry: record.entry.into(),
+                })
                 .collect(),
         }),
         Rpc::Ack { term, fields, .. } => ack_body(term, fields)?,
@@ -510,22 +524,30 @@ fn into_rpc(cid: Option<u64>, body: Body) -> Result<Rpc> {
             cid: req_cid(cid)?,
             term: req_term(v.term)?,
             seq_p: required(v.seq_p, "seqP")?,
+            term_p: required(v.term_p, "termP")?,
             commit_seq: required(v.commit_seq, "commitSeq")?,
             repair_required: required(v.repair_required, "repairRequired")?,
             established: required(v.established, "established")?,
             repl_cancelled: v.repl_cancelled,
-            data: (!v.data.is_empty()).then(|| {
-                v.data
-                    .into_iter()
-                    .map(|entry| LogEntry {
-                        entry: entry.to_vec(),
-                    })
-                    .collect()
-            }),
+            data: (!v.data.is_empty())
+                .then(|| {
+                    v.data
+                        .into_iter()
+                        .map(|item| {
+                            Ok(LogEntry {
+                                term: required(item.term, "term")?,
+                                entry: item.entry.to_vec(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
         },
         Body::VoteRequest(v) => Rpc::VoteRequest {
             cid: req_cid(cid)?,
             term: req_term(v.term)?,
+            term_p: required(v.term_p, "termP")?,
+            seq_p: required(v.seq_p, "seqP")?,
         },
         Body::Vote(v) => Rpc::Vote {
             cid: req_cid(cid)?,

@@ -216,6 +216,7 @@ fn peer_envelope_has_one_run_field_and_validates_nonce_and_append_shape() -> Res
         cid: 1,
         term: 0,
         seq_p: 0,
+        term_p: 0,
         commit_seq: 0,
         repair_required: false,
         established: false,

@@ -54,7 +54,7 @@ const schemas = {
   rpc: z.custom(isRpc),
 }
 
-const logRecordSchema = z.looseObject({ entry: schemas.bytes })
+const logRecordSchema = z.looseObject({ term: schemas.term, entry: schemas.bytes })
 const logSchemas = {
   record: logRecordSchema,
   row: logRecordSchema.extend({ seq: schemas.nonnegativeSeq }),
@@ -68,6 +68,7 @@ const raftSchemas = {
   ack_err,
   voteRequest: z.looseObject({
     type: z.literal('vote_request'), term: schemas.term,
+    termP: schemas.seq, seqP: schemas.seq,
     cid: schemas.rpcCid,
   }),
   vote: z.looseObject({
@@ -82,12 +83,13 @@ const raftSchemas = {
     cid: schemas.rpcCid,
     term: schemas.term,
     seqP: schemas.seq,
+    termP: schemas.seq,
     commitSeq: schemas.seq,
     run: schemas.run,
     repairRequired: z.boolean(),
     established: z.boolean(),
     data: z
-      .array(z.looseObject({ entry: schemas.buffer }))
+      .array(z.looseObject({ term: schemas.term, entry: schemas.buffer }))
       .min(1)
       .optional(),
     replCancelled: z.boolean().optional()

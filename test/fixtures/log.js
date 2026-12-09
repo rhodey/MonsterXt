@@ -1,7 +1,8 @@
 import { SQLiteLog } from '../../src/log.js'
 
 const toBuf = (value) => value === null ? null : Buffer.from(JSON.stringify(value))
-const toEntry = (value) => ({
+const toEntry = (value, term = 1n) => ({
+  term,
   entry: Buffer.isBuffer(value) ? value : Buffer.from(value),
 })
 

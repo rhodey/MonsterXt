@@ -37,6 +37,7 @@ class RepairEngine extends MonsterEngine {
     this.term = this.log.elec.term
     this.votedFor = this.log.elec.votedFor
     this.appliedSeq = this.commitSeq = seq
+    this.commitTerm = this.entry(seq)?.term ?? 0n
     this.pendingApply = this.pendingCommand = null
     this.repairState = Err.REPAIR_NONE
     this.ready = true
@@ -73,6 +74,7 @@ class RepairEngine extends MonsterEngine {
     ) {
       if (
         repair.phase === PHASE_QUEUED &&
+        this.commitTerm === this.term &&
         this.appliedSeq === this.commitSeq &&
         this.seq === this.commitSeq
       ) {
@@ -114,7 +116,9 @@ class RepairEngine extends MonsterEngine {
         repair.target !== entry.target ||
         repair.repairNonce !== entry.repairNonce
       ) {
-        throw failure('repair marker has no active request', Err.MONSTER_ILLEGAL)
+        // Committed repair_begin inherited from a previous leader's term: treat as a no-op.
+        this.executor.enqueue(() => this.applyNextReady())
+        return true
       }
       this.captureDb1 = { run: this.run, seq }
       const cid = this.random.cid()

@@ -116,17 +116,42 @@ class RunClock {
       if (this.role === LEADER && this.run === status.run) {
         return { readyRun: null, shouldProbe: false }
       }
+      const sameRun = this.run === status.run
+      const wasReady = sameRun && (this.role === LEADER || this._synced)
+      const carry = wasReady ? (this.now(true) ?? this._lastNow) : 0n
       this.reset()
       this.role = LEADER
       this.run = status.run
       this.leader = this.id
-      this._runOrigin = this._mono()
-      this._lastNow = 0n
-      return { readyRun: status.run, shouldProbe: false }
+      this._runOrigin = this._mono() - carry
+      this._lastNow = carry
+      return { readyRun: wasReady ? null : status.run, shouldProbe: false }
     }
     if (status.state === FOLLOWER && status.leader !== null) {
       if (this.role === FOLLOWER && this.run === status.run && this.leader === status.leader) {
         return { readyRun: null, shouldProbe: false }
+      }
+      if (this.run === status.run && (this.role === LEADER || this._synced)) {
+        const carry = this.now(true) ?? this._lastNow
+        if (this._probeTimer !== null) {
+          this._cancel(this._probeTimer)
+          this._probeTimer = null
+        }
+        this.role = FOLLOWER
+        this.leader = status.leader
+        this._baseMono = this._mono()
+        this._baseRun = carry
+        this._lastNow = carry
+        this._ratePpb = this._skewPpb
+        this._synced = true
+        this._window = []
+        this._pending.clear()
+        this._skewRef = null
+        this._lastSkewUpdateT = null
+        this._probeDelayMs = this.clockSyncInterval
+        this._burstRemaining = BURST_COUNT
+        this._samples = []
+        return { readyRun: null, shouldProbe: true }
       }
       this.reset()
       this.role = FOLLOWER
@@ -134,6 +159,24 @@ class RunClock {
       this.leader = status.leader
       this._burstRemaining = BURST_COUNT
       return { readyRun: null, shouldProbe: true }
+    }
+    if (this.run === status.run && (this.role === LEADER || this._synced)) {
+      const carry = this.now(true) ?? this._lastNow
+      if (this._probeTimer !== null) {
+        this._cancel(this._probeTimer)
+        this._probeTimer = null
+      }
+      this.role = FOLLOWER
+      this.leader = null
+      this._baseMono = this._mono()
+      this._baseRun = carry
+      this._lastNow = carry
+      this._ratePpb = this._skewPpb
+      this._synced = true
+      this._window = []
+      this._pending.clear()
+      this._samples = []
+      return { readyRun: null, shouldProbe: false }
     }
     this.reset()
     return { readyRun: null, shouldProbe: false }

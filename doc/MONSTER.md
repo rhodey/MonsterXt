@@ -93,7 +93,7 @@ no findings
 
 ## `protocolFailure`
 
-Reports a failed leader append and ends the affected run.
+Reports a failed leader append and steps down to follower so a quorum can elect a new leader on the same run.
 
 ### findings
 
@@ -213,7 +213,7 @@ no findings
 
 ## `pumpLeader`
 
-Advances leader command execution and agreement in order.
+Advances leader command execution and agreement in order once the current term has committed (`commitTerm === term`).
 
 ### findings
 

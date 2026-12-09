@@ -86,8 +86,13 @@ impl ProtocolStore {
             return Err(Error::new(Code::MonsterIllegal, "run is illegal"));
         }
         self.log.trim(-1)?;
-        self.log
-            .append(&crate::log::LogEntry { entry: vec![] }, None)?;
+        self.log.append(
+            &crate::log::LogEntry {
+                term: 0,
+                entry: vec![],
+            },
+            None,
+        )?;
         self.db()?.prepare_cached("UPDATE monsterft_meta SET run=?,applied_seq=0,applied_entry_hash=?,applied_local_digest=?,pending_cmd_seq=NULL,repair_state=0 WHERE id=1")?.execute(params![run,digest_entry(run,0,&[])?,Digest::from([0;16])])?;
         Ok(())
     }
@@ -201,12 +206,15 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
     Ok(meta)
 }
 pub fn verify_entry(db: &Connection, run: &str, seq: i64, hash: &Digest, name: &str) -> Result<()> {
-    let entry: Vec<u8> = db
-        .prepare_cached("SELECT entry FROM raft_log WHERE seq=?")?
-        .query_row([seq], |r| r.get(0))
+    let (term, entry): (i64, Vec<u8>) = db
+        .prepare_cached("SELECT term,entry FROM raft_log WHERE seq=?")?
+        .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(|e| row_error(e, Code::LogCorrupt, "stored log"))?
         .ok_or_else(|| Error::new(Code::MonsterCorrupt, format!("{name} log entry not found")))?;
+    if term < 0 {
+        return Err(Error::new(Code::LogCorrupt, "stored log term must be >= 0"));
+    }
     if digest_entry(run, seq, &entry)? != *hash {
         return Err(Error::new(
             Code::MonsterCorrupt,

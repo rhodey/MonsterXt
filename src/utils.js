@@ -65,7 +65,7 @@ function readMeta(db) {
 }
 
 function verifyEntry(db, run, seq, hash, name = 'applied') {
-  const row = db.prepare('SELECT entry FROM raft_log WHERE seq = ?').get(seq)
+  const row = db.prepare('SELECT term, entry FROM raft_log WHERE seq = ?').get(seq)
   if (row === undefined) {
     throw new Err.ErrorWithCode(`${name} log entry not found`, Err.MONSTER_CORRUPT)
   }

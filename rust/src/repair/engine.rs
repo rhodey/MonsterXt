@@ -98,6 +98,7 @@ impl Engine {
             return Ok(false);
         }
         if donor.phase == DonorPhase::Queued
+            && self.commit_term == self.term
             && self.applied_seq == self.commit_seq
             && ctx.store.log.seq == self.commit_seq
         {
@@ -127,10 +128,9 @@ impl Engine {
             if !self.repair.donor.as_ref().is_some_and(|donor| {
                 donor.seq == Some(seq) && donor.target == target && donor.nonce == nonce
             }) {
-                return Err(Error::new(
-                    Code::MonsterIllegal,
-                    "repair marker has no active request",
-                ));
+                // Inherited repair_begin marker from a previous leader on this run; no-op.
+                ctx.executor.enqueue(Task::ApplyReady);
+                return Ok(());
             }
             self.repair.capture = Some((run.clone(), seq));
             let cid = self.random.cid();

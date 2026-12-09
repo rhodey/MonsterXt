@@ -56,7 +56,6 @@ impl Engine {
         leader: Option<String>,
         reset: bool,
     ) -> Result<()> {
-        let led = self.state == State::Leader;
         self.state = State::Follower;
         self.leader = leader;
         self.cancel_leadership(ctx, Error::new(Code::NotLeader, "node not leader"));
@@ -66,9 +65,6 @@ impl Engine {
             self.reset_election(ctx)?;
         }
         self.leader_changed(ctx)?;
-        if led && self.run.is_some() {
-            self.fatal(ctx, Error::new(Code::NotLeader, "leader lost its run"));
-        }
         Ok(())
     }
     pub(crate) fn advance_term(
@@ -88,6 +84,9 @@ impl Engine {
         Ok(true)
     }
     pub(crate) fn vote_self(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if self.repair_needed || self.fatal_error.is_some() {
+            return Ok(());
+        }
         let term = self
             .term
             .checked_add(1)
@@ -112,6 +111,8 @@ impl Engine {
             return;
         }
         let cid = self.vote_cid.expect("candidate vote");
+        let term_p = ctx.store.log.term;
+        let seq_p = ctx.store.log.seq;
         for to in self.nodes.clone() {
             if to != self.id {
                 self.send(
@@ -120,23 +121,40 @@ impl Engine {
                     Rpc::VoteRequest {
                         cid,
                         term: self.term,
+                        term_p,
+                        seq_p,
                     },
                 );
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn vote_request(
         &mut self,
         ctx: &mut Context<'_>,
         from: String,
         cid: u64,
+        run: Option<String>,
         term: i64,
+        term_p: i64,
+        seq_p: i64,
     ) -> Result<()> {
         let mut granted = false;
         if term >= self.term {
             self.advance_term(ctx, term, None, self.state == State::Leader)?;
-            granted =
-                self.fatal_error.is_none() && self.voted_for.as_ref().is_none_or(|v| v == &from);
+            let run_ok = if self.repair_needed {
+                run.is_none()
+            } else {
+                run == self.run
+            };
+            let log_ok = self.repair_needed
+                || (term >= term_p
+                    && (term_p > ctx.store.log.term
+                        || (term_p == ctx.store.log.term && seq_p >= ctx.store.log.seq)));
+            granted = self.fatal_error.is_none()
+                && self.voted_for.as_ref().is_none_or(|v| v == &from)
+                && run_ok
+                && log_ok;
             if granted {
                 if self.state != State::Follower {
                     self.follower(ctx, None, true)?;
@@ -186,9 +204,19 @@ impl Engine {
         {
             ctx.executor.cancel(timer);
         }
-        let run = self.random.nonce();
-        self.start_run(ctx, run)?;
-        self.admitted.insert(self.id.clone());
+        let resuming = self.run.is_some();
+        if !resuming {
+            let run = self.random.nonce();
+            self.start_run(ctx, run)?;
+            self.commit_term = self.term;
+            self.admitted = BTreeSet::from([self.id.clone()]);
+        } else {
+            self.admitted = if self.established {
+                self.nodes.iter().cloned().collect()
+            } else {
+                BTreeSet::from([self.id.clone()])
+            };
+        }
         for to in self.nodes.clone() {
             if to != self.id {
                 let id = self.operation()?;
@@ -209,6 +237,13 @@ impl Engine {
         }
         let interval = self.rpc_timeout();
         self.heartbeat_timer = Some(ctx.executor.after(interval, Task::Heartbeat, interval)?);
+        if resuming {
+            if ctx.store.log.seq > 0 {
+                self.append_noop(ctx)?;
+            } else {
+                self.commit_term = self.term;
+            }
+        }
         self.leader_changed(ctx)?;
         self.ready_changed(ctx)
     }
@@ -217,6 +252,7 @@ impl Engine {
         self.run = Some(run);
         self.applied_seq = 0;
         self.commit_seq = 0;
+        self.commit_term = 0;
         self.ready = true;
         self.established = false;
         Ok(())
@@ -244,9 +280,10 @@ impl Engine {
         if self.state != State::Leader {
             return Err(Error::new(Code::NotLeader, "node not leader"));
         }
+        let term = self.term;
         let entries: Vec<_> = entries
             .into_iter()
-            .map(|entry| LogEntry { entry })
+            .map(|entry| LogEntry { term, entry })
             .collect();
         ctx.store.log.append_batch(&entries, None)?;
         let seq = ctx.store.log.seq;
@@ -265,6 +302,14 @@ impl Engine {
             self.replicate(ctx, &to, id)?;
         }
         Ok(seq)
+    }
+    pub(crate) fn append_noop(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if self.state != State::Leader || self.commit_term == self.term {
+            return Ok(());
+        }
+        let term = self.term;
+        self.append_entries(ctx, vec![Vec::new()], AppendKind::Noop { term })?;
+        Ok(())
     }
     pub(crate) fn finish_append(&mut self, ctx: &mut Context<'_>, id: u64, error: Option<Error>) {
         if let Some(waiter) = self.append_waiters.remove(&id) {
@@ -303,6 +348,17 @@ impl Engine {
                     }
                 }
             }
+            AppendKind::Noop { term } => {
+                if let Some(error) = error
+                    && self.state == State::Leader
+                    && self.term == term
+                    && self.commit_term != term
+                {
+                    self.warn(ctx, error);
+                    ctx.executor
+                        .after(self.retryms(), Task::RetryNoop { term }, 0)?;
+                }
+            }
         }
         Ok(())
     }
@@ -321,7 +377,13 @@ impl Engine {
         if seq <= self.commit_seq {
             return Ok(());
         }
-        self.advance_commit(ctx, seq);
+        let record = self.entry(ctx, seq)?.ok_or_else(|| {
+            Error::new(Code::RaftIllegal, format!("check commit {seq} not found"))
+        })?;
+        if record.term != self.term {
+            return Ok(());
+        }
+        self.advance_commit(ctx, seq)?;
         let ids: Vec<_> = self
             .append_waiters
             .iter()
@@ -422,6 +484,7 @@ impl Engine {
             cid,
             term: self.term,
             seq_p: ctx.store.log.seq,
+            term_p: ctx.store.log.term,
             repair_required: false,
             established: self.established,
             commit_seq: self.commit_seq,
@@ -504,6 +567,17 @@ impl Engine {
             );
             return Ok(());
         }
+        let previous = if seq_p < 0 {
+            None
+        } else {
+            Some(self.entry(ctx, seq_p)?.ok_or_else(|| {
+                Error::new(
+                    Code::RaftIllegal,
+                    format!("replication predecessor {seq_p} not found"),
+                )
+            })?)
+        };
+        let term_p = previous.map_or(-1, |row| row.term);
         let mut bytes = 0usize;
         let mut rows = 0usize;
         for size in ctx.store.log.sizes(begin, self.opts.rpc_max)? {
@@ -523,7 +597,10 @@ impl Engine {
             .log
             .range(begin, ctx.store.log.seq, rows)?
             .into_iter()
-            .map(|r| LogEntry { entry: r.entry })
+            .map(|r| LogEntry {
+                term: r.term,
+                entry: r.entry,
+            })
             .collect();
         if data.is_empty() {
             return Err(Error::new(Code::RaftIllegal, "replication page is missing"));
@@ -536,6 +613,7 @@ impl Engine {
             cid,
             term: self.term,
             seq_p,
+            term_p,
             repair_required: false,
             established: self.established,
             commit_seq: self.commit_seq,
@@ -788,6 +866,7 @@ impl Engine {
         repair_required: bool,
         established: bool,
         seq_p: i64,
+        term_p: i64,
         commit_seq: i64,
         data: Option<Vec<LogEntry>>,
         repl_cancelled: Option<bool>,
@@ -802,7 +881,7 @@ impl Engine {
             );
             return Ok(());
         }
-        if self.run.as_ref().is_some_and(|r| r != &run) || self.state == State::Leader {
+        if self.run.as_ref().is_some_and(|r| r != &run) {
             self.fatal(
                 ctx,
                 Error::new(Code::NotLeader, "new leader replaces application run"),
@@ -810,6 +889,9 @@ impl Engine {
             return Ok(());
         }
         self.advance_term(ctx, term, Some(from.clone()), true)?;
+        if self.fatal_error.is_some() {
+            return Ok(());
+        }
         if self.state != State::Follower || self.leader.as_ref() != Some(&from) {
             self.follower(ctx, Some(from.clone()), true)?;
         }
@@ -823,11 +905,8 @@ impl Engine {
             }
         }
         self.reset_election(ctx)?;
-        if needs_repair {
+        if needs_repair || self.repair_needed {
             return self.start_target(ctx, from, run);
-        }
-        if self.repair_needed {
-            return Ok(());
         }
         if !self.ready {
             return Ok(());
@@ -836,7 +915,7 @@ impl Engine {
         if repl_cancelled == Some(true) {
             return self.replication_cancelled(ctx);
         }
-        let mut matched = ctx.store.log.seq == seq_p;
+        let mut matched = ctx.store.log.seq == seq_p && ctx.store.log.term == term_p;
         let count = data.as_ref().map_or(0, Vec::len) as i64;
         if let Some(data) = data {
             if !matched {
@@ -853,7 +932,15 @@ impl Engine {
                     return Ok(());
                 }
                 let previous = self.entry(ctx, seq_p)?;
-                if seq_p >= 0 && previous.is_none() {
+                let have_term = if seq_p < 0 {
+                    -1
+                } else {
+                    match &previous {
+                        Some(row) => row.term,
+                        None => -2,
+                    }
+                };
+                if (seq_p >= 0 && previous.is_none()) || have_term != term_p {
                     self.rpc_error(
                         ctx,
                         from,
@@ -869,7 +956,7 @@ impl Engine {
                 let mut same = 0;
                 for (index, want) in data.iter().enumerate() {
                     let have = self.entry(ctx, seq_p + 1 + index as i64)?;
-                    if have.is_none_or(|have| have.entry != want.entry) {
+                    if have.is_none_or(|have| have.term != want.term || have.entry != want.entry) {
                         break;
                     }
                     same += 1;
@@ -894,7 +981,7 @@ impl Engine {
             matched = true;
         }
         if matched {
-            self.advance_commit(ctx, commit_seq.min(seq_p + count));
+            self.advance_commit(ctx, commit_seq.min(seq_p + count))?;
         }
         let seq = seq_p
             .checked_add(1)
@@ -914,9 +1001,13 @@ impl Engine {
         );
         Ok(())
     }
-    fn advance_commit(&mut self, ctx: &mut Context<'_>, seq: i64) {
+    fn advance_commit(&mut self, ctx: &mut Context<'_>, seq: i64) -> Result<()> {
         if seq > self.commit_seq {
+            let record = self.entry(ctx, seq)?.ok_or_else(|| {
+                Error::new(Code::RaftIllegal, format!("advance commit {seq} not found"))
+            })?;
             self.commit_seq = seq;
+            self.commit_term = record.term;
             self.event(
                 ctx,
                 Event::Commit {
@@ -926,6 +1017,7 @@ impl Engine {
             );
             ctx.executor.enqueue(Task::ApplyReady);
         }
+        Ok(())
     }
     pub(crate) fn three_tenths(value: u64) -> u64 {
         (value / 10) * 3 + ((value % 10) * 3).div_ceil(10)
@@ -1025,11 +1117,17 @@ impl Engine {
                     && self.ready
                     && !self.repair_needed
                     && seq == ctx.store.log.seq
+                    && ctx.store.log.term == term
                 {
-                    self.advance_commit(ctx, seq);
+                    self.advance_commit(ctx, seq)?;
                 }
             }
-            Rpc::VoteRequest { cid, term } => self.vote_request(ctx, from, cid, term)?,
+            Rpc::VoteRequest {
+                cid,
+                term,
+                term_p,
+                seq_p,
+            } => self.vote_request(ctx, from, cid, run, term, term_p, seq_p)?,
             Rpc::Vote {
                 cid,
                 term,
@@ -1041,6 +1139,7 @@ impl Engine {
                 cid,
                 term,
                 seq_p,
+                term_p,
                 commit_seq,
                 repair_required,
                 established,
@@ -1057,6 +1156,7 @@ impl Engine {
                         repair_required,
                         established,
                         seq_p,
+                        term_p,
                         commit_seq,
                         data,
                         repl_cancelled,

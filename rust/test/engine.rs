@@ -84,8 +84,12 @@ fn data_resends_keep_cid_and_original_commit_deadline_with_fractional_timing() {
     }
     let end = p.at(453);
     assert!(
-        matching(&end, Code::NotLeader),
-        "missing leadership loss fence: {end:?}"
+        !matching(&end, Code::NotLeader),
+        "leader should step down without fencing on append timeout: {end:?}"
+    );
+    assert_eq!(
+        p.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Follower
     );
     let failure = named(&end, "err").unwrap();
     assert_eq!(
@@ -127,6 +131,7 @@ fn new_leader_announcement_fences_an_attached_run_without_ack() {
         cid: 99,
         term: 3,
         seq_p: 0,
+        term_p: 0,
         commit_seq: 0,
         data: None,
         repl_cancelled: Some(false),
@@ -148,6 +153,7 @@ fn restarted_follower_enters_repair_on_established_append_even_when_repair_requi
             cid: 10,
             term: 2,
             seq_p: 5,
+            term_p: 2,
             commit_seq: 5,
             repair_required: false,
             established: true,
@@ -335,5 +341,238 @@ fn leader_accepts_higher_term_err_from_peer_with_null_run() {
         },
     );
     assert_eq!(a.status.as_ref().unwrap().term, old_term + 1);
-    assert!(named(&out, "fence").is_some());
+    assert_eq!(
+        a.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Follower
+    );
+    assert!(named(&out, "fence").is_none());
+}
+
+#[test]
+fn vote_request_enforces_same_run_log_freshness_and_repair_needed_null_run() {
+    use monsterxt::{log::LogEntry, protocol::Entry};
+    let mut b = Protocol::new(&["b", "a", "c"], Options::default());
+    let run = run_id("a");
+    b.peer(
+        "a",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 1,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 0,
+            repair_required: false,
+            established: false,
+            data: None,
+            repl_cancelled: Some(false),
+        },
+    );
+    let cmd = Entry::Cmd {
+        items: vec![monsterxt::Bytes::from_static(b"x")],
+        match_index: vec![0, 0, 0],
+    }
+    .encode()
+    .unwrap();
+    b.peer(
+        "a",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 2,
+            term: 2,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 0,
+            repair_required: false,
+            established: true,
+            data: Some(vec![LogEntry { term: 2, entry: cmd }]),
+            repl_cancelled: None,
+        },
+    );
+    // Stale log (seq_p=0 < 1) on same run must be rejected.
+    let stale = b.peer(
+        "c",
+        Some(run.clone()),
+        Rpc::VoteRequest {
+            cid: 10,
+            term: 3,
+            term_p: 0,
+            seq_p: 0,
+        },
+    );
+    assert!(matches!(
+        rpc(&stale, "c", "vote"),
+        Rpc::Vote {
+            vote_granted: false,
+            ..
+        }
+    ));
+    // Mismatched run (None) on an attached node must be rejected even with high log.
+    let wrong_run = b.peer(
+        "c",
+        None,
+        Rpc::VoteRequest {
+            cid: 11,
+            term: 4,
+            term_p: 4,
+            seq_p: 10,
+        },
+    );
+    assert!(matches!(
+        rpc(&wrong_run, "c", "vote"),
+        Rpc::Vote {
+            vote_granted: false,
+            ..
+        }
+    ));
+    // Up-to-date candidate on the same run wins the vote.
+    let ok = b.peer(
+        "c",
+        Some(run),
+        Rpc::VoteRequest {
+            cid: 12,
+            term: 5,
+            term_p: 2,
+            seq_p: 1,
+        },
+    );
+    assert!(matches!(
+        rpc(&ok, "c", "vote"),
+        Rpc::Vote {
+            vote_granted: true,
+            ..
+        }
+    ));
+
+    // A node with repair_needed=true rejects votes from an active run and grants to run=None.
+    let mut r = Protocol::new(&["c", "a", "b"], Options::default());
+    let run_a = run_id("a");
+    r.peer(
+        "a",
+        Some(run_a.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 2,
+            seq_p: 3,
+            term_p: 2,
+            commit_seq: 3,
+            repair_required: true,
+            established: true,
+            data: None,
+            repl_cancelled: Some(false),
+        },
+    );
+    let deny_active = r.peer(
+        "a",
+        Some(run_a),
+        Rpc::VoteRequest {
+            cid: 20,
+            term: 3,
+            term_p: 2,
+            seq_p: 3,
+        },
+    );
+    assert!(matches!(
+        rpc(&deny_active, "a", "vote"),
+        Rpc::Vote {
+            vote_granted: false,
+            ..
+        }
+    ));
+    let allow_fresh = r.peer(
+        "b",
+        None,
+        Rpc::VoteRequest {
+            cid: 21,
+            term: 4,
+            term_p: -1,
+            seq_p: -1,
+        },
+    );
+    assert!(matches!(
+        rpc(&allow_fresh, "b", "vote"),
+        Rpc::Vote {
+            vote_granted: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn orphaned_repair_begin_from_dead_leader_is_a_noop_for_new_leader() {
+    use monsterxt::{log::LogEntry, protocol::Entry};
+    let mut b = Protocol::new(&["b", "a", "c"], Options::default());
+    let run = run_id("a");
+    b.peer(
+        "a",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 1,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 0,
+            repair_required: false,
+            established: false,
+            data: None,
+            repl_cancelled: Some(false),
+        },
+    );
+    // Old leader appended an uncommitted RepairBegin at seq=1, then died before committing it.
+    let marker = Entry::RepairBegin {
+        target: "c".into(),
+        repair_nonce: run_id("c"),
+    }
+    .encode()
+    .unwrap();
+    b.peer(
+        "a",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 2,
+            term: 1,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 0,
+            repair_required: false,
+            established: true,
+            data: Some(vec![LogEntry {
+                term: 1,
+                entry: marker,
+            }]),
+            repl_cancelled: None,
+        },
+    );
+    // b times out, campaigns on the same run, wins term 2, appends no-op at seq=2.
+    let election = b.at(400);
+    let ask = rpc(&election, "c", "vote_request");
+    let vote_cid = ask.cid().unwrap();
+    let term = ask.term().unwrap();
+    let elected = b.peer(
+        "c",
+        Some(run.clone()),
+        Rpc::Vote {
+            cid: vote_cid,
+            term,
+            vote_granted: true,
+        },
+    );
+    assert_eq!(
+        b.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Leader
+    );
+    assert_eq!(b.procs[0].store.log.seq, 2);
+    // Follower c acknowledges replication of seq=2 (the no-op), committing seq=1 (orphaned RepairBegin) and seq=2.
+    let noop_req = rpc(&elected, "c", "append");
+    let done = b.ack(
+        "c",
+        &noop_req,
+        ReplyFields {
+            seq: Some(2),
+            ..Default::default()
+        },
+    );
+    assert!(named(&done, "fence").is_none());
+    assert!(named(&done, "repair_ram_pin").is_none());
+    assert_eq!(b.procs[0].store.load().unwrap().applied_seq, 2);
 }

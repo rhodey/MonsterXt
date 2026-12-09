@@ -27,6 +27,7 @@ fn target() -> (Protocol, Outputs) {
         Rpc::Append {
             cid: 1,
             seq_p: 3,
+            term_p: 2,
             term: 2,
             commit_seq: 3,
             repair_required: true,
@@ -177,6 +178,7 @@ fn duplicate_repair_instruction_after_confirmation_only_repeats_confirmation() {
         Rpc::Append {
             cid: 2,
             seq_p: 3,
+            term_p: 2,
             term: 2,
             commit_seq: 3,
             repair_required: true,

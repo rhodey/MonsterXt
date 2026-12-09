@@ -61,6 +61,7 @@ class RaftEngine {
     this.term = this.log.elec.term
     this.votedFor = this.log.elec.votedFor
     this.commitSeq = this.store.load().applied_seq
+    this.commitTerm = this.commitSeq >= 0n ? (this.entry(this.commitSeq)?.term ?? -1n) : -1n
     this.appliedSeq = this.commitSeq
     this.requests = new Map()
     this.replication = new Map()
@@ -131,6 +132,7 @@ class RaftEngine {
     this.log = this.store.log
     this.run = run
     this.commitSeq = this.appliedSeq = 0n
+    this.commitTerm = 0n
     this.ready = true
     this.established = false
   }
@@ -215,10 +217,6 @@ class RaftEngine {
       this.opts.electionTimeout +
       this.random.int(0, Math.max(0, Math.floor(this.opts.electionTimeout * 0.2) - 1))
     this.electionTimer = this.executor.after(delay, () => {
-      if (this.run !== null) {
-        this.fatal(failure('follower lost its run', Err.NOT_LEADER))
-        return
-      }
       this.voteSelf()
       this.resetElection()
     })
@@ -250,7 +248,6 @@ class RaftEngine {
   }
 
   follower(leader = null, reset = true) {
-    const wasLeader = this.state === LEADER
     this.state = FOLLOWER
     this.leader = leader
     this.cancelLeadership(failure('node not leader', Err.NOT_LEADER))
@@ -260,7 +257,6 @@ class RaftEngine {
       this.resetElection()
     }
     this.leaderChanged()
-    if (wasLeader && this.run !== null) this.fatal(failure('leader lost its run', Err.NOT_LEADER))
   }
 
   advanceTerm(term, leader = null, reset = true) {
@@ -289,7 +285,13 @@ class RaftEngine {
     this.log.election(this.term, this.id)
     this.leaderChanged()
     this.voteCid = this.nextRpcCid()
-    const message = { type: 'vote_request', cid: this.voteCid, term: this.term }
+    const message = {
+      type: 'vote_request',
+      cid: this.voteCid,
+      term: this.term,
+      termP: this.log.term,
+      seqP: this.seq
+    }
     const ask = () => {
       for (const to of this.nodes) {
         if (to !== this.id) this.send(to, message)
@@ -301,7 +303,7 @@ class RaftEngine {
   }
 
   voteRequest(from, msg) {
-    const { term } = msg
+    const { term, termP, seqP } = msg
     let valid = false
     try {
       util.validate(util.raftSchemas.voteRequest, msg, `vote_request from ${from}`)
@@ -313,8 +315,11 @@ class RaftEngine {
     if (valid && term >= this.term) {
       const wasLeader = this.state === LEADER
       this.advanceTerm(term, null, wasLeader)
-      // A new election starts a fresh application run. Old-run log length does not qualify votes.
-      granted = !this.fatalError && (this.votedFor === null || this.votedFor === from)
+      const runOk = this.repairNeeded ? msg.run === null : msg.run === this.run
+      const logOk =
+        this.repairNeeded ||
+        (term >= termP && (termP > this.log.term || (termP === this.log.term && seqP >= this.seq)))
+      granted = !this.fatalError && (this.votedFor === null || this.votedFor === from) && runOk && logOk
       if (granted) {
         if (this.state !== FOLLOWER) {
           this.follower(null)
@@ -359,8 +364,14 @@ class RaftEngine {
     this.leader = this.id
     this.executor.cancel(this.electionTimer)
     this.executor.cancel(this.voteTimer)
-    this.startRun(this.random.nonce())
-    this.admitted = new Set([this.id])
+    const resuming = this.run !== null
+    if (!resuming) {
+      this.startRun(this.random.nonce())
+      this.commitTerm = this.term
+      this.admitted = new Set([this.id])
+    } else {
+      this.admitted = this.established ? new Set(this.nodes) : new Set([this.id])
+    }
     for (const to of this.nodes) {
       if (to !== this.id) {
         this.replication.set(to, {
@@ -380,6 +391,13 @@ class RaftEngine {
       () => this.heartbeat(),
       this.opts.electionTimeout * 0.3
     )
+    if (resuming) {
+      if (this.seq > 0n) {
+        this.appendNoop()
+      } else {
+        this.commitTerm = this.term
+      }
+    }
     this.leaderChanged()
     this.readyChanged()
   }
@@ -393,7 +411,7 @@ class RaftEngine {
       callback(failure('node not leader', Err.NOT_LEADER))
       return
     }
-    this.log.appendBatch(entries.map((entry) => ({ entry })))
+    this.log.appendBatch(entries.map((entry) => ({ term: this.term, entry })))
     const seq = this.seq
     const waiter = { seq, term: this.term, callback, timer: null }
     waiter.timer = this.executor.after(this.opts.appendTimeout, () =>
@@ -406,6 +424,24 @@ class RaftEngine {
     return seq
   }
 
+  appendNoop() {
+    if (this.state !== LEADER || this.commitTerm === this.term) {
+      return
+    }
+    const term = this.term
+    this.appendEntry(Buffer.alloc(0), (err) => {
+      if (!err || this.state !== LEADER || this.term !== term || this.commitTerm === term) {
+        return
+      }
+      this.warn(err)
+      this.executor.after(this.retryms, () => {
+        if (this.state === LEADER && this.term === term) {
+          this.appendNoop()
+        }
+      })
+    })
+  }
+
   checkCommit() {
     if (this.state !== LEADER) {
       return
@@ -416,6 +452,13 @@ class RaftEngine {
     ].sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
     const seq = matches[this.quorum - 1] ?? -1n
     if (seq <= this.commitSeq) {
+      return
+    }
+    const record = this.entry(seq)
+    if (!record) {
+      throw failure(`check commit ${seq} not found`, Err.RAFT_ILLEGAL)
+    }
+    if (record.term !== this.term) {
       return
     }
     this.advanceCommit(seq)
@@ -450,6 +493,7 @@ class RaftEngine {
       type: 'append',
       term,
       seqP: this.seq,
+      termP: this.log.term,
       commitSeq: this.commitSeq,
       replCancelled: state.cancelled,
       repairRequired: this.established && !this.admitted.has(state.to),
@@ -538,6 +582,10 @@ class RaftEngine {
       this.warn(failure(`replication wants forgotten ${requiredSeq} have ${this.log.begin}`, Err.REPL_FORGOT))
       return
     }
+    const previous = seqP < 0n ? null : this.entry(seqP)
+    if (seqP >= 0n && !previous) {
+      throw failure(`replication predecessor ${seqP} not found`, Err.RAFT_ILLEGAL)
+    }
     const data = []
     let bytes = 0
     let rows = 0
@@ -560,6 +608,7 @@ class RaftEngine {
       type: 'append',
       term,
       seqP,
+      termP: previous?.term ?? -1n,
       commitSeq: this.commitSeq,
       data,
       repairRequired: false,
@@ -628,7 +677,7 @@ class RaftEngine {
   }
 
   appendRequest(from, msg) {
-    const { cid, term, seqP, commitSeq, data } = msg
+    const { cid, term, termP, seqP, commitSeq, data } = msg
     try {
       util.validate(util.raftSchemas.append, msg, 'append')
       if (data !== undefined && !util.isSeq(seqP + BigInt(data.length))) {
@@ -646,7 +695,7 @@ class RaftEngine {
       this.rpcError(from, cid, failure('term is lesser', Err.TERM_DIFF))
       return
     }
-    if ((this.run !== null && this.run !== msg.run) || (this.state === LEADER && from !== this.id)) {
+    if (this.run !== null && this.run !== msg.run) {
       this.fatal(failure('new leader replaces application run', Err.NOT_LEADER))
       return
     }
@@ -667,14 +716,17 @@ class RaftEngine {
       this.requireRepair(from, msg)
       return
     }
-    if (this.repairNeeded) return
+    if (this.repairNeeded) {
+      this.requireRepair(from, msg)
+      return
+    }
     if (!this.ready) return
     this.established ||= msg.established
     if (msg.replCancelled) {
       this.replicationCancelled()
       return
     }
-    let matched = this.seq === seqP
+    let matched = this.seq === seqP && this.log.term === termP
     if (data !== undefined) {
       if (!matched) {
         if (this.log.begin > 0n && max(seqP, 0n) < this.log.begin) {
@@ -683,7 +735,8 @@ class RaftEngine {
           this.rpcError(from, cid, err)
           return
         }
-        if (seqP >= 0n && !this.entry(seqP)) {
+        const prev = this.entry(seqP)
+        if ((seqP >= 0n && !prev) || (seqP < 0n ? -1n : prev.term) !== termP) {
           this.rpcError(from, cid, failure(`predecessor mismatch at ${seqP}`, Err.REPL_BACKTRACK), {
             logSeq: this.seq
           })
@@ -692,7 +745,7 @@ class RaftEngine {
         let same = 0
         for (; same < data.length; same++) {
           const have = this.entry(seqP + 1n + BigInt(same))
-          if (!have || !have.entry.equals(data[same].entry)) {
+          if (!have || have.term !== data[same].term || !have.entry.equals(data[same].entry)) {
             break
           }
         }
@@ -721,7 +774,12 @@ class RaftEngine {
 
   advanceCommit(seq) {
     if (seq <= this.commitSeq) return
+    const record = this.entry(seq)
+    if (!record) {
+      throw failure(`advance commit ${seq} not found`, Err.RAFT_ILLEGAL)
+    }
     this.commitSeq = seq
+    this.commitTerm = record.term
     this.event('commit', { seq })
     this.executor.enqueue(() => this.applyNextReady())
   }
@@ -734,7 +792,7 @@ class RaftEngine {
       return
     }
     if (this.state === FOLLOWER && this.leader === from && msg.term === this.term &&
-        this.ready && !this.repairNeeded && msg.seq === this.seq) {
+        this.ready && !this.repairNeeded && msg.seq === this.seq && this.log.term === msg.term) {
       this.advanceCommit(msg.seq)
     }
   }

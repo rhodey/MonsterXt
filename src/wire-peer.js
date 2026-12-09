@@ -51,7 +51,7 @@ function encodePeer({ to, message }) {
   if (!bodyCase) illegal('unknown peer RPC')
   let value = message
   if (name === 'append' && message.data) {
-    value = { ...message, data: message.data.map(record => record.entry) }
+    value = { ...message, data: message.data.map(record => ({ term: record.term, entry: record.entry })) }
   } else if (name === 'cmd_ack') {
     value = { ...message, results: message.results.map(([, bytes]) => bytes) }
   } else if (REPAIR_NONCE_TYPES.has(name) && message.repairNonce != null) {
@@ -140,7 +140,7 @@ function decodePeer(payload) {
   const { $typeName, ...fields } = body.value
   for (const [key, value] of Object.entries(fields)) {
     if (value instanceof Uint8Array) fields[key] = asBuffer(value)
-    else if (Array.isArray(value)) fields[key] = value.map(asBuffer)
+    else if (Array.isArray(value)) fields[key] = value.map(v => v instanceof Uint8Array ? asBuffer(v) : v)
     else if (typeof value === 'bigint' && ['code', 'start', 'count', 'ramSize', 'repairPages'].includes(key)) {
       fields[key] = safeNumber(value)
     }
@@ -149,8 +149,11 @@ function decodePeer(payload) {
     fields.repairNonce = bigIntToNonce64(fields.repairNonce)
   }
   if (type === 'append') {
-    if (fields.data.length) fields.data = fields.data.map(entry => ({ entry }))
-    else delete fields.data
+    if (fields.data.length) {
+      fields.data = fields.data.map(item => ({ term: item.term, entry: asBuffer(item.entry) }))
+    } else {
+      delete fields.data
+    }
   }
   if (name === 'cmd_ack') fields.results = fields.results.map(bytes => [0, bytes])
   if (name === 'repair_inventory_ack') fields.ready = true

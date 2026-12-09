@@ -81,7 +81,7 @@ test('append and trim validate arguments', (t) => {
   }
 
   t.throws(() => log.append('nope'), /data must be object/, 'append requires an object')
-  t.throws(() => log.append({ entry: 'nope' }), /entry must be buffer/,
+  t.throws(() => log.append({ term: 1n, entry: 'nope' }), /entry must be buffer/,
     'append requires a buffer payload')
   t.throws(() => log.append(Buffer.alloc(0), -1n), /seq must be >= 0/,
     'append rejects negative seq')
@@ -96,7 +96,7 @@ test('append and trim validate arguments', (t) => {
     () => log.appendBatch([]), /length > 0/, 'batch empty data')
   t.throws(() => log.appendBatch([toEntry(Buffer.alloc(0)), 'nope']), /data must be object/,
     'batch requires objects')
-  t.throws(() => log.appendBatch([{ entry: 'nope' }]), /entry must be buffer/,
+  t.throws(() => log.appendBatch([{ term: 1n, entry: 'nope' }]), /entry must be buffer/,
     'batch requires buffer payloads')
   throwsInvalidArgument(
     () => log.appendBatch([toEntry(Buffer.alloc(0))], 1n),

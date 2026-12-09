@@ -165,6 +165,9 @@ pub enum Task {
         kind: AppendKind,
         error: Option<Error>,
     },
+    RetryNoop {
+        term: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +203,7 @@ pub struct PendingRequest {
 pub enum AppendKind {
     Command { id: u64 },
     RepairBegin { id: u64 },
+    Noop { term: i64 },
 }
 #[derive(Clone, Debug)]
 pub(crate) enum CallTarget {
@@ -268,6 +272,7 @@ pub struct Engine {
     pub leader: Option<String>,
     pub term: i64,
     pub commit_seq: i64,
+    pub commit_term: i64,
     pub run: Option<String>,
     pub ready: bool,
     pub repair_needed: bool,
@@ -337,6 +342,7 @@ impl Engine {
             term: store.log.election.term,
             voted_for: store.log.election.voted_for.clone(),
             commit_seq,
+            commit_term: -1,
             run: None,
             ready: false,
             established: false,
@@ -575,10 +581,6 @@ impl Engine {
             } => self.receive_apply_error(ctx, cid, tick_count, error),
             Task::Repair(task) => self.repair_task(ctx, task),
             Task::Election => {
-                if self.run.is_some() {
-                    self.fatal(ctx, Error::new(Code::NotLeader, "follower lost its run"));
-                    return Ok(());
-                }
                 self.vote_self(ctx)?;
                 self.reset_election(ctx)?;
                 Ok(())
@@ -649,6 +651,12 @@ impl Engine {
                 Ok(())
             }
             Task::AppendComplete { kind, error } => self.append_complete(ctx, kind, error),
+            Task::RetryNoop { term } => {
+                if self.state == State::Leader && self.term == term {
+                    self.append_noop(ctx)?;
+                }
+                Ok(())
+            }
         }
     }
 }

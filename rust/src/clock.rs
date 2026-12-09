@@ -85,7 +85,7 @@ pub struct RunClock {
     role: Option<State>,
     run: Option<String>,
     leader: Option<String>,
-    run_origin: Option<u64>,
+    run_origin: Option<i128>,
     last_now: u64,
 
     synced: bool,
@@ -202,13 +202,24 @@ impl RunClock {
             if self.role == Some(State::Leader) && self.run.as_deref() == Some(run) {
                 return Ok(StatusAction::Unchanged);
             }
+            let same_run = self.run.as_deref() == Some(run);
+            let was_ready = same_run && (self.role == Some(State::Leader) || self.synced);
+            let carry = if was_ready {
+                self.now(true)?.unwrap_or(self.last_now)
+            } else {
+                0
+            };
             self.reset();
             self.role = Some(State::Leader);
             self.run = Some(run.to_owned());
             self.leader = Some(self.id.clone());
-            self.run_origin = Some((self.mono)());
-            self.last_now = 0;
-            return Ok(StatusAction::LeaderReady(run.to_owned()));
+            self.run_origin = Some((self.mono)() as i128 - carry as i128);
+            self.last_now = carry;
+            return Ok(if was_ready {
+                StatusAction::Cleared
+            } else {
+                StatusAction::LeaderReady(run.to_owned())
+            });
         }
         if status.state == State::Follower
             && let Some(leader) = status.leader.as_deref()
@@ -219,6 +230,28 @@ impl RunClock {
             {
                 return Ok(StatusAction::Unchanged);
             }
+            if self.run.as_deref() == Some(run) && (self.role == Some(State::Leader) || self.synced)
+            {
+                let carry = self.now(true)?.unwrap_or(self.last_now);
+                self.role = Some(State::Follower);
+                self.leader = Some(leader.to_owned());
+                self.base_mono = (self.mono)() as i128;
+                self.base_run = carry as i128;
+                self.last_now = carry;
+                self.rate_ppb = self.skew_ppb;
+                self.synced = true;
+                self.window.clear();
+                self.pending.clear();
+                self.skew_ref = None;
+                self.last_skew_update_t = None;
+                self.probe_delay = self.clock_sync_interval;
+                self.burst_remaining = BURST_COUNT;
+                self.samples.clear();
+                return match self.probe()? {
+                    Some((outbound, delay)) => Ok(StatusAction::Probe { outbound, delay }),
+                    None => Ok(StatusAction::Cleared),
+                };
+            }
             self.reset();
             self.role = Some(State::Follower);
             self.run = Some(run.to_owned());
@@ -228,6 +261,20 @@ impl RunClock {
                 Some((outbound, delay)) => Ok(StatusAction::Probe { outbound, delay }),
                 None => Ok(StatusAction::Cleared),
             };
+        }
+        if self.run.as_deref() == Some(run) && (self.role == Some(State::Leader) || self.synced) {
+            let carry = self.now(true)?.unwrap_or(self.last_now);
+            self.role = Some(State::Follower);
+            self.leader = None;
+            self.base_mono = (self.mono)() as i128;
+            self.base_run = carry as i128;
+            self.last_now = carry;
+            self.rate_ppb = self.skew_ppb;
+            self.synced = true;
+            self.window.clear();
+            self.pending.clear();
+            self.samples.clear();
+            return Ok(StatusAction::Cleared);
         }
         let had_state = self.role.is_some() || self.run.is_some();
         self.reset();
@@ -251,7 +298,7 @@ impl RunClock {
         }
         if self.role == Some(State::Leader) {
             let origin = self.run_origin.unwrap_or(0);
-            let elapsed = (self.mono)().saturating_sub(origin);
+            let elapsed = u64::try_from(((self.mono)() as i128 - origin).max(0)).unwrap_or(u64::MAX);
             let value = elapsed.max(self.last_now);
             self.last_now = value;
             return Ok(Some(value));

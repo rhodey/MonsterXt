@@ -369,6 +369,13 @@ impl<G: Guest> Apply<G> {
                 data,
                 ..
             } => {
+                if offset == 0
+                    && self.staging.as_ref().is_some_and(|s| {
+                        s.run != run || s.seq != seq || s.checkpoint_digest != checkpoint_digest
+                    })
+                {
+                    self.staging = None;
+                }
                 let staging = self.staging.get_or_insert_with(|| Staging {
                     run: run.clone(),
                     seq,

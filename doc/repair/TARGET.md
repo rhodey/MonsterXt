@@ -5,7 +5,7 @@ Trivial helpers are omitted; nested callbacks are covered by their enclosing fun
 
 ## `start`
 
-Starts a target repair attempt or repeats an installed confirmation. Total deadline expiry is fatal with `REPAIR_TIMEOUT`.
+Starts a target repair attempt, switches donor cleanly if a new leader announces the same run before installation begins, or repeats an installed confirmation. Total deadline expiry is fatal with `REPAIR_TIMEOUT`.
 
 ### findings
 

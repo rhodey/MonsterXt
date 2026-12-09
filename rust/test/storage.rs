@@ -19,6 +19,7 @@ fn checkpoint() -> Result<ProtocolStore> {
     .encode()?;
     store.log.append(
         &monsterxt::log::LogEntry {
+            term: 1,
             entry: entry.clone(),
         },
         None,
@@ -142,9 +143,13 @@ fn install_rejects_nonmarker_or_pending_command_or_wrong_head() -> Result<()> {
                     .execute("UPDATE monsterft_meta SET pending_cmd_seq=1", [])?;
             }
             _ => {
-                donor
-                    .log
-                    .append(&monsterxt::log::LogEntry { entry: vec![] }, None)?;
+                donor.log.append(
+                    &monsterxt::log::LogEntry {
+                        term: 1,
+                        entry: vec![],
+                    },
+                    None,
+                )?;
             }
         }
         let image = donor.log.image()?;
