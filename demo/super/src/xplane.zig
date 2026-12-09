@@ -4,7 +4,7 @@ const sys = @import("sys.zig");
 pub const DEFAULT_ADDR = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = 49000 };
 
 /// Ordered X-Plane 12 dataref subscriptions used by the flight bridge.
-pub const TELEMETRY_DATAREFS = [_][]const u8{
+pub const SIM_DATAREFS = [_][]const u8{
     "sim/flightmodel/position/phi", // 0: roll (deg, + right)
     "sim/flightmodel/position/theta", // 1: pitch (deg, + up)
     "sim/flightmodel/position/psi", // 2: true heading (deg)
@@ -43,7 +43,7 @@ pub const FlightState = struct {
     }
 
     pub fn apply(self: *FlightState, index: i32, value: f32) void {
-        if (index < 0 or index >= TELEMETRY_DATAREFS.len) return;
+        if (index < 0 or index >= SIM_DATAREFS.len) return;
         const u: u5 = @intCast(index);
         self.seen_mask |= (@as(u32, 1) << u);
         switch (index) {
@@ -90,14 +90,14 @@ pub const XPlaneUdp = struct {
         sys.udpSendTo(self.fd, &buf, self.target);
     }
 
-    pub fn subscribeTelemetry(self: XPlaneUdp, freq_hz: i32) void {
-        for (TELEMETRY_DATAREFS, 0..) |dref, i| {
+    pub fn subscribeDatarefs(self: XPlaneUdp, freq_hz: i32) void {
+        for (SIM_DATAREFS, 0..) |dref, i| {
             self.sendRref(@intCast(i), freq_hz, dref);
         }
     }
 
-    pub fn unsubscribeTelemetry(self: XPlaneUdp) void {
-        self.subscribeTelemetry(0);
+    pub fn unsubscribeDatarefs(self: XPlaneUdp) void {
+        self.subscribeDatarefs(0);
     }
 
     /// Write a writable float dataref via DREF.

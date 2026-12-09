@@ -5,9 +5,6 @@ pub const INPUT_KIND_SENSOR: u32 = 1;
 pub const INPUT_KIND_COMMAND: u32 = 2;
 pub const INPUT_KIND_COMMAND_BATCH: u32 = 3;
 
-pub const AIRCRAFT_C172: u32 = 0;
-pub const AIRCRAFT_F14: u32 = 1;
-
 pub const MODE_LEVEL_HOLD: u32 = 0;
 pub const MODE_ORBIT: u32 = 1;
 pub const MODE_AILERON_ROLL: u32 = 2;
@@ -20,8 +17,8 @@ pub const PHASE_EXEC: u32 = 2;
 pub const PHASE_RECOVER: u32 = 3;
 
 const SENSOR_INPUT_SIZE: usize = 136;
-pub const COMMAND_INPUT_SIZE: usize = 40;
-pub const COMMAND_BATCH_SIZE: usize = 128;
+pub const COMMAND_INPUT_SIZE: usize = 32;
+pub const COMMAND_BATCH_SIZE: usize = 104;
 pub const CONTROL_OUTPUT_SIZE: usize = 40;
 
 /// Standard IEEE 802.3 CRC32 (matches step.c and Zig std.hash.Crc32).
@@ -136,7 +133,6 @@ pub fn encode_command_batch(cmds: &[[u8; COMMAND_INPUT_SIZE]]) -> [u8; COMMAND_B
 }
 
 pub fn encode_command_input_with_crc(
-    aircraft: u32,
     mode: u32,
     mission_seq: u64,
     target_alt_ft: f32,
@@ -151,13 +147,12 @@ pub fn encode_command_input_with_crc(
     buf[16..20].copy_from_slice(&target_alt_ft.to_le_bytes());
     buf[20..24].copy_from_slice(&target_ias_kt.to_le_bytes());
     buf[24..28].copy_from_slice(&param_deg.to_le_bytes());
-    buf[28..32].copy_from_slice(&aircraft.to_le_bytes());
-    buf[32..36].copy_from_slice(&cmd_crc32.to_le_bytes());
+    buf[28..32].copy_from_slice(&cmd_crc32.to_le_bytes());
     buf
 }
 
+#[cfg(test)]
 pub fn encode_command_input(
-    aircraft: u32,
     mode: u32,
     mission_seq: u64,
     target_alt_ft: f32,
@@ -165,7 +160,6 @@ pub fn encode_command_input(
     param_deg: f32,
 ) -> [u8; COMMAND_INPUT_SIZE] {
     let mut buf = encode_command_input_with_crc(
-        aircraft,
         mode,
         mission_seq,
         target_alt_ft,
@@ -173,14 +167,14 @@ pub fn encode_command_input(
         param_deg,
         0,
     );
-    let sum = crc32(&buf[0..32]);
-    buf[32..36].copy_from_slice(&sum.to_le_bytes());
+    let sum = crc32(&buf[0..28]);
+    buf[28..32].copy_from_slice(&sum.to_le_bytes());
     buf
 }
 
 pub fn verify_command_crc(bytes: &[u8; COMMAND_INPUT_SIZE]) -> bool {
-    let got = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
-    got == crc32(&bytes[0..32])
+    let got = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+    got == crc32(&bytes[0..28])
 }
 
 pub fn command_mission_seq(bytes: &[u8; COMMAND_INPUT_SIZE]) -> u64 {
@@ -303,7 +297,6 @@ impl AutopilotWasm {
 
     pub fn send_command(
         &mut self,
-        aircraft: u32,
         mode: u32,
         mission_seq: u64,
         target_alt_ft: f32,
@@ -311,7 +304,6 @@ impl AutopilotWasm {
         param_deg: f32,
     ) -> io::Result<ControlOutput> {
         let bytes = encode_command_input(
-            aircraft,
             mode,
             mission_seq,
             target_alt_ft,
@@ -349,18 +341,17 @@ mod tests {
     #[test]
     fn stall_recovery_and_triplex_median_voting() {
         let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        ap.send_command(AIRCRAFT_C172, MODE_ORBIT, 1, 4000.0, 100.0, 20.0)
-            .expect("set orbit command");
-
+        // F-14 defaults straight to ORBIT (9000 ft, 350 kt, 25 deg bank) on boot.
         let low_speed = ImuSample {
             roll_deg: 0.0,
             pitch_deg: 2.0,
             heading_deg: 180.0,
-            ias_kt: 46.0,
-            alt_ft: 4000.0,
+            ias_kt: 150.0,
+            alt_ft: 9000.0,
             ..Default::default()
         };
         let out = ap.step_sensor(0.05, &[low_speed]).expect("step low speed");
+        assert_eq!(out.mode, MODE_ORBIT);
         assert_eq!(out.throttle, 1.0);
         assert!(
             out.pitch < 0.0,
@@ -369,11 +360,11 @@ mod tests {
         );
 
         let good = ImuSample {
-            roll_deg: 20.0,
+            roll_deg: 25.0,
             pitch_deg: 1.5,
             heading_deg: 180.0,
-            ias_kt: 100.0,
-            alt_ft: 4000.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
             ..Default::default()
         };
         let bad = ImuSample {
@@ -394,11 +385,9 @@ mod tests {
     #[test]
     fn f14_aerobatic_maneuvers_complete_and_return_to_orbit() {
         let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        ap.send_command(AIRCRAFT_F14, MODE_ORBIT, 1, 8000.0, 350.0, 25.0)
-            .expect("init f14 orbit");
 
         // Trigger aileron roll and feed synthetic roll-rate response until completion.
-        ap.send_command(AIRCRAFT_F14, MODE_AILERON_ROLL, 2, 0.0, 0.0, 1.0)
+        ap.send_command(MODE_AILERON_ROLL, 1, 0.0, 0.0, 1.0)
             .expect("command roll");
         let entry = ImuSample {
             roll_deg: 0.0,
@@ -424,7 +413,7 @@ mod tests {
         assert_eq!(last.phase, PHASE_RECOVER);
 
         // Trigger vertical loop and verify body-rate pitch completion without gimbal issues.
-        ap.send_command(AIRCRAFT_F14, MODE_LOOP, 3, 0.0, 0.0, 1.0)
+        ap.send_command(MODE_LOOP, 2, 0.0, 0.0, 1.0)
             .expect("command loop");
         let loop_entry = ImuSample {
             roll_deg: 0.0,
@@ -455,16 +444,17 @@ mod tests {
     #[test]
     fn wasm_rejects_corrupt_rf_command_crc_and_stamps_valid_output_crc() {
         let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        // Base config with mission_seq=0 succeeds once with valid CRC32.
-        let base = ap
-            .send_command(AIRCRAFT_F14, MODE_ORBIT, 0, 9000.0, 350.0, 25.0)
-            .expect("base command");
-        assert!(verify_control_output_crc(&base));
-        assert_eq!(base.mode, MODE_ORBIT);
+        // mission_seq=0 is ignored (every real RF command starts at mission_seq >= 1).
+        let zero_seq = ap
+            .send_command(MODE_LOOP, 0, 0.0, 0.0, 1.0)
+            .expect("mission_seq=0 ignored");
+        assert!(verify_control_output_crc(&zero_seq));
+        assert_eq!(zero_seq.mode, MODE_ORBIT);
+        assert_eq!(zero_seq.mission_seq, 0);
 
         // Corrupt RF command (flipped CRC32) for MODE_LOOP must be ignored deterministically.
-        let mut bad = encode_command_input(AIRCRAFT_F14, MODE_LOOP, 1, 0.0, 0.0, 1.0);
-        bad[32] ^= 0xFF;
+        let mut bad = encode_command_input(MODE_LOOP, 1, 0.0, 0.0, 1.0);
+        bad[28] ^= 0xFF;
         assert!(!verify_command_crc(&bad));
         let rejected = ap.step_raw(&bad).expect("corrupt command does not trap");
         assert_eq!(rejected.mode, MODE_ORBIT);
@@ -473,16 +463,16 @@ mod tests {
 
         // Valid CRC32 for the same mission_seq=1 is accepted cleanly.
         let accepted = ap
-            .send_command(AIRCRAFT_F14, MODE_LOOP, 1, 0.0, 0.0, 1.0)
+            .send_command(MODE_LOOP, 1, 0.0, 0.0, 1.0)
             .expect("valid loop");
         assert_eq!(accepted.mode, MODE_LOOP);
         assert_eq!(accepted.mission_seq, 1);
         assert!(verify_control_output_crc(&accepted));
 
         // Command batch voting: 1 bad-CRC copy + 2 valid copies -> accepts valid majority under SYNC.
-        let good_roll = encode_command_input(AIRCRAFT_F14, MODE_AILERON_ROLL, 2, 0.0, 0.0, 1.0);
-        let mut bad_batch_item = encode_command_input(AIRCRAFT_F14, MODE_BARREL_ROLL, 2, 0.0, 0.0, -1.0);
-        bad_batch_item[32] ^= 0xAA;
+        let good_roll = encode_command_input(MODE_AILERON_ROLL, 2, 0.0, 0.0, 1.0);
+        let mut bad_batch_item = encode_command_input(MODE_BARREL_ROLL, 2, 0.0, 0.0, -1.0);
+        bad_batch_item[28] ^= 0xAA;
         let batch = encode_command_batch(&[bad_batch_item, good_roll, good_roll]);
         let voted = ap.step_raw(&batch).expect("command batch");
         assert_eq!(voted.mode, MODE_AILERON_ROLL);

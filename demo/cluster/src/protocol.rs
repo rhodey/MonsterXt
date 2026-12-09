@@ -74,7 +74,6 @@ pub enum SimToNode {
         sample: ImuSample,
     },
     Command {
-        aircraft: u32,
         mode: u32,
         mission_seq: u64,
         target_alt_ft: f32,
@@ -125,13 +124,12 @@ pub enum NodeToSim {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SimToFt {
     IssueManeuver {
-        aircraft: u32,
         mode: u32,
         target_alt_ft: f32,
         target_ias_kt: f32,
         param_deg: f32,
     },
-    RecordTelemetry {
+    RecordBlackBox {
         xt_run: String,
         xt_seq: i64,
         mode: String,
@@ -149,11 +147,11 @@ pub enum SimToFt {
     },
 }
 
-/// Durable confirmations and cluster status emitted by MonsterFt Ground Control nodes.
+/// Durable confirmations and cluster change notices emitted by MonsterFt Ground Control nodes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FtToSim {
-    Status {
+    FtChange {
         from: String,
         state: String,
         leader: Option<String>,
@@ -164,7 +162,6 @@ pub enum FtToSim {
         from: String,
         ft_seq: i64,
         mission_seq: u64,
-        aircraft: u32,
         mode: u32,
         target_alt_ft: f32,
         target_ias_kt: f32,
@@ -174,7 +171,7 @@ pub enum FtToSim {
         from: String,
         ft_seq: i64,
         missions: i64,
-        telemetry_rows: i64,
+        black_box_rows: i64,
         faults: i64,
     },
     Fault {
@@ -202,7 +199,6 @@ pub struct ImuFrame {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RfCommand {
-    pub aircraft: u32,
     pub mode: u32,
     pub mission_seq: u64,
     pub target_alt_ft: f32,

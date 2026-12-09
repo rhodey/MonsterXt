@@ -3,9 +3,6 @@ const posix = std.posix;
 const sys = @import("sys.zig");
 const voter_mod = @import("voter.zig");
 
-const AIRCRAFT_C172: u32 = 0;
-const AIRCRAFT_F14: u32 = 1;
-
 // Must match demo/autopilot/step.c & demo/cluster/src/autopilot.rs!
 const MODE_LEVEL_HOLD: u32 = 0;
 const MODE_ORBIT: u32 = 1;
@@ -44,11 +41,8 @@ fn phaseName(phase: u32) []const u8 {
     };
 }
 
-fn insideStartBox(aircraft: u32, alt_ft: f32) bool {
-    if (aircraft == AIRCRAFT_F14) {
-        return alt_ft >= 7000.0 and alt_ft <= 12000.0;
-    }
-    return alt_ft >= 2800.0 and alt_ft <= 5000.0;
+fn insideStartBox(alt_ft: f32) bool {
+    return alt_ft >= 7000.0 and alt_ft <= 12000.0;
 }
 
 fn nodeIndex(id: []const u8) usize {
@@ -71,7 +65,6 @@ const Config = struct {
     xplane_addr: []const u8 = "127.0.0.1:49000",
     hz: i32 = 30,
     seconds: u64 = 0,
-    aircraft: u32 = AIRCRAFT_F14,
     mode: u32 = MODE_ORBIT,
     show: bool = true,
     target_alt_ft: f32 = 0.0,
@@ -110,7 +103,6 @@ const ControlOutput = struct {
 };
 
 const PendingRfCmd = struct {
-    aircraft: u32,
     mode: u32,
     mission_seq: u64,
     target_alt_ft: f32,
@@ -195,7 +187,6 @@ fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: S
 
 fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd) void {
     const crc = voter_mod.rfCommandCrc32(
-        cmd.aircraft,
         cmd.mode,
         cmd.mission_seq,
         cmd.target_alt_ft,
@@ -206,22 +197,29 @@ fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd)
         sendJson(
             fd,
             dest,
-            "{{\"type\":\"command\",\"aircraft\":{d},\"mode\":{d},\"mission_seq\":{d},\"target_alt_ft\":{d},\"target_ias_kt\":{d},\"param_deg\":{d},\"crc32\":{d}}}",
-            .{ cmd.aircraft, cmd.mode, cmd.mission_seq, cmd.target_alt_ft, cmd.target_ias_kt, cmd.param_deg, crc },
+            "{{\"type\":\"command\",\"mode\":{d},\"mission_seq\":{d},\"target_alt_ft\":{d},\"target_ias_kt\":{d},\"param_deg\":{d},\"crc32\":{d}}}",
+            .{ cmd.mode, cmd.mission_seq, cmd.target_alt_ft, cmd.target_ias_kt, cmd.param_deg, crc },
         );
     }
 }
 
-fn sendFtIssueManeuver(fd: sys.fd_t, dest: sys.SockAddrV4, aircraft: u32, mode: u32, param_deg: f32) void {
+fn sendFtIssueManeuver(
+    fd: sys.fd_t,
+    dest: sys.SockAddrV4,
+    mode: u32,
+    target_alt_ft: f32,
+    target_ias_kt: f32,
+    param_deg: f32,
+) void {
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"issue_maneuver\",\"aircraft\":{d},\"mode\":{d},\"target_alt_ft\":0.0,\"target_ias_kt\":0.0,\"param_deg\":{d:.2}}}",
-        .{ aircraft, mode, param_deg },
+        "{{\"type\":\"issue_maneuver\",\"mode\":{d},\"target_alt_ft\":{d},\"target_ias_kt\":{d},\"param_deg\":{d}}}",
+        .{ mode, target_alt_ft, target_ias_kt, param_deg },
     );
 }
 
-fn sendFtRecordTelemetry(
+fn sendFtRecordBlackBox(
     fd: sys.fd_t,
     dest: sys.SockAddrV4,
     xt_run: []const u8,
@@ -233,7 +231,7 @@ fn sendFtRecordTelemetry(
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"record_telemetry\",\"xt_run\":\"{s}\",\"xt_seq\":{d},\"mode\":\"{s}\",\"alt_ft\":{d:.1},\"ias_kt\":{d:.1},\"roll_deg\":{d:.1},\"pitch_deg\":{d:.1},\"imu_count\":{d}}}",
+        "{{\"type\":\"record_black_box\",\"xt_run\":\"{s}\",\"xt_seq\":{d},\"mode\":\"{s}\",\"alt_ft\":{d:.1},\"ias_kt\":{d:.1},\"roll_deg\":{d:.1},\"pitch_deg\":{d:.1},\"imu_count\":{d}}}",
         .{ xt_run, xt_seq, mode, sim.alt_ft, sim.ias_kt, sim.roll_deg, sim.pitch_deg, imu_count },
     );
 }
@@ -259,19 +257,19 @@ fn spawnSuperNode(
     extra_val: []const u8,
     local_port: u16,
     bridge_bind_port: u16,
-    bridge_target_port: u16,
+    out_target_port: u16,
     tcp_base_port: u16,
     laptop_timeouts: bool,
 ) !sys.pid_t {
     var local_port_s: [16]u8 = undefined;
     var bridge_bind_s: [32]u8 = undefined;
-    var bridge_addr_s: [32]u8 = undefined;
+    var out_addr_s: [32]u8 = undefined;
     var listen_tcp_s: [32]u8 = undefined;
     var peer_s: [2][48]u8 = undefined;
 
     const lp = try std.fmt.bufPrint(&local_port_s, "{d}", .{local_port});
     const bb = try std.fmt.bufPrint(&bridge_bind_s, "127.0.0.1:{d}", .{bridge_bind_port});
-    const ba = try std.fmt.bufPrint(&bridge_addr_s, "127.0.0.1:{d}", .{bridge_target_port});
+    const oa = try std.fmt.bufPrint(&out_addr_s, "127.0.0.1:{d}", .{out_target_port});
     const lt = try std.fmt.bufPrint(&listen_tcp_s, "127.0.0.1:{d}", .{tcp_base_port + idx});
 
     var argv: std.ArrayList([]const u8) = .empty;
@@ -285,7 +283,7 @@ fn spawnSuperNode(
         extra_flag,      extra_val,
         "--local-port",  lp,
         "--bridge-bind", bb,
-        "--bridge-addr", ba,
+        "--out-addr",    oa,
         "--listen-tcp",  lt,
     });
 
@@ -377,13 +375,12 @@ fn usage() noreturn {
     std.debug.print(
         \\Usage: demo [options]
         \\  --addr HOST:PORT        X-Plane 12 UDP address (default 127.0.0.1:49000)
-        \\  --hz N                  Telemetry frequency in Hz (default 30)
+        \\  --hz N                  Sim dataref frequency in Hz (default 30)
         \\  --seconds N             Run duration in seconds (default 0 = Ctrl+C)
-        \\  --aircraft c172|f14     Aircraft profile (default f14)
         \\  --mode orbit|level|roll|barrel|loop|show  (default show)
         \\  --alt FT                Target altitude in feet (default 0 = box center)
-        \\  --ias KT                Target IAS in knots (default 100 c172, 350 f14)
-        \\  --bank DEG              Orbit bank angle (default 20 c172, 25 f14)
+        \\  --ias KT                Target IAS in knots (default 350)
+        \\  --bank DEG              Orbit bank angle (default 25)
         \\  --hdg DEG               Target heading for --mode level
         \\  --chaos                 Enable automated 9-fault Chaos Director
         \\  --no-gcs                Run MonsterXt only (no MonsterFt Ground Control)
@@ -427,9 +424,6 @@ pub fn main(init: std.process.Init) !void {
             cfg.hz = try std.fmt.parseInt(i32, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--seconds")) {
             cfg.seconds = try std.fmt.parseInt(u64, next(args, &i), 10);
-        } else if (std.mem.eql(u8, a, "--aircraft")) {
-            const v = next(args, &i);
-            if (std.mem.eql(u8, v, "c172")) cfg.aircraft = AIRCRAFT_C172 else if (std.mem.eql(u8, v, "f14")) cfg.aircraft = AIRCRAFT_F14 else usage();
         } else if (std.mem.eql(u8, a, "--mode")) {
             const v = next(args, &i);
             cfg.show = false;
@@ -479,8 +473,8 @@ pub fn main(init: std.process.Init) !void {
     const ft_bin = try std.fs.path.join(arena, &.{ cluster_dir, "ft-node" });
 
     // Director UDP sockets:
-    // - dir_udp (49300): receives mirrored Xt events + telemetry from flight-bridge (or direct Xt in --no-xplane).
-    // - ft_udp (49200): receives Ft Ground Control events directly from Ft super-nodes.
+    // - dir_udp (49300): receives mirrored Xt messages + sim_state from flight-bridge (or direct Xt in --no-xplane).
+    // - ft_udp (49200): receives Ft Ground Control messages directly from Ft super-nodes.
     const dir_udp = try sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = DIRECTOR_UDP_PORT });
     defer sys.closeFd(dir_udp);
     const ft_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_FT_PORT });
@@ -557,23 +551,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const ias_kt = cfg.ias_kt orelse (if (cfg.aircraft == AIRCRAFT_F14) @as(f32, 350.0) else @as(f32, 100.0));
-    const bank_deg = cfg.bank_deg orelse (if (cfg.aircraft == AIRCRAFT_F14) @as(f32, 25.0) else @as(f32, 20.0));
-    const base_mode = if (cfg.show) MODE_ORBIT else cfg.mode;
-    const base_param = if (base_mode == MODE_LEVEL_HOLD) cfg.hdg_deg else bank_deg;
-    const base_cmd = PendingRfCmd{
-        .aircraft = cfg.aircraft,
-        .mode = base_mode,
-        .mission_seq = 0,
-        .target_alt_ft = cfg.target_alt_ft,
-        .target_ias_kt = ias_kt,
-        .param_deg = base_param,
-    };
+    const ias_kt = cfg.ias_kt orelse @as(f32, 350.0);
+    const bank_deg = cfg.bank_deg orelse @as(f32, 25.0);
+    const manual_param = if (cfg.mode == MODE_LEVEL_HOLD) cfg.hdg_deg else if (cfg.mode == MODE_ORBIT) bank_deg else @as(f32, 1.0);
+    var manual_cmd_sent = cfg.show or (cfg.mode == MODE_ORBIT and cfg.target_alt_ft == 0.0 and cfg.ias_kt == null and cfg.bank_deg == null);
 
     std.debug.print(
-        "[demo] Director active (aircraft={s}, mode={s}, gcs={any}, chaos={any}, xplane={any})\n",
+        "[demo] Director active (aircraft=f14, mode={s}, gcs={any}, chaos={any}, xplane={any})\n",
         .{
-            if (cfg.aircraft == AIRCRAFT_F14) "f14" else "c172",
             if (cfg.show) "SHOW" else modeName(cfg.mode),
             cfg.use_gcs,
             cfg.chaos,
@@ -589,7 +574,7 @@ pub fn main(init: std.process.Init) !void {
     const start_ms = sys.nowMs();
     var last_print_ms = start_ms;
     var last_synth_ms = start_ms;
-    var last_ft_telem_ms = start_ms;
+    var last_ft_black_box_ms = start_ms;
     var synth_tick: u64 = 0;
 
     var xt_leader: SmallStr = .{};
@@ -663,7 +648,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // 2. Drain MonsterFt Ground Control events.
+        // 2. Drain MonsterFt Ground Control messages (ft_change, maneuver_committed, black_box_stats, fault).
         while (sys.udpRecv(ft_udp, &udp_buf)) |pkt| {
             const FtMsg = struct {
                 type: []const u8,
@@ -674,13 +659,12 @@ pub fn main(init: std.process.Init) !void {
                 followers: []const []const u8 = &.{},
                 ft_seq: i64 = 0,
                 mission_seq: u64 = 0,
-                aircraft: u32 = 0,
                 mode: u32 = 0,
                 target_alt_ft: f32 = 0,
                 target_ias_kt: f32 = 0,
                 param_deg: f32 = 0,
                 missions: i64 = 0,
-                telemetry_rows: i64 = 0,
+                black_box_rows: i64 = 0,
                 faults: i64 = 0,
                 kind: ?[]const u8 = null,
                 detail: ?[]const u8 = null,
@@ -690,7 +674,7 @@ pub fn main(init: std.process.Init) !void {
             const m = parsed.value;
             const from = m.from orelse "?";
 
-            if (std.mem.eql(u8, m.type, "status")) {
+            if (std.mem.eql(u8, m.type, "ft_change")) {
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
@@ -711,7 +695,6 @@ pub fn main(init: std.process.Init) !void {
                 ft_maneuver_inflight_ms = null;
                 ft_missions = @intCast(m.mission_seq);
                 const rf_cmd = PendingRfCmd{
-                    .aircraft = m.aircraft,
                     .mode = m.mode,
                     .mission_seq = m.mission_seq,
                     .target_alt_ft = m.target_alt_ft,
@@ -733,7 +716,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
                 ft_missions = m.missions;
-                ft_db_rows = m.telemetry_rows;
+                ft_db_rows = m.black_box_rows;
                 ft_faults = m.faults;
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 std.debug.print("[FT-GCS] FAULT ft-{s} kind={s}: {s}\n", .{ from, m.kind orelse "?", m.detail orelse "" });
@@ -852,9 +835,6 @@ pub fn main(init: std.process.Init) !void {
                             "[XT-FCC] NEW LEADER xt-{s} run={s} followers={s} clock={s}\n",
                             .{ from, run_s, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
                         );
-                        if (rf_up) {
-                            broadcastRfCommand(dir_udp, cfg.xt_addrs, base_cmd);
-                        }
                         if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                             sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, "leader_elected", run_s);
                         }
@@ -916,11 +896,11 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        // 6. Periodic 1.5s black-box telemetry downlink: Xt -> Radio -> Ft SQLite.
-        if (cfg.use_gcs and rf_up and control_fresh and (t - last_ft_telem_ms) >= 1500 and !ft_leader.isEmpty()) {
+        // 6. Periodic 1.5s black-box downlink: Xt -> Radio -> Ft SQLite.
+        if (cfg.use_gcs and rf_up and control_fresh and (t - last_ft_black_box_ms) >= 1500 and !ft_leader.isEmpty()) {
             if (last_control) |out| {
-                last_ft_telem_ms = t;
-                sendFtRecordTelemetry(
+                last_ft_black_box_ms = t;
+                sendFtRecordBlackBox(
                     ft_udp,
                     cfg.ft_addrs[nodeIndex(ft_leader.slice())],
                     if (xt_run.isEmpty()) "-" else xt_run.slice(),
@@ -936,8 +916,36 @@ pub fn main(init: std.process.Init) !void {
             if (t - at >= 2000) ft_maneuver_inflight_ms = null;
         }
 
-        // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
-        if (cfg.show and control_fresh and insideStartBox(cfg.aircraft, sim.alt_ft)) {
+        // 7a. One-shot manual mode command (when user runs a non-show --mode or custom --alt/--ias/--bank).
+        if (!manual_cmd_sent and control_fresh and ft_maneuver_inflight_ms == null) {
+            if (cfg.use_gcs) {
+                if (!ft_leader.isEmpty()) {
+                    manual_cmd_sent = true;
+                    ft_maneuver_inflight_ms = t;
+                    sendFtIssueManeuver(
+                        ft_udp,
+                        cfg.ft_addrs[nodeIndex(ft_leader.slice())],
+                        cfg.mode,
+                        cfg.target_alt_ft,
+                        ias_kt,
+                        manual_param,
+                    );
+                }
+            } else if (rf_up) {
+                manual_cmd_sent = true;
+                local_mission_seq += 1;
+                broadcastRfCommand(dir_udp, cfg.xt_addrs, .{
+                    .mode = cfg.mode,
+                    .mission_seq = local_mission_seq,
+                    .target_alt_ft = cfg.target_alt_ft,
+                    .target_ias_kt = ias_kt,
+                    .param_deg = manual_param,
+                });
+            }
+        }
+
+        // 7b. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
+        if (cfg.show and control_fresh and insideStartBox(sim.alt_ft)) {
             if (last_control) |out| {
                 if (out.phase == PHASE_IDLE) {
                     const idle_start = show_idle_since_ms orelse blk: {
@@ -956,8 +964,9 @@ pub fn main(init: std.process.Init) !void {
                                 sendFtIssueManeuver(
                                     ft_udp,
                                     cfg.ft_addrs[nodeIndex(ft_leader.slice())],
-                                    cfg.aircraft,
                                     next_mode,
+                                    0.0,
+                                    0.0,
                                     dir,
                                 );
                             }
@@ -968,7 +977,6 @@ pub fn main(init: std.process.Init) !void {
                                 .{ local_mission_seq, modeName(next_mode), dir },
                             );
                             broadcastRfCommand(dir_udp, cfg.xt_addrs, .{
-                                .aircraft = cfg.aircraft,
                                 .mode = next_mode,
                                 .mission_seq = local_mission_seq,
                                 .target_alt_ft = 0.0,

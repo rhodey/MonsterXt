@@ -63,24 +63,22 @@ pub fn imuSampleCrc32(
     return std.hash.Crc32.hash(&buf);
 }
 
-/// Compute IEEE 802.3 CRC32 over the canonical 32-byte little-endian `struct command_input`
+/// Compute IEEE 802.3 CRC32 over the canonical 28-byte little-endian `struct command_input`
 /// prefix expected by `demo/autopilot/step.c` (`INPUT_KIND_COMMAND = 2`).
 pub fn rfCommandCrc32(
-    aircraft: u32,
     mode: u32,
     mission_seq: u64,
     target_alt_ft: f32,
     target_ias_kt: f32,
     param_deg: f32,
 ) u32 {
-    var buf: [32]u8 = undefined;
+    var buf: [28]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], 2, .little); // INPUT_KIND_COMMAND = 2
     std.mem.writeInt(u32, buf[4..8], mode, .little);
     std.mem.writeInt(u64, buf[8..16], mission_seq, .little);
     std.mem.writeInt(u32, buf[16..20], @bitCast(target_alt_ft), .little);
     std.mem.writeInt(u32, buf[20..24], @bitCast(target_ias_kt), .little);
     std.mem.writeInt(u32, buf[24..28], @bitCast(param_deg), .little);
-    std.mem.writeInt(u32, buf[28..32], aircraft, .little);
     return std.hash.Crc32.hash(&buf);
 }
 

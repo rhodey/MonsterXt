@@ -81,7 +81,7 @@ const Config = struct {
     data_dir: ?[]const u8 = null,
     local_port: u16 = 34101,
     bridge_bind: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
-    bridge_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49100 },
+    out_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49100 },
     listen_tcp: ?sys.SockAddrV4 = null,
     laptop_timeouts: bool = false,
 };
@@ -350,9 +350,9 @@ const SuperNode = struct {
             wire.TAG_POLL_REQ => {
                 self.handlePollReq();
             },
-            wire.TAG_BRIDGE_SEND => {
-                // Forward NodeToSim / FtToSim JSON directly over UDP to --bridge-addr.
-                sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.bridge_addr);
+            wire.TAG_OUT_SEND => {
+                // Forward NodeToSim / FtToSim JSON directly over UDP to --out-addr.
+                sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
             },
             wire.TAG_WORKER_PIDS => {
                 self.updateWorkerPids(payload);
@@ -455,7 +455,7 @@ const SuperNode = struct {
             return;
         }
         if (std.mem.eql(u8, msg.type, "issue_maneuver") or
-            std.mem.eql(u8, msg.type, "record_telemetry") or
+            std.mem.eql(u8, msg.type, "record_black_box") or
             std.mem.eql(u8, msg.type, "record_fault"))
         {
             if (self.ft_cmd_queue.items.len >= 64) {
@@ -773,8 +773,8 @@ fn usage() noreturn {
         \\  --wasm PATH                     Path to step.wasm (for --kind xt)
         \\  --data-dir PATH                 SQLite directory (for --kind ft)
         \\  --local-port PORT               Localhost TCP port for child --super-addr
-        \\  --bridge-bind IP:PORT           UDP bind for IMU / RF / Chaos commands from bridge
-        \\  --bridge-addr IP:PORT           UDP target of flight-bridge for pushed events
+        \\  --bridge-bind IP:PORT           UDP bind for IMU / RF / Chaos commands
+        \\  --out-addr IP:PORT              UDP target for pushed Xt/Ft node messages
         \\  --listen-tcp IP:PORT            TCP listen address for peer super-nodes (optional)
         \\  --peer ID=tcp://IP:PORT         Add TCP peer link (repeatable)
         \\  --peer ID=uart:///dev/ttySC0@921600  Add UART peer link (repeatable)
@@ -822,8 +822,8 @@ pub fn main(init: std.process.Init) !void {
             cfg.local_port = try std.fmt.parseInt(u16, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--bridge-bind")) {
             cfg.bridge_bind = try sys.SockAddrV4.parse(next(args, &i));
-        } else if (std.mem.eql(u8, a, "--bridge-addr")) {
-            cfg.bridge_addr = try sys.SockAddrV4.parse(next(args, &i));
+        } else if (std.mem.eql(u8, a, "--out-addr")) {
+            cfg.out_addr = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--listen-tcp")) {
             cfg.listen_tcp = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--peer")) {

@@ -68,7 +68,7 @@ fn usage() noreturn {
     std.debug.print(
         \\Usage: flight-bridge [options]
         \\  --addr HOST:PORT        X-Plane 12 UDP address (default 127.0.0.1:49000)
-        \\  --hz N                  RREF telemetry frequency in Hz (default 30)
+        \\  --hz N                  RREF sim dataref frequency in Hz (default 30)
         \\  --xt-bind IP:PORT       UDP bind for Xt super-node events (default 0.0.0.0:49100)
         \\  --ctrl-bind IP:PORT     UDP bind for demo commands like corrupt_imu (default 127.0.0.1:49301)
         \\  --director-addr IP:PORT UDP target of demo director for mirrored events (default 127.0.0.1:49300)
@@ -79,7 +79,7 @@ fn usage() noreturn {
 }
 
 /// Pure X-Plane 12 hardware adapter:
-/// - Reads X-Plane RREF telemetry and fans out 3 independent IMU streams to Xt super-nodes.
+/// - Reads X-Plane RREF datarefs and fans out 3 independent IMU streams to Xt super-nodes.
 /// - Receives Xt Control outputs and writes X-Plane DREF yoke/throttle directly (zero extra hop),
 ///   with 500ms stale-control neutral stick centering.
 /// - Mirrors Xt messages and X-Plane `sim_state` snapshots to `demo` (the show director).
@@ -130,10 +130,10 @@ pub fn main(init: std.process.Init) !void {
     var xp = try xplane.XPlaneUdp.open(cfg.xplane_addr);
     defer {
         xp.setJoystickOverride(false);
-        xp.unsubscribeTelemetry();
+        xp.unsubscribeDatarefs();
         xp.close();
     }
-    xp.subscribeTelemetry(cfg.hz);
+    xp.subscribeDatarefs(cfg.hz);
     xp.setJoystickOverride(true);
 
     var state: xplane.FlightState = .{};
@@ -260,7 +260,7 @@ pub fn main(init: std.process.Init) !void {
             xp.setThrottle(0.60);
         }
 
-        // 4. Drain X-Plane RREF telemetry, fan out 3 IMU streams, and send sim_state snapshot to `demo`.
+        // 4. Drain X-Plane RREF datarefs, fan out 3 IMU streams, and send sim_state snapshot to `demo`.
         var fields: usize = 0;
         while (true) {
             const n = xp.recvInto(&state);

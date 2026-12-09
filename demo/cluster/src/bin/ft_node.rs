@@ -155,7 +155,6 @@ fn read_worker_pids(dir: &Path) -> WorkerPids {
 enum DbResult {
     Maneuver {
         mission_seq: u64,
-        aircraft: u32,
         mode: u32,
         target_alt_ft: f32,
         target_ias_kt: f32,
@@ -163,7 +162,7 @@ enum DbResult {
     },
     Stats {
         missions: i64,
-        telemetry_rows: i64,
+        black_box_rows: i64,
         faults: i64,
     },
 }
@@ -174,14 +173,13 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
             "CREATE TABLE IF NOT EXISTS mission_state (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  mission_seq INTEGER NOT NULL,
-                 aircraft INTEGER NOT NULL,
                  mode INTEGER NOT NULL,
                  target_alt_ft REAL NOT NULL,
                  target_ias_kt REAL NOT NULL,
                  param_deg REAL NOT NULL
              );
-             INSERT OR IGNORE INTO mission_state VALUES (1, 0, 1, 1, 9000.0, 350.0, 25.0);
-             CREATE TABLE IF NOT EXISTS telemetry_log (
+             INSERT OR IGNORE INTO mission_state VALUES (1, 0, 1, 9000.0, 350.0, 25.0);
+             CREATE TABLE IF NOT EXISTS black_box_log (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  xt_run TEXT NOT NULL,
                  xt_seq INTEGER NOT NULL,
@@ -209,7 +207,6 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
 
     let reply = match msg {
         SimToFt::IssueManeuver {
-            aircraft,
             mode,
             target_alt_ft,
             target_ias_kt,
@@ -218,14 +215,12 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
             db.execute(
                 "UPDATE mission_state
                  SET mission_seq = mission_seq + 1,
-                     aircraft = ?1,
-                     mode = ?2,
-                     target_alt_ft = ?3,
-                     target_ias_kt = ?4,
-                     param_deg = ?5
+                     mode = ?1,
+                     target_alt_ft = ?2,
+                     target_ias_kt = ?3,
+                     param_deg = ?4
                  WHERE id = 1",
                 params![
-                    aircraft as i64,
                     mode as i64,
                     target_alt_ft as f64,
                     target_ias_kt as f64,
@@ -239,14 +234,13 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
             )?;
             DbResult::Maneuver {
                 mission_seq: mission_seq as u64,
-                aircraft,
                 mode,
                 target_alt_ft,
                 target_ias_kt,
                 param_deg,
             }
         }
-        SimToFt::RecordTelemetry {
+        SimToFt::RecordBlackBox {
             xt_run,
             xt_seq,
             mode,
@@ -257,7 +251,7 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
             imu_count,
         } => {
             db.execute(
-                "INSERT INTO telemetry_log (xt_run, xt_seq, mode, alt_ft, ias_kt, roll_deg, pitch_deg, imu_count)
+                "INSERT INTO black_box_log (xt_run, xt_seq, mode, alt_ft, ias_kt, roll_deg, pitch_deg, imu_count)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     xt_run,
@@ -297,12 +291,12 @@ fn query_stats(db: &Connection) -> Result<DbResult> {
         [],
         |r| r.get(0),
     )?;
-    let telemetry_rows: i64 =
-        db.query_row("SELECT COUNT(*) FROM telemetry_log", [], |r| r.get(0))?;
+    let black_box_rows: i64 =
+        db.query_row("SELECT COUNT(*) FROM black_box_log", [], |r| r.get(0))?;
     let faults: i64 = db.query_row("SELECT COUNT(*) FROM fault_log", [], |r| r.get(0))?;
     Ok(DbResult::Stats {
         missions,
-        telemetry_rows,
+        black_box_rows,
         faults,
     })
 }
@@ -745,7 +739,7 @@ impl EventSink {
                     let _ = sock.send_to(&bytes, addr);
                 }
             }
-            EventSink::Super(link) => link.send_bridge(msg),
+            EventSink::Super(link) => link.send_out(msg),
         }
     }
 }
@@ -767,7 +761,6 @@ fn submit_ft_command(gate: Gate, payload: Bytes, sink: EventSink, node: String) 
             match parsed {
                 DbResult::Maneuver {
                     mission_seq,
-                    aircraft,
                     mode,
                     target_alt_ft,
                     target_ias_kt,
@@ -776,7 +769,6 @@ fn submit_ft_command(gate: Gate, payload: Bytes, sink: EventSink, node: String) 
                     from: node,
                     ft_seq,
                     mission_seq,
-                    aircraft,
                     mode,
                     target_alt_ft,
                     target_ias_kt,
@@ -784,13 +776,13 @@ fn submit_ft_command(gate: Gate, payload: Bytes, sink: EventSink, node: String) 
                 }),
                 DbResult::Stats {
                     missions,
-                    telemetry_rows,
+                    black_box_rows,
                     faults,
                 } => sink.emit(&FtToSim::BlackBoxStats {
                     from: node,
                     ft_seq,
                     missions,
-                    telemetry_rows,
+                    black_box_rows,
                     faults,
                 }),
             }
@@ -916,7 +908,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         let node = open_id.clone();
         let _ = gate.on(EventKind::Change, move |event| {
             if let GateEvent::Change(st) = event {
-                s.emit(&FtToSim::Status {
+                s.emit(&FtToSim::FtChange {
                     from: node.clone(),
                     state: state_str(&st.state).into(),
                     leader: st.leader.clone(),

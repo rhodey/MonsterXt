@@ -17,7 +17,7 @@ use monsterxt::{
 };
 use monsterxt_demo_cluster::{
     autopilot::{
-        command_mission_seq, decode_control_output, encode_command_batch,
+        COMMAND_INPUT_SIZE, command_mission_seq, decode_control_output, encode_command_batch,
         encode_command_input_with_crc, encode_sensor_input, imu_sample_crc32, verify_command_crc,
     },
     protocol::{
@@ -680,7 +680,7 @@ impl EventSink {
                     let _ = sock.send_to(&bytes, addr);
                 }
             }
-            EventSink::Super(link) => link.send_bridge(msg),
+            EventSink::Super(link) => link.send_out(msg),
         }
     }
 }
@@ -917,7 +917,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
                         }
                     }
                     SimToNode::Command {
-                        aircraft,
                         mode,
                         mission_seq,
                         target_alt_ft,
@@ -927,7 +926,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     } => {
                         if let Some(gate) = rx_gate.borrow().as_ref() {
                             let cmd = encode_command_input_with_crc(
-                                aircraft,
                                 mode,
                                 mission_seq,
                                 target_alt_ft,
@@ -977,7 +975,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     && let Some(gate) = p_gate.borrow().as_ref()
                 {
                     let cmd = encode_command_input_with_crc(
-                        rf.aircraft,
                         rf.mode,
                         rf.mission_seq,
                         rf.target_alt_ft,
@@ -1012,7 +1009,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
         let mut ticker = tokio::time::interval(Duration::from_millis(33));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_append_run: Option<String> = None;
-        let mut base_append = false;
         let mut last_append_seq: u64 = 0;
 
         loop {
@@ -1030,7 +1026,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
             if last_append_run.as_deref() != Some(active_run.as_str()) {
                 last_append_run = Some(active_run.clone());
-                base_append = false;
                 last_append_seq = 0;
             }
 
@@ -1043,7 +1038,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
             let mut latest_by_node: BTreeMap<String, (f32, monsterxt_demo_cluster::autopilot::ImuSample)> =
                 BTreeMap::new();
-            let mut rf_batches: BTreeMap<u64, BTreeMap<String, [u8; 40]>> = BTreeMap::new();
+            let mut rf_batches: BTreeMap<u64, BTreeMap<String, [u8; COMMAND_INPUT_SIZE]>> =
+                BTreeMap::new();
             let mut dt_s = 0.033f32;
             for (from, _ts_ns, data) in entries {
                 match decode_sample_wire(&data) {
@@ -1078,25 +1074,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
             // Submit up to 3 CRC-verified RF command copies per mission_seq into step.c
             // so final command selection/voting runs deterministically under MonsterXt SYNC.
             for (mseq, per_node) in rf_batches {
-                let should_append = if mseq == 0 {
-                    !base_append
-                } else {
-                    mseq > last_append_seq
-                };
-                if !should_append {
+                if mseq <= last_append_seq {
                     continue;
                 }
-                let copies: Vec<[u8; 40]> = per_node.into_values().take(3).collect();
+                let copies: Vec<[u8; COMMAND_INPUT_SIZE]> = per_node.into_values().take(3).collect();
                 if copies.is_empty() {
                     continue;
                 }
                 let batch = encode_command_batch(&copies);
                 if gate.append(Bytes::copy_from_slice(&batch)).await.is_ok() {
-                    if mseq == 0 {
-                        base_append = true;
-                    } else {
-                        last_append_seq = mseq;
-                    }
+                    last_append_seq = mseq;
                 }
             }
 
