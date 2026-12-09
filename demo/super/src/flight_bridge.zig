@@ -6,9 +6,21 @@ const xplane = @import("xplane.zig");
 
 const NODE_IDS = [_][]const u8{ "1", "2", "3" };
 
+// Default airshow spawn: San Francisco Bay / Golden Gate, 9,000 ft MSL, eastbound at ~350 kt.
+const SF_LAT_DEG: f64 = 37.8199;
+const SF_LON_DEG: f64 = -122.4783;
+const SF_ELE_MTR: f64 = 2743.2;
+const SF_PSI_TRU: f64 = 90.0;
+const SF_SPD_MSC: f64 = 180.0;
+const SF_SUMMER_DAY: i32 = 172; // June 21: high sun angle and clear summer SF light
+
 const Config = struct {
     xplane_addr: sys.SockAddrV4 = xplane.DEFAULT_ADDR,
     hz: i32 = 30,
+    teleport: bool = true,
+    time_utc_sec: ?f32 = 23.5 * 3600.0, // "afternoon" (~16:30 PDT)
+    weather: xplane.WeatherPreset = .fair,
+    physics_visual: ?u32 = null,
     xt_bind: sys.SockAddrV4 = .{ .ip = .{ 0, 0, 0, 0 }, .port = 49100 },
     ctrl_bind: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49301 },
     director_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49300 },
@@ -73,6 +85,10 @@ fn usage() noreturn {
         \\  --ctrl-bind IP:PORT     UDP bind for demo commands like corrupt_imu (default 127.0.0.1:49301)
         \\  --director-addr IP:PORT UDP target of demo director for mirrored events (default 127.0.0.1:49300)
         \\  --xt SPEC               Xt super-node UDP map (default 1=127.0.0.1:49101,...)
+        \\  --no-teleport           Skip initial SF Bay PREL teleport
+        \\  --time SPEC             Time of day: morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default afternoon)
+        \\  --weather PRESET        Weather: clear|fair|cloudy|storm|keep (default fair)
+        \\  --physics-visual N      X-Plane 3D aero force overlay level (0=off, 1=forces, 2=streamlines, ...)
         \\
     , .{});
     std.process.exit(2);
@@ -113,6 +129,14 @@ pub fn main(init: std.process.Init) !void {
             cfg.director_addr = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--xt")) {
             try parseAddrMap(next(args, &i), &cfg.xt_addrs);
+        } else if (std.mem.eql(u8, a, "--no-teleport")) {
+            cfg.teleport = false;
+        } else if (std.mem.eql(u8, a, "--time")) {
+            cfg.time_utc_sec = try xplane.parseTimeUtcSec(next(args, &i));
+        } else if (std.mem.eql(u8, a, "--weather")) {
+            cfg.weather = try xplane.WeatherPreset.parse(next(args, &i));
+        } else if (std.mem.eql(u8, a, "--physics-visual")) {
+            cfg.physics_visual = try std.fmt.parseInt(u32, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             usage();
         } else {
@@ -127,8 +151,12 @@ pub fn main(init: std.process.Init) !void {
     const ctrl_udp = try sys.udpBind(cfg.ctrl_bind);
     defer sys.closeFd(ctrl_udp);
 
+    var state: xplane.FlightState = .{};
     var xp = try xplane.XPlaneUdp.open(cfg.xplane_addr);
     defer {
+        if (state.hasPauseState() and !state.paused) {
+            xp.togglePause();
+        }
         xp.setJoystickOverride(false);
         xp.unsubscribeDatarefs();
         xp.close();
@@ -136,7 +164,6 @@ pub fn main(init: std.process.Init) !void {
     xp.subscribeDatarefs(cfg.hz);
     xp.setJoystickOverride(true);
 
-    var state: xplane.FlightState = .{};
     var actuator_voter: voter_mod.ActuatorVoter = .{};
     var last_step_ms: ?u64 = null;
     var last_flight_time_s: ?f32 = null;
@@ -146,6 +173,14 @@ pub fn main(init: std.process.Init) !void {
     var target_fuel_kg: [xplane.FUEL_TANK_COUNT]f32 = @splat(0);
     var last_refuel_ms: u64 = sys.nowMs();
     var tick: u64 = 0;
+
+    var env_applied = false;
+    var teleport_done = !cfg.teleport;
+    var teleport_at_ms: u64 = 0;
+    var boot_pause_sent = false;
+    var ready_to_fly = false;
+    var auto_unpaused = false;
+    var unpause_sent_ms: ?u64 = null;
 
     var corrupt_node_buf: [8]u8 = undefined;
     var corrupt_node_len: usize = 0;
@@ -181,6 +216,8 @@ pub fn main(init: std.process.Init) !void {
                     corrupt_node_len = len;
                     corrupt_until_ms = t + parsed.value.duration_ms;
                 }
+            } else if (std.mem.eql(u8, parsed.value.type, "ready_to_fly")) {
+                ready_to_fly = true;
             }
         }
 
@@ -271,6 +308,44 @@ pub fn main(init: std.process.Init) !void {
             fields += n;
         }
         if (fields == 0) continue;
+
+        // Boot sequence once X-Plane is live:
+        // 1. If X-Plane started unpaused before clusters are ready, pause it briefly.
+        // 2. Teleport to San Francisco Bay at 9,000 ft / 350 kt (unless --no-teleport).
+        // 3. Once teleport has settled and clusters report ready_to_fly, unpause automatically.
+        if (state.hasPauseState()) {
+            if (!ready_to_fly and !state.paused and !boot_pause_sent) {
+                boot_pause_sent = true;
+                xp.togglePause();
+            }
+            if (!env_applied) {
+                env_applied = true;
+                if (cfg.time_utc_sec) |zulu_sec| {
+                    xp.setTimeOfDay(zulu_sec, SF_SUMMER_DAY);
+                }
+                xp.setWeather(cfg.weather);
+                if (cfg.physics_visual) |lvl| {
+                    xp.setPhysicsVisual(lvl);
+                }
+            }
+            if (!teleport_done) {
+                teleport_done = true;
+                teleport_at_ms = t;
+                xp.sendPrel(SF_LAT_DEG, SF_LON_DEG, SF_ELE_MTR, SF_PSI_TRU, SF_SPD_MSC);
+                xp.retractLandingGear();
+            }
+            if (teleport_done and ready_to_fly and !auto_unpaused and (t - teleport_at_ms) >= 1500) {
+                if (!state.paused) {
+                    auto_unpaused = true;
+                } else {
+                    const retry_ok = if (unpause_sent_ms) |at| (t - at) >= 1500 else true;
+                    if (retry_ok) {
+                        unpause_sent_ms = t;
+                        xp.togglePause();
+                    }
+                }
+            }
+        }
 
         sendJson(
             xt_udp,

@@ -3,6 +3,49 @@ const sys = @import("sys.zig");
 
 pub const DEFAULT_ADDR = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = 49000 };
 
+pub const WeatherPreset = enum {
+    keep,
+    clear,
+    fair,
+    cloudy,
+    storm,
+
+    pub fn parse(s: []const u8) !WeatherPreset {
+        if (std.mem.eql(u8, s, "keep")) return .keep;
+        if (std.mem.eql(u8, s, "clear")) return .clear;
+        if (std.mem.eql(u8, s, "fair")) return .fair;
+        if (std.mem.eql(u8, s, "cloudy")) return .cloudy;
+        if (std.mem.eql(u8, s, "storm")) return .storm;
+        return error.InvalidWeatherPreset;
+    }
+
+    pub fn name(self: WeatherPreset) []const u8 {
+        return switch (self) {
+            .keep => "keep",
+            .clear => "clear",
+            .fair => "fair",
+            .cloudy => "cloudy",
+            .storm => "storm",
+        };
+    }
+};
+
+/// Parse a time-of-day preset (tuned for June SF Bay PDT = UTC-7) or "HH:MM" UTC
+/// into seconds since midnight UTC. Returns null for "keep".
+pub fn parseTimeUtcSec(s: []const u8) !?f32 {
+    if (std.mem.eql(u8, s, "keep")) return null;
+    if (std.mem.eql(u8, s, "morning")) return 16.0 * 3600.0; // ~09:00 PDT
+    if (std.mem.eql(u8, s, "noon")) return 20.0 * 3600.0; // ~13:00 PDT
+    if (std.mem.eql(u8, s, "afternoon")) return 23.5 * 3600.0; // ~16:30 PDT
+    if (std.mem.eql(u8, s, "sunset")) return 3.0 * 3600.0; // ~20:00 PDT
+    if (std.mem.eql(u8, s, "night")) return 6.0 * 3600.0; // ~23:00 PDT
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return error.InvalidTimeSpec;
+    const hh = try std.fmt.parseInt(u32, s[0..colon], 10);
+    const mm = try std.fmt.parseInt(u32, s[colon + 1 ..], 10);
+    if (hh >= 24 or mm >= 60) return error.InvalidTimeSpec;
+    return @floatFromInt(hh * 3600 + mm * 60);
+}
+
 /// Ordered X-Plane 12 dataref subscriptions used by the flight bridge.
 pub const SIM_DATAREFS = [_][]const u8{
     "sim/flightmodel/position/phi", // 0: roll (deg, + right)
@@ -58,6 +101,10 @@ pub const FlightState = struct {
 
     pub fn altFt(self: FlightState) f32 {
         return self.alt_m * 3.28084;
+    }
+
+    pub fn hasPauseState(self: FlightState) bool {
+        return (self.seen_mask & (@as(u32, 1) << 9)) != 0;
     }
 
     pub fn apply(self: *FlightState, index: i32, value: f32) void {
@@ -175,6 +222,101 @@ pub const XPlaneUdp = struct {
         self.sendCommand("sim/flight_controls/landing_gear_up");
     }
 
+    pub fn togglePause(self: XPlaneUdp) void {
+        self.sendCommand("sim/operation/pause_toggle");
+    }
+
+    /// Set X-Plane's UTC time of day and day of year (disables tracking host clock).
+    pub fn setTimeOfDay(self: XPlaneUdp, zulu_sec: f32, local_date_days: i32) void {
+        self.sendDref("sim/time/use_system_time", 0.0);
+        self.sendDref("sim/time/local_date_days", @floatFromInt(local_date_days));
+        self.sendDref("sim/time/zulu_time_sec", zulu_sec);
+    }
+
+    /// Set X-Plane 12 regional weather preset (static mode + immediate regen).
+    pub fn setWeather(self: XPlaneUdp, preset: WeatherPreset) void {
+        if (preset == .keep) return;
+
+        const vis_sm: f32 = switch (preset) {
+            .clear => 50.0,
+            .fair => 40.0,
+            .cloudy => 20.0,
+            .storm => 6.0,
+            .keep => unreachable,
+        };
+        const rain: f32 = switch (preset) {
+            .storm => 0.6,
+            else => 0.0,
+        };
+        const wind_msc: f32 = switch (preset) {
+            .cloudy => 5.0,
+            .storm => 12.0,
+            else => 0.0,
+        };
+        const turb: f32 = switch (preset) {
+            .cloudy => 0.5,
+            .storm => 3.0,
+            else => 0.0,
+        };
+        const c0_type: f32 = switch (preset) {
+            .fair => 2.0, // Cumulus
+            .cloudy => 2.0,
+            .storm => 3.0, // Cumulonimbus
+            else => 0.0,
+        };
+        const c0_cov: f32 = switch (preset) {
+            .clear => 0.0,
+            .fair => 0.25,
+            .cloudy => 0.65,
+            .storm => 0.95,
+            .keep => unreachable,
+        };
+        // Keep fair/cloudy bases well above the 8k-14k ft stunt box; storm lowers clouds into it.
+        const c0_base_m: f32 = if (preset == .storm) 1800.0 else 6700.0;
+        const c0_tops_m: f32 = if (preset == .storm) 9000.0 else 7900.0;
+
+        self.sendDref("sim/weather/region/change_mode", 3.0); // Static
+        self.sendDref("sim/weather/region/update_immediately", 1.0);
+        self.sendDref("sim/weather/region/visibility_reported_sm", vis_sm);
+        self.sendDref("sim/weather/region/rain_percent", rain);
+
+        self.sendDref("sim/weather/region/cloud_type[0]", c0_type);
+        self.sendDref("sim/weather/region/cloud_coverage_percent[0]", c0_cov);
+        self.sendDref("sim/weather/region/cloud_base_msl_m[0]", c0_base_m);
+        self.sendDref("sim/weather/region/cloud_tops_msl_m[0]", c0_tops_m);
+        self.sendDref("sim/weather/region/cloud_coverage_percent[1]", 0.0);
+        self.sendDref("sim/weather/region/cloud_coverage_percent[2]", 0.0);
+
+        var name_buf: [64]u8 = undefined;
+        for (0..13) |i| {
+            const w = std.fmt.bufPrint(&name_buf, "sim/weather/region/wind_speed_msc[{d}]", .{i}) catch continue;
+            self.sendDref(w, wind_msc);
+            const tb = std.fmt.bufPrint(&name_buf, "sim/weather/region/turbulence[{d}]", .{i}) catch continue;
+            self.sendDref(tb, turb);
+        }
+        self.sendCommand("sim/operation/regen_weather");
+    }
+
+    /// Set X-Plane's 3D physics/aerodynamic force visualization level (Ctrl+M overlay).
+    /// 0 = off, 1 = element forces, 2 = streamlines, 3+ = wake/other views.
+    pub fn setPhysicsVisual(self: XPlaneUdp, level: u32) void {
+        self.sendDref("sim/graphics/view/visibility_math_level", @floatFromInt(level));
+    }
+
+    /// Relocate user aircraft (p_idx=0) via X-Plane 12 PREL (loc_specify_lle = 6),
+    /// keeping X-Plane's flight physics active.
+    pub fn sendPrel(
+        self: XPlaneUdp,
+        lat_deg: f64,
+        lon_deg: f64,
+        ele_mtr: f64,
+        psi_tru: f64,
+        spd_msc: f64,
+    ) void {
+        const pkt = encodePrelPacket(lat_deg, lon_deg, ele_mtr, psi_tru, spd_msc);
+        sys.udpSendTo(self.fd, &pkt, self.target);
+    }
+
     /// Non-blocking receive of one RREF packet. Returns decoded field count (0 if none waiting).
     pub fn recvInto(self: XPlaneUdp, state: *FlightState) usize {
         var buf: [4096]u8 = undefined;
@@ -195,6 +337,55 @@ pub fn decodeRrefPacket(pkt: []const u8, state: *FlightState) usize {
         count += 1;
     }
     return count;
+}
+
+pub fn encodePrelPacket(
+    lat_deg: f64,
+    lon_deg: f64,
+    ele_mtr: f64,
+    psi_tru: f64,
+    spd_msc: f64,
+) [69]u8 {
+    var buf: [69]u8 = @splat(0);
+    @memcpy(buf[0..5], "PREL\x00");
+    std.mem.writeInt(i32, buf[5..9], 6, .little); // loc_specify_lle
+    std.mem.writeInt(i32, buf[9..13], 0, .little); // p_idx = 0 (user aircraft)
+    // buf[13..21]: apt_id[8] = zeros
+    // buf[21..25]: apt_rwy_idx = 0
+    // buf[25..29]: apt_rwy_dir = 0
+    std.mem.writeInt(u64, buf[29..37], @bitCast(lat_deg), .little);
+    std.mem.writeInt(u64, buf[37..45], @bitCast(lon_deg), .little);
+    std.mem.writeInt(u64, buf[45..53], @bitCast(ele_mtr), .little);
+    std.mem.writeInt(u64, buf[53..61], @bitCast(psi_tru), .little);
+    std.mem.writeInt(u64, buf[61..69], @bitCast(spd_msc), .little);
+    return buf;
+}
+
+test "parse time and weather presets" {
+    try std.testing.expectEqual(@as(?f32, null), try parseTimeUtcSec("keep"));
+    try std.testing.expectApproxEqAbs(@as(f32, 84600.0), (try parseTimeUtcSec("afternoon")).?, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 14 * 3600 + 30 * 60), (try parseTimeUtcSec("14:30")).?, 1e-3);
+    try std.testing.expectError(error.InvalidTimeSpec, parseTimeUtcSec("25:00"));
+    try std.testing.expectEqual(WeatherPreset.fair, try WeatherPreset.parse("fair"));
+    try std.testing.expectEqual(WeatherPreset.storm, try WeatherPreset.parse("storm"));
+    try std.testing.expectError(error.InvalidWeatherPreset, WeatherPreset.parse("tornado"));
+}
+
+test "encode PREL packet layout" {
+    const pkt = encodePrelPacket(37.8199, -122.4783, 2743.2, 90.0, 180.0);
+    try std.testing.expectEqualStrings("PREL\x00", pkt[0..5]);
+    try std.testing.expectEqual(@as(i32, 6), std.mem.readInt(i32, pkt[5..9], .little));
+    try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, pkt[9..13], .little));
+    const lat: f64 = @bitCast(std.mem.readInt(u64, pkt[29..37], .little));
+    const lon: f64 = @bitCast(std.mem.readInt(u64, pkt[37..45], .little));
+    const ele: f64 = @bitCast(std.mem.readInt(u64, pkt[45..53], .little));
+    const psi: f64 = @bitCast(std.mem.readInt(u64, pkt[53..61], .little));
+    const spd: f64 = @bitCast(std.mem.readInt(u64, pkt[61..69], .little));
+    try std.testing.expectApproxEqAbs(@as(f64, 37.8199), lat, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, -122.4783), lon, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 2743.2), ele, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 90.0), psi, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 180.0), spd, 1e-6);
 }
 
 test "decode RREF packet updates roll and altitude" {

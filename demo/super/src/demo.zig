@@ -2,6 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const sys = @import("sys.zig");
 const voter_mod = @import("voter.zig");
+const xplane = @import("xplane.zig");
 
 // Must match demo/autopilot/step.c & demo/cluster/src/autopilot.rs!
 const MODE_ORBIT: u32 = 0;
@@ -66,6 +67,10 @@ const Config = struct {
     chaos: bool = false,
     use_gcs: bool = true,
     laptop_timeouts: bool = true,
+    teleport: bool = true,
+    time_spec: []const u8 = "afternoon",
+    weather_spec: []const u8 = "fair",
+    physics_visual: ?u32 = null,
     no_xplane: bool = false,
     wasm_path: ?[]const u8 = null,
     cluster_bin_dir: ?[]const u8 = null,
@@ -329,6 +334,19 @@ fn spawnFlightBridge(
         try argv.append(alloc, "--xt");
         try argv.append(alloc, spec);
     }
+    if (!cfg.teleport) {
+        try argv.append(alloc, "--no-teleport");
+    }
+    try argv.append(alloc, "--time");
+    try argv.append(alloc, cfg.time_spec);
+    try argv.append(alloc, "--weather");
+    try argv.append(alloc, cfg.weather_spec);
+    var phys_buf: [16]u8 = undefined;
+    if (cfg.physics_visual) |lvl| {
+        const phys_str = try std.fmt.bufPrint(&phys_buf, "{d}", .{lvl});
+        try argv.append(alloc, "--physics-visual");
+        try argv.append(alloc, phys_str);
+    }
 
     const child = try std.process.spawn(io, .{
         .argv = argv.items,
@@ -376,6 +394,10 @@ fn usage() noreturn {
         \\  --no-gcs                Run MonsterXt only (no MonsterFt Ground Control)
         \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
         \\  --external-xt SPEC      Use remote Pi Xt super-nodes (1=IP:PORT,2=...,3=...)
+        \\  --no-teleport           Skip initial SF Bay PREL teleport
+        \\  --time SPEC             Time of day: morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default afternoon)
+        \\  --weather PRESET        Weather: clear|fair|cloudy|storm|keep (default fair)
+        \\  --physics-visual N      X-Plane 3D aero force overlay (0=off, 1=forces, 2=streamlines, ...)
         \\  --no-xplane             Headless synthetic IMU smoke-test mode (no flight-bridge)
         \\  --wasm PATH             Path to step.wasm
         \\  --cluster-bin-dir PATH  Directory containing xt-node and ft-node
@@ -420,6 +442,16 @@ pub fn main(init: std.process.Init) !void {
             cfg.use_gcs = false;
         } else if (std.mem.eql(u8, a, "--strict-timeouts")) {
             cfg.laptop_timeouts = false;
+        } else if (std.mem.eql(u8, a, "--no-teleport")) {
+            cfg.teleport = false;
+        } else if (std.mem.eql(u8, a, "--time")) {
+            cfg.time_spec = next(args, &i);
+            _ = try xplane.parseTimeUtcSec(cfg.time_spec);
+        } else if (std.mem.eql(u8, a, "--weather")) {
+            cfg.weather_spec = next(args, &i);
+            _ = try xplane.WeatherPreset.parse(cfg.weather_spec);
+        } else if (std.mem.eql(u8, a, "--physics-visual")) {
+            cfg.physics_visual = try std.fmt.parseInt(u32, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--no-xplane")) {
             cfg.no_xplane = true;
         } else if (std.mem.eql(u8, a, "--wasm")) {
@@ -576,6 +608,8 @@ pub fn main(init: std.process.Init) !void {
     var corrupt_imu_node: ?[]const u8 = null;
     var corrupt_imu_until_ms: u64 = 0;
     var chaos_busy_until_ms: u64 = 0;
+    var bridge_ready_sent = false;
+    var last_ready_send_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [2]posix.pollfd = undefined;
@@ -845,6 +879,21 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        // 4b. Notify flight-bridge once clusters have leaders so it can auto-unpause X-Plane.
+        if (!cfg.no_xplane and !xt_leader.isEmpty() and (!cfg.use_gcs or !ft_leader.isEmpty())) {
+            if (!bridge_ready_sent) {
+                bridge_ready_sent = true;
+                last_ready_send_ms = t;
+                sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"ready_to_fly\"}}", .{});
+                logLine("[demo] Clusters ready — {s}auto-unpausing X-Plane", .{
+                    if (cfg.teleport) "teleported to SF Bay (9000ft / 350kt), " else "",
+                });
+            } else if (sim.paused and (t - last_ready_send_ms) >= 1000) {
+                last_ready_send_ms = t;
+                sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"ready_to_fly\"}}", .{});
+            }
+        }
+
         // 5. Log stale control notice when flight-bridge centers stick during election.
         const control_fresh = if (last_control_ms) |at| (t - at) < 500 else false;
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
@@ -857,10 +906,11 @@ pub fn main(init: std.process.Init) !void {
             if (t - last_print_ms >= 1000) {
                 last_print_ms = t;
                 logLine(
-                    "PAUSED | FT[leader={s}] XT[leader={s}] | press 'p' in X-Plane to fly",
+                    "PAUSED | FT[leader={s}] XT[leader={s}] | {s}",
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "electing..." else ft_leader.slice(),
                         if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
+                        if (bridge_ready_sent) "waiting for X-Plane unpause..." else "waiting for clusters...",
                     },
                 );
             }
