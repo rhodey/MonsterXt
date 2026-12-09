@@ -139,6 +139,7 @@ pub fn main(init: std.process.Init) !void {
     var state: xplane.FlightState = .{};
     var actuator_voter: voter_mod.ActuatorVoter = .{};
     var last_step_ms: ?u64 = null;
+    var last_flight_time_s: ?f32 = null;
     var last_control_ms: ?u64 = null;
     var neutral_sent = false;
     var gear_retracted = false;
@@ -278,6 +279,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (state.paused) {
             last_step_ms = null;
+            last_flight_time_s = null;
             gear_retracted = false;
             continue;
         }
@@ -287,11 +289,29 @@ pub fn main(init: std.process.Init) !void {
             xp.retractLandingGear();
         }
 
-        const dt_s: f32 = if (last_step_ms) |prev|
-            @as(f32, @floatFromInt(@max(t - prev, 1))) / 1000.0
-        else
-            1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
-        last_step_ms = t;
+        const default_dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
+        const dt_s: f32 = blk: {
+            if (state.flight_time_s > 0.0) {
+                if (last_flight_time_s) |prev_ft| {
+                    const delta = state.flight_time_s - prev_ft;
+                    if (delta == 0.0) continue; // Duplicate packet for the same X-Plane sim frame.
+                    if (delta > 0.0 and delta < 1.0) {
+                        last_flight_time_s = state.flight_time_s;
+                        last_step_ms = t;
+                        break :blk delta;
+                    }
+                }
+                last_flight_time_s = state.flight_time_s;
+                last_step_ms = t;
+                break :blk default_dt_s;
+            }
+            const wall_dt: f32 = if (last_step_ms) |prev|
+                @as(f32, @floatFromInt(@max(t - prev, 1))) / 1000.0
+            else
+                default_dt_s;
+            last_step_ms = t;
+            break :blk wall_dt;
+        };
         tick += 1;
 
         const bad_node = corrupt_node_buf[0..corrupt_node_len];

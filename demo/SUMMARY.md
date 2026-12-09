@@ -121,6 +121,20 @@ ssh mac2 "cd ~/dev/nitro/monsterxt && ./demo/super/zig-out/bin/demo --chaos"
 
 ---
 
+## Remaining Maneuver Abort Cases
+
+With MonsterXt run survival across leader failover enabled, none of the 9 single-node Chaos faults abort an active maneuver by themselves. Remaining cases to keep in mind and polish so live viewers rarely see unexplained maneuver aborts:
+
+1. **Flight-envelope guards in `step.c` (carry forward for polish):**
+   - `PHASE_ENTRY` 6-second timeout (`step.c`) if airspeed has not yet reached `min_ias` (`260 kt` for rolls, `310 kt` for loops) or attitude has not stabilized wings-level. Tuning `demo` scheduling (e.g. requiring sufficient airspeed before dispatching a stunt) or relaxing entry pitch/speed thresholds will minimize these aborts.
+   - Hard altitude box (`< 4,500 ft` or `> 18,000 ft`) and overspeed (`> 450 kt`) safety guards. Keeping maneuver sizing and recovery well inside the `[7,000, 12,000] ft` start box avoids tripping these during normal shows.
+2. **Host-level simultaneous quorum loss (mostly mitigated by `800 ms` laptop `local_timeout`):**
+   - A host CPU stall long enough to trip `local_timeout` on 2+ local Xt nodes at once restarts the quorum into a fresh run (`seq = 1`, resetting `step.wasm` to `ORBIT/IDLE`). Moving Xt to dedicated Raspberry Pi nodes eliminates shared-laptop CPU contention.
+3. **`CORRUPT IMU` with sparse per-tick sample arrival (mostly mitigated by healthy node timing):**
+   - If only 1–2 IMU samples arrive in a 33 ms tick while one node's IMU is corrupted (`+90°` roll spike), the median/average cannot outvote the bad sensor on that tick and can kick attitude during `PHASE_ENTRY`.
+
+---
+
 ## Milestones
 
 - **Milestone 1 (Done):** C11 WASM autopilot + X-Plane 12 UDP bridge + F-14 Tomcat aerobatics (`ORBIT`, `ROLL`, `BARREL`, `LOOP`).

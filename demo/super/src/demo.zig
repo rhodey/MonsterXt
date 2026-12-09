@@ -780,11 +780,15 @@ pub fn main(init: std.process.Init) !void {
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
                     const run_s = m.run orelse "-";
-                    const changed = !xt_leader.eql(from) or !xt_run.eql(run_s);
+                    const run_changed = !xt_run.eql(run_s);
+                    const changed = !xt_leader.eql(from) or run_changed;
                     const followers_changed = !xt_followers.eql(f_str.slice());
                     xt_leader.set(from);
                     xt_run.set(run_s);
                     xt_followers = f_str;
+                    if (run_changed) {
+                        last_control_seq = 0;
+                    }
                     if (changed) {
                         show_idle_since_ms = null;
                         std.debug.print(

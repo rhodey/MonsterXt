@@ -397,12 +397,16 @@ mod tests {
         let out = ap.step_sensor(0.05, &[entry]).expect("entry -> exec");
         assert_eq!(out.phase, PHASE_EXEC);
 
-        let rolling = ImuSample {
+        let mut rolling = ImuSample {
             roll_rate_dps: 140.0,
             ..entry
         };
         let mut last = out;
         for _ in 0..60 {
+            rolling.roll_deg += rolling.roll_rate_dps * 0.05;
+            if rolling.roll_deg > 180.0 {
+                rolling.roll_deg -= 360.0;
+            }
             last = ap.step_sensor(0.05, &[rolling]).expect("roll exec");
             if last.phase == PHASE_RECOVER {
                 break;

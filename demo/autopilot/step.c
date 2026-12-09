@@ -88,11 +88,12 @@ struct ap_state {
     float target_ias_kt;
     float orbit_bank_deg;
 
-    /* Aerobatic maneuver tracking (body-rate integration avoids gimbal lock) */
+    /* Aerobatic maneuver tracking */
     float maneuver_dir;      /* +1.0 right, -1.0 left */
-    float maneuver_accum;    /* integrated roll or pitch degrees */
-    float maneuver_timer;    /* seconds in current phase */
+    float maneuver_accum;    /* accumulated roll or pitch degrees */
+    float maneuver_timer;    /* sim seconds in current phase */
     float entry_alt_ft;
+    float prev_roll_deg;     /* previous roll_deg for exact wrapped roll tracking */
 
     /* PID integrators (part of consensus-checked WASM linear memory) */
     float roll_rate_int;
@@ -484,6 +485,7 @@ static void fly_aerobatic(
             state.maneuver_accum = 0.0f;
             state.maneuver_timer = 0.0f;
             state.entry_alt_ft = s->alt_ft;
+            state.prev_roll_deg = s->roll_deg;
             state.roll_rate_int = 0.0f;
             state.pitch_rate_int = 0.0f;
         } else if (state.maneuver_timer > 6.0f) {
@@ -506,14 +508,22 @@ static void fly_aerobatic(
             target_p = state.maneuver_dir * 140.0f;
             target_q = 0.0f;
             thr = 0.92f;
-            state.maneuver_accum += fabsf_local(s->roll_rate_dps) * dt;
+            float droll = wrap180(s->roll_deg - state.prev_roll_deg) * state.maneuver_dir;
+            state.prev_roll_deg = s->roll_deg;
+            if (droll > 0.0f) {
+                state.maneuver_accum += droll;
+            }
             done_deg = 335.0f;
         } else if (state.mode == MODE_BARREL_ROLL) {
             /* Coordinated helical roll + positive pitch keeps positive G around the corkscrew */
             target_p = state.maneuver_dir * 65.0f;
             target_q = 14.0f;
             thr = 0.95f;
-            state.maneuver_accum += fabsf_local(s->roll_rate_dps) * dt;
+            float droll = wrap180(s->roll_deg - state.prev_roll_deg) * state.maneuver_dir;
+            state.prev_roll_deg = s->roll_deg;
+            if (droll > 0.0f) {
+                state.maneuver_accum += droll;
+            }
             done_deg = 335.0f;
         } else {
             /* MODE_LOOP: body-rate pull-up straight over the top with zero gimbal-lock issues */

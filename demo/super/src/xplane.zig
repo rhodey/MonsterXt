@@ -19,6 +19,7 @@ pub const SIM_DATAREFS = [_][]const u8{
     "sim/cockpit2/controls/yoke_pitch_ratio", // 11: pitch yoke (-1..1)
     "sim/cockpit2/controls/yoke_heading_ratio", // 12: rudder (-1..1)
     "sim/cockpit2/engine/actuators/throttle_ratio_all", // 13: throttle (0..1)
+    "sim/time/total_flight_time_sec", // 14: simulation flight time (seconds, slows with FPS)
 };
 
 pub const FlightState = struct {
@@ -36,6 +37,7 @@ pub const FlightState = struct {
     yoke_pitch: f32 = 0,
     yoke_yaw: f32 = 0,
     throttle: f32 = 0,
+    flight_time_s: f32 = 0,
     seen_mask: u32 = 0,
 
     pub fn altFt(self: FlightState) f32 {
@@ -61,6 +63,7 @@ pub const FlightState = struct {
             11 => self.yoke_pitch = value,
             12 => self.yoke_yaw = value,
             13 => self.throttle = value,
+            14 => self.flight_time_s = value,
             else => {},
         }
     }
