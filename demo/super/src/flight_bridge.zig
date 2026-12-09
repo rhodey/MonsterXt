@@ -127,6 +127,7 @@ pub fn main(init: std.process.Init) !void {
     var last_step_ms: ?u64 = null;
     var last_control_ms: ?u64 = null;
     var neutral_sent = false;
+    var gear_retracted = false;
     var tick: u64 = 0;
 
     var corrupt_node_buf: [8]u8 = undefined;
@@ -212,7 +213,13 @@ pub fn main(init: std.process.Init) !void {
 
         if (state.paused) {
             last_step_ms = null;
+            gear_retracted = false;
             continue;
+        }
+
+        if (!gear_retracted) {
+            gear_retracted = true;
+            xp.retractLandingGear();
         }
 
         const dt_s: f32 = if (last_step_ms) |prev|

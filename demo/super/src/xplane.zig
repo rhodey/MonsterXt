@@ -124,6 +124,21 @@ pub const XPlaneUdp = struct {
         self.sendDref("sim/cockpit2/engine/actuators/throttle_ratio_all", std.math.clamp(throttle, 0.0, 1.0));
     }
 
+    /// Trigger a built-in X-Plane command via UDP CMND (e.g. "sim/flight_controls/landing_gear_up").
+    pub fn sendCommand(self: XPlaneUdp, cmd: []const u8) void {
+        var buf: [256]u8 = @splat(0);
+        @memcpy(buf[0..5], "CMND\x00");
+        const len = @min(cmd.len, buf.len - 6);
+        @memcpy(buf[5 .. 5 + len], cmd[0..len]);
+        sys.udpSendTo(self.fd, buf[0 .. 5 + len + 1], self.target);
+    }
+
+    pub fn retractLandingGear(self: XPlaneUdp) void {
+        self.sendDref("sim/cockpit2/controls/gear_handle_down", 0.0);
+        self.sendDref("sim/cockpit/switches/gear_handle_status", 0.0);
+        self.sendCommand("sim/flight_controls/landing_gear_up");
+    }
+
     /// Non-blocking receive of one RREF packet. Returns decoded field count (0 if none waiting).
     pub fn recvInto(self: XPlaneUdp, state: *FlightState) usize {
         var buf: [4096]u8 = undefined;
