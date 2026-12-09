@@ -116,7 +116,7 @@ const PendingRfCmd = struct {
     param_deg: f32,
 };
 
-const Telemetry = struct {
+const SimState = struct {
     paused: bool = true,
     alt_ft: f32 = 0,
     ias_kt: f32 = 0,
@@ -179,14 +179,14 @@ fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, ar
     sys.udpSendTo(fd, msg, dest);
 }
 
-fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, tm: Telemetry, corrupt: bool) void {
-    const roll: f32 = if (corrupt) 90.0 else tm.roll_deg;
+fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: SimState, corrupt: bool) void {
+    const roll: f32 = if (corrupt) 90.0 else sim.roll_deg;
     const roll_rate: f32 = if (corrupt) 120.0 else 0.0;
     sendJson(
         fd,
         dest,
         "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d:.4},\"sample\":{{\"roll_deg\":{d:.4},\"pitch_deg\":{d:.4},\"heading_deg\":0.0,\"roll_rate_dps\":{d:.4},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d:.4},\"alt_ft\":{d:.4},\"vsi_fpm\":0.0}}}}",
-        .{ tick, dt_s, roll, tm.pitch_deg, roll_rate, tm.ias_kt, tm.alt_ft },
+        .{ tick, dt_s, roll, sim.pitch_deg, roll_rate, sim.ias_kt, sim.alt_ft },
     );
 }
 
@@ -216,14 +216,14 @@ fn sendFtRecordTelemetry(
     xt_run: []const u8,
     xt_seq: i64,
     mode: []const u8,
-    tm: Telemetry,
+    sim: SimState,
     imu_count: u32,
 ) void {
     sendJson(
         fd,
         dest,
         "{{\"type\":\"record_telemetry\",\"xt_run\":\"{s}\",\"xt_seq\":{d},\"mode\":\"{s}\",\"alt_ft\":{d:.1},\"ias_kt\":{d:.1},\"roll_deg\":{d:.1},\"pitch_deg\":{d:.1},\"imu_count\":{d}}}",
-        .{ xt_run, xt_seq, mode, tm.alt_ft, tm.ias_kt, tm.roll_deg, tm.pitch_deg, imu_count },
+        .{ xt_run, xt_seq, mode, sim.alt_ft, sim.ias_kt, sim.roll_deg, sim.pitch_deg, imu_count },
     );
 }
 
@@ -570,9 +570,9 @@ pub fn main(init: std.process.Init) !void {
         },
     );
 
-    var tm: Telemetry = .{};
+    var sim: SimState = .{};
     if (cfg.no_xplane) {
-        tm = .{ .paused = false, .alt_ft = 9500.0, .ias_kt = ias_kt, .roll_deg = 0.0, .pitch_deg = 2.0 };
+        sim = .{ .paused = false, .alt_ft = 9500.0, .ias_kt = ias_kt, .roll_deg = 0.0, .pitch_deg = 2.0 };
     }
 
     const start_ms = sys.nowMs();
@@ -727,17 +727,17 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // 3. Drain mirrored Xt events and X-Plane telemetry snapshots from flight-bridge (or direct Xt).
+        // 3. Drain mirrored Xt messages and X-Plane sim_state snapshots from flight-bridge (or direct Xt).
         while (sys.udpRecv(dir_udp, &udp_buf)) |pkt| {
             const DirMsg = struct {
                 type: []const u8,
-                // Telemetry fields (from flight-bridge)
+                // sim_state fields (from flight-bridge)
                 paused: bool = false,
                 alt_ft: f32 = 0,
                 ias_kt: f32 = 0,
                 roll_deg: f32 = 0,
                 pitch_deg: f32 = 0,
-                // Xt event fields
+                // Xt message fields
                 from: ?[]const u8 = null,
                 state: ?[]const u8 = null,
                 leader: ?[]const u8 = null,
@@ -759,15 +759,15 @@ pub fn main(init: std.process.Init) !void {
             defer parsed.deinit();
             const m = parsed.value;
 
-            if (std.mem.eql(u8, m.type, "telemetry")) {
-                tm = .{
+            if (std.mem.eql(u8, m.type, "sim_state")) {
+                sim = .{
                     .paused = m.paused,
                     .alt_ft = m.alt_ft,
                     .ias_kt = m.ias_kt,
                     .roll_deg = m.roll_deg,
                     .pitch_deg = m.pitch_deg,
                 };
-                if (tm.paused) show_idle_since_ms = null;
+                if (sim.paused) show_idle_since_ms = null;
                 continue;
             }
 
@@ -839,19 +839,19 @@ pub fn main(init: std.process.Init) !void {
             const dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
             for (NODE_IDS, 0..) |id, idx| {
                 const corrupt = if (corrupt_imu_node) |bad| std.mem.eql(u8, bad, id) else false;
-                sendSynthImu(dir_udp, cfg.xt_addrs[idx], synth_tick, dt_s, tm, corrupt);
+                sendSynthImu(dir_udp, cfg.xt_addrs[idx], synth_tick, dt_s, sim, corrupt);
             }
         }
 
         // 5. Log stale control notice when flight-bridge centers stick during election.
         const control_fresh = if (last_control_ms) |at| (t - at) < 500 else false;
-        if (!tm.paused and !control_fresh and last_control_ms != null and !stale_logged) {
+        if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
             xt_leader.clear();
             std.debug.print("[XT-FCC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects\n", .{});
         }
 
-        if (tm.paused) {
+        if (sim.paused) {
             if (t - last_print_ms >= 1000) {
                 last_print_ms = t;
                 std.debug.print(
@@ -875,7 +875,7 @@ pub fn main(init: std.process.Init) !void {
                     if (xt_run.isEmpty()) "-" else xt_run.slice(),
                     last_control_seq,
                     modeName(out.mode),
-                    tm,
+                    sim,
                     last_control_samples,
                 );
             }
@@ -886,7 +886,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
-        if (cfg.show and control_fresh and insideStartBox(cfg.aircraft, tm.alt_ft)) {
+        if (cfg.show and control_fresh and insideStartBox(cfg.aircraft, sim.alt_ft)) {
             if (last_control) |out| {
                 if (out.phase == PHASE_IDLE) {
                     const idle_start = show_idle_since_ms orelse blk: {
@@ -1032,10 +1032,10 @@ pub fn main(init: std.process.Init) !void {
                         rf_tag,
                         modeName(out.mode),
                         phaseName(out.phase),
-                        tm.alt_ft,
-                        tm.ias_kt,
-                        tm.roll_deg,
-                        tm.pitch_deg,
+                        sim.alt_ft,
+                        sim.ias_kt,
+                        sim.roll_deg,
+                        sim.pitch_deg,
                         out.roll,
                         out.pitch,
                         out.throttle,
@@ -1047,8 +1047,8 @@ pub fn main(init: std.process.Init) !void {
                     .{
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
                         rf_tag,
-                        tm.alt_ft,
-                        tm.ias_kt,
+                        sim.alt_ft,
+                        sim.ias_kt,
                         controls_applied,
                     },
                 );

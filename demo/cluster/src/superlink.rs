@@ -16,7 +16,7 @@ pub const TAG_PEER_SEND: u8 = 0x01;
 pub const TAG_PEER_RECV: u8 = 0x02;
 pub const TAG_POLL_REQ: u8 = 0x03;
 pub const TAG_POLL_RES: u8 = 0x04;
-pub const TAG_EVENT_PUSH: u8 = 0x05;
+pub const TAG_BRIDGE_SEND: u8 = 0x05;
 pub const TAG_WORKER_PIDS: u8 = 0x06;
 
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
@@ -149,9 +149,9 @@ impl SuperLink {
         Ok(())
     }
 
-    pub fn push_event<T: Serialize>(&self, event: &T) {
-        if let Ok(json) = serde_json::to_vec(event) {
-            let _ = self.tx.try_send(build_frame(TAG_EVENT_PUSH, &json));
+    pub fn send_bridge<T: Serialize>(&self, msg: &T) {
+        if let Ok(json) = serde_json::to_vec(msg) {
+            let _ = self.tx.try_send(build_frame(TAG_BRIDGE_SEND, &json));
         }
     }
 

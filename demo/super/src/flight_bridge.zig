@@ -69,7 +69,7 @@ fn usage() noreturn {
 /// - Reads X-Plane RREF telemetry and fans out 3 independent IMU streams to Xt super-nodes.
 /// - Receives Xt Control outputs and writes X-Plane DREF yoke/throttle directly (zero extra hop),
 ///   with 500ms stale-control neutral stick centering.
-/// - Mirrors Xt events and X-Plane telemetry snapshots to `demo` (the show director).
+/// - Mirrors Xt messages and X-Plane `sim_state` snapshots to `demo` (the show director).
 /// - Accepts `corrupt_imu` fault commands from `demo` on `--ctrl-bind`.
 pub fn main(init: std.process.Init) !void {
     sys.installStopSignals();
@@ -194,7 +194,7 @@ pub fn main(init: std.process.Init) !void {
             xp.setThrottle(0.60);
         }
 
-        // 4. Drain X-Plane RREF telemetry, fan out 3 IMU streams, and forward snapshot to `demo`.
+        // 4. Drain X-Plane RREF telemetry, fan out 3 IMU streams, and send sim_state snapshot to `demo`.
         var fields: usize = 0;
         while (true) {
             const n = xp.recvInto(&state);
@@ -206,7 +206,7 @@ pub fn main(init: std.process.Init) !void {
         sendJson(
             xt_udp,
             cfg.director_addr,
-            "{{\"type\":\"telemetry\",\"paused\":{s},\"alt_ft\":{d:.2},\"ias_kt\":{d:.2},\"roll_deg\":{d:.2},\"pitch_deg\":{d:.2}}}",
+            "{{\"type\":\"sim_state\",\"paused\":{s},\"alt_ft\":{d:.2},\"ias_kt\":{d:.2},\"roll_deg\":{d:.2},\"pitch_deg\":{d:.2}}}",
             .{ if (state.paused) "true" else "false", state.altFt(), state.ias_kt, state.roll_deg, state.pitch_deg },
         );
 

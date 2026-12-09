@@ -22,7 +22,7 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 
 3. **Zig Orchestration Layer (`demo/super/`)**
    - **`super-node`** — One per cluster node (6 locally, or 3 on the Pis + 3 on `mac2`). Supervises its Rust `xt-node` or `ft-node`, proxies peer RPC frames over TCP or COBS-framed UART, caches latest UDP IMU and RF/GCS commands for embedded-style polling (`POLL_REQ`/`POLL_RES`), forwards pushed events over UDP, and runs the per-node **fault switchboard**.
-   - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (~200 lines, zero child processes). Reads X-Plane `RREF` telemetry, fans out 3 independent IMU streams (supporting `corrupt_imu` injection), applies Xt `Control` outputs directly to X-Plane `DREF` (with 500 ms fail-safe stick centering), and mirrors telemetry and Xt events to `demo`.
+   - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (~200 lines, zero child processes). Reads X-Plane `RREF` telemetry, fans out 3 independent IMU streams (supporting `corrupt_imu` injection), applies Xt `Control` outputs directly to X-Plane `DREF` (with 500 ms fail-safe stick centering), and mirrors `sim_state` and Xt messages to `demo`.
    - **`demo`** — Root show director. Spawns the chosen topology (local Xt/Ft `super-node`s + `flight-bridge`, skipping local Xt in `--external-xt` mode and skipping `flight-bridge` in `--no-xplane` smoke tests), runs the simulated 1-radio multi-drop RF bus, Ft-driven airshow scheduler, 9-fault Chaos Director, live console status, and (Milestone 4) the OBS HUD server.
 
 ---
@@ -32,11 +32,11 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 | Hop | Transport | Framing / Protocol |
 | --- | --- | --- |
 | `xt-node` / `ft-node` internal workers (`gate`, `proc*`, `apply`) | Shared memory (`iceoryx2` / `shmem-ipc`) | Native MonsterXt / MonsterFt local RPC (zero proxy overhead) |
-| Rust node <-> local Zig `super-node` | Localhost TCP (`--super-addr`) | `[u32 BE len][u8 tag][payload]` (`PEER_SEND`, `PEER_RECV`, `POLL_REQ`, `POLL_RES`, `EVENT_PUSH`, `WORKER_PIDS`) |
+| Rust node <-> local Zig `super-node` | Localhost TCP (`--super-addr`) | `[u32 BE len][u8 tag][payload]` (`PEER_SEND`, `PEER_RECV`, `POLL_REQ`, `POLL_RES`, `BRIDGE_SEND`, `WORKER_PIDS`) |
 | `super-node` <-> `super-node` (mac2 local) | TCP | `[u32 BE len][from_len][from_id][cluster_frame]` |
 | `super-node` <-> `super-node` (3× Pi Zero 2 W) | UART (`/dev/ttySC0`, `/dev/ttySC1`) | **COBS** + `0x00` delimiter (raw 8N1, up to 921600 baud) |
 | `flight-bridge` <-> `super-node`s (Xt) | UDP (localhost or LAN/WiFi) | JSON (3× IMU fan-out, direct `Control` hot path) |
-| `demo` <-> `super-node`s / `flight-bridge` | UDP (localhost or LAN/WiFi) | JSON (RF commands, Ft SQLite commands, Chaos switchboard, mirrored events/telemetry) |
+| `demo` <-> `super-node`s / `flight-bridge` | UDP (localhost or LAN/WiFi) | JSON (RF commands, Ft SQLite commands, Chaos switchboard, mirrored Xt messages & `sim_state`) |
 | `flight-bridge` <-> X-Plane 12 | Localhost UDP (`127.0.0.1:49000`) | X-Plane native `RREF` (subscribe/telemetry) & `DREF` (yoke/throttle/override) |
 
 ---

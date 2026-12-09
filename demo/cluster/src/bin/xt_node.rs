@@ -674,7 +674,7 @@ impl EventSink {
                     let _ = sock.send_to(&bytes, addr);
                 }
             }
-            EventSink::Super(link) => link.push_event(msg),
+            EventSink::Super(link) => link.send_bridge(msg),
         }
     }
 }

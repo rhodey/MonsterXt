@@ -7,7 +7,7 @@ pub const TAG_PEER_SEND: u8 = 0x01; // payload: [to_len: u8][to: bytes][cluster_
 pub const TAG_PEER_RECV: u8 = 0x02; // payload: [cluster_frame...]
 pub const TAG_POLL_REQ: u8 = 0x03; // payload: empty
 pub const TAG_POLL_RES: u8 = 0x04; // payload: JSON (PollXtReply or PollFtReply)
-pub const TAG_EVENT_PUSH: u8 = 0x05; // payload: JSON (NodeToSim or FtToSim)
+pub const TAG_BRIDGE_SEND: u8 = 0x05; // payload: JSON forwarded to --bridge-addr over UDP
 pub const TAG_WORKER_PIDS: u8 = 0x06; // payload: JSON (WorkerPids)
 
 pub const MAX_FRAME_BYTES: usize = 512 * 1024; // 512 KiB (room for SQLite page snapshots)

@@ -350,8 +350,8 @@ const SuperNode = struct {
             wire.TAG_POLL_REQ => {
                 self.handlePollReq();
             },
-            wire.TAG_EVENT_PUSH => {
-                // Forward pushed NodeToSim / FtToSim JSON directly over UDP to flight-bridge.
+            wire.TAG_BRIDGE_SEND => {
+                // Forward NodeToSim / FtToSim JSON directly over UDP to --bridge-addr.
                 sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.bridge_addr);
             },
             wire.TAG_WORKER_PIDS => {
