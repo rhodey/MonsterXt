@@ -416,3 +416,56 @@ test('leader loss while a follower Apply is executing cannot start another local
   } finally { release(); await c.close() }
   t.end()
 })
+
+test('sync event delivers verified values to leader and followers, and null on a corrupt outlier', async (t) => {
+  let corruptId = null
+  const c = cluster({
+    createGuest(id) {
+      const base = counterGuest()
+      return {
+        ...base,
+        step(bytes, seq, idx) {
+          const out = base.step(bytes, seq, idx)
+          if (id === corruptId) {
+            const bad = Buffer.from(out)
+            bad[0] ^= 0xff
+            return bad
+          }
+          return out
+        },
+      }
+    },
+  })
+  const synced = new Map(c.ids.map((id) => [id, []]))
+  try {
+    await admitted(c)
+    for (const id of c.ids) {
+      c.nodes.get(id).gate.on('sync', (ev) => synced.get(id).push(ev))
+    }
+    const leader = c.leader()
+    const [, seq1, values1] = await leader.appendBatch([input(4), input(5)])
+    await until(() => c.ids.every((id) => synced.get(id).some((e) => e.cmdSeq === seq1)),
+      'all nodes synced batch 1')
+    for (const id of c.ids) {
+      const ev = synced.get(id).find((e) => e.cmdSeq === seq1)
+      t.equal(ev.quorum, true, `${id}: quorum true`)
+      t.deepEqual(ev.values, values1, `${id}: sync values match committed batch`)
+      t.ok(ev.values.every((b) => Buffer.isBuffer(b)), `${id}: values are Buffers`)
+    }
+
+    // Corrupt one follower's guest output: quorum agrees with honest majority, outlier gets null values.
+    corruptId = c.ids.find((id) => id !== leader.id)
+    const [, seq2, value2] = await leader.append(input(6))
+    await until(() => c.ids.every((id) => synced.get(id).some((e) => e.cmdSeq === seq2)),
+      'all nodes synced cmd 2')
+    for (const id of c.ids) {
+      const ev = synced.get(id).find((e) => e.cmdSeq === seq2)
+      if (id === corruptId) {
+        t.equal(ev.values, null, `${id}: corrupt outlier gets null sync values`)
+      } else {
+        t.deepEqual(ev.values, [value2], `${id}: honest node gets verified sync value`)
+      }
+    }
+  } finally { await c.close() }
+  t.end()
+})

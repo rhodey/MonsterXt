@@ -40,6 +40,8 @@ export interface SyncEvent {
   quorum: boolean
   agree: string[]
   disagree: string[]
+  /** Verified command output Buffers when quorum agrees with this node; null otherwise. */
+  values: Buffer[] | null
 }
 
 export interface GateEvents extends DiagnosticEvents {

@@ -44,7 +44,11 @@ gate.on('change', status => {
 gate.on('warn', error => { const code: number | null = error.code; void code })
 gate.onReceive(Buffer.alloc(0))
 gate.onReceive(Buffer.alloc(0), 'procA')
-void gate.awaitEvent('sync', event => event.quorum)
+void gate.awaitEvent('sync', event => event.quorum && event.values !== null)
+gate.on('sync', event => {
+  const values: Buffer[] | null = event.values
+  void values
+})
 void gate.awaitEvent('clock', run => run.length > 0)
 gate.on('clock', run => { const value: string = run; void value })
 void gate.awaitLeader()

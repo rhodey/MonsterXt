@@ -242,6 +242,11 @@ impl Engine {
         } else {
             REPAIR_OUTSIDE
         };
+        let values = if repair == REPAIR_NONE {
+            command.values.clone()
+        } else {
+            None
+        };
         self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL,applied_seq=?,applied_entry_hash=?,repair_state=? WHERE id=1 AND pending_cmd_seq=?",params![seq,hash.as_slice(),repair,command.seq],"write CMD decision")?;
         self.pending_command = None;
         self.applied_seq = seq;
@@ -257,6 +262,7 @@ impl Engine {
                 quorum,
                 agree: agree.clone(),
                 disagree: disagree.clone(),
+                values,
             },
         );
         if repair != REPAIR_NONE {
@@ -697,9 +703,11 @@ impl Engine {
         self.pending_apply = None;
         if reply.receipt.seq > 0 {
             let digest = reply.receipt.local_digest;
+            let values: Vec<Bytes> = reply.outcomes.iter().map(|o| o.value().clone()).collect();
             self.pending_command = Some(PendingCommand {
                 seq: reply.receipt.seq,
                 digest,
+                values: Some(values),
             });
             if let Some(command) = self
                 .leader_command

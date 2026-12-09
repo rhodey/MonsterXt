@@ -38,7 +38,8 @@ const eventSchemas = {
   commit: eventSchema.extend({ seq: schemas.nonnegativeSeq }),
   cmd: eventSchema.extend({ cmdSeq: schemas.nonnegativeSeq, cmdCount: z.number().int().min(0) }),
   sync: eventSchema.extend({ cmdSeq: schemas.nonnegativeSeq, syncSeq: schemas.nonnegativeSeq,
-    quorum: z.boolean(), agree: z.array(schemas.id), disagree: z.array(schemas.id) }),
+    quorum: z.boolean(), agree: z.array(schemas.id), disagree: z.array(schemas.id),
+    values: z.array(schemas.bytes).nullable() }),
 }
 const executeSchema = requestSchema.extend({ type: z.literal('execute'), run: schemas.run,
   seq: schemas.nonnegativeSeq, tickCount: schemas.tickCount,
@@ -183,6 +184,9 @@ function validateEvent(message, nodes, id) {
       if (!message[name].every((peer, index) => nodes.includes(peer) && (index === 0 || message[name][index - 1] < peer))) {
         fail(`sync event ${name} is illegal`)
       }
+    }
+    if (!message.quorum && message.values !== null) {
+      fail('sync event values require quorum')
     }
   }
   return message

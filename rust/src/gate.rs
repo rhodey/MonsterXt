@@ -67,6 +67,7 @@ pub enum GateEvent {
         quorum: bool,
         agree: Vec<String>,
         disagree: Vec<String>,
+        values: Option<Vec<Bytes>>,
     },
     Clock(String),
     Close,
@@ -1437,6 +1438,7 @@ impl GateRunner {
                         quorum,
                         agree,
                         disagree,
+                        values,
                         ..
                     } => GateEvent::Sync {
                         cmd_seq,
@@ -1444,6 +1446,7 @@ impl GateRunner {
                         quorum,
                         agree,
                         disagree,
+                        values,
                     },
                 };
                 let is_change = matches!(event, GateEvent::Change(_));

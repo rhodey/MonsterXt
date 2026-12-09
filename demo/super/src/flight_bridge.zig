@@ -1,6 +1,7 @@
 const std = @import("std");
 const posix = std.posix;
 const sys = @import("sys.zig");
+const voter_mod = @import("voter.zig");
 const xplane = @import("xplane.zig");
 
 const NODE_IDS = [_][]const u8{ "1", "2", "3" };
@@ -124,6 +125,7 @@ pub fn main(init: std.process.Init) !void {
     xp.setJoystickOverride(true);
 
     var state: xplane.FlightState = .{};
+    var actuator_voter: voter_mod.ActuatorVoter = .{};
     var last_step_ms: ?u64 = null;
     var last_control_ms: ?u64 = null;
     var neutral_sent = false;
@@ -167,21 +169,52 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // 2. Receive Xt super-node events: apply Control directly to X-Plane + mirror everything to `demo`.
+        // 2. Receive Xt super-node messages: 2-of-3 actuator vote before moving X-Plane surfaces + mirror to `demo`.
         while (sys.udpRecv(xt_udp, &udp_buf)) |pkt| {
             sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
 
             const Out = struct { roll: f32 = 0, pitch: f32 = 0, yaw: f32 = 0, throttle: f32 = 0.6 };
-            const XtCtrl = struct { type: []const u8, output: ?Out = null };
+            const XtCtrl = struct {
+                type: []const u8,
+                from: ?[]const u8 = null,
+                run: ?[]const u8 = null,
+                seq: i64 = -1,
+                output: ?Out = null,
+            };
             const parsed = std.json.parseFromSlice(XtCtrl, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
             defer parsed.deinit();
-            if (std.mem.eql(u8, parsed.value.type, "control")) {
-                if (parsed.value.output) |out| {
-                    last_control_ms = t;
-                    neutral_sent = false;
-                    if (!state.paused) {
-                        xp.setYoke(out.roll, out.pitch, out.yaw);
-                        xp.setThrottle(out.throttle);
+            const m = parsed.value;
+            if (std.mem.eql(u8, m.type, "control")) {
+                if (m.output) |out| {
+                    const from = m.from orelse continue;
+                    const run = m.run orelse continue;
+                    const vote = actuator_voter.submit(from, run, m.seq, .{
+                        .roll = out.roll,
+                        .pitch = out.pitch,
+                        .yaw = out.yaw,
+                        .throttle = out.throttle,
+                    });
+                    if (vote.disagreed) {
+                        std.debug.print(
+                            "\n[BRIDGE] *** ACTUATOR VOTE DISAGREEMENT from=xt-{s} run={s} seq={d} voters={d}/3 ***\n\n",
+                            .{ from, run, m.seq, vote.voters },
+                        );
+                    }
+                    if (vote.apply_now) {
+                        last_control_ms = t;
+                        neutral_sent = false;
+                        if (!state.paused) {
+                            xp.setYoke(vote.cmd.roll, vote.cmd.pitch, vote.cmd.yaw);
+                            xp.setThrottle(vote.cmd.throttle);
+                        }
+                    }
+                    if (vote.voters >= 2) {
+                        sendJson(
+                            xt_udp,
+                            cfg.director_addr,
+                            "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":{s}}}",
+                            .{ run, m.seq, vote.voters, if (vote.apply_now) "true" else "false" },
+                        );
                     }
                 }
             }

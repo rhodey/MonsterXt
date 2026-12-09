@@ -138,6 +138,9 @@ class Gate extends EventEmitter {
       this._emitSafe('change', status)
     } else if (message.type === 'commit') {
       this._emitSafe('commit', message.seq)
+    } else if (message.type === 'sync') {
+      const values = message.values === null ? null : message.values.map(utilm.asBuffer)
+      this._emitSafe('sync', { ...message, values })
     } else {
       this._emitSafe(message.type, message)
     }

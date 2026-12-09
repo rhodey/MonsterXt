@@ -772,6 +772,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let active_gate: Rc<RefCell<Option<Gate>>> = Rc::new(RefCell::new(None));
     let latest_cmd: Rc<RefCell<Option<PendingCommand>>> = Rc::new(RefCell::new(None));
     let base_cmd: Rc<RefCell<Option<PendingCommand>>> = Rc::new(RefCell::new(None));
+    let last_append_meta: Rc<Cell<(i64, u64, u32)>> = Rc::new(Cell::new((-1, 0, 0)));
 
     let factory_id = id.clone();
     let factory_wasm = wasm_path.clone();
@@ -806,6 +807,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let open_sink = sink.clone();
     let open_ipc = active_ipc_dir.clone();
     let open_super = super_link_opt.clone();
+    let open_tick_meta = last_append_meta.clone();
     supervisor.on_open(move |gate| {
         *open_gate_slot.borrow_mut() = Some(gate.clone());
 
@@ -849,23 +851,48 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
         let s = open_sink.clone();
         let node = open_id.clone();
+        let g = gate.clone();
+        let meta = open_tick_meta.clone();
         let _ = gate.on(EventKind::Sync, move |event| {
             if let GateEvent::Sync {
                 cmd_seq,
                 quorum,
                 agree,
                 disagree,
+                values,
                 ..
             } = event
-                && (!quorum || !disagree.is_empty())
             {
-                s.emit(&NodeToSim::Sync {
-                    from: node.clone(),
-                    cmd_seq: *cmd_seq,
-                    quorum: *quorum,
-                    agree: agree.clone(),
-                    disagree: disagree.clone(),
-                });
+                if !quorum || !disagree.is_empty() {
+                    s.emit(&NodeToSim::Sync {
+                        from: node.clone(),
+                        cmd_seq: *cmd_seq,
+                        quorum: *quorum,
+                        agree: agree.clone(),
+                        disagree: disagree.clone(),
+                    });
+                }
+                if let Some(vals) = values {
+                    let run = g.status().run.unwrap_or_default();
+                    let (meta_seq, meta_lat, meta_samples) = meta.get();
+                    let (latency_us, sample_count) = if meta_seq == *cmd_seq {
+                        (meta_lat, meta_samples)
+                    } else {
+                        (0, 0)
+                    };
+                    for out_bytes in vals {
+                        if let Ok(output) = decode_control_output(out_bytes) {
+                            s.emit(&NodeToSim::Control {
+                                from: node.clone(),
+                                run: run.clone(),
+                                seq: *cmd_seq,
+                                latency_us,
+                                sample_count,
+                                output,
+                            });
+                        }
+                    }
+                }
             }
         });
     })?;
@@ -979,12 +1006,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
         })
     });
 
-    // Leader flight loop: drains Gate::samples(), runs consensus WASM step, emits Control.
+    // Leader flight loop: drains Gate::samples() and submits WASM step via gate.append().
+    // Verified Control outputs are emitted by EVERY node (leader + followers) in EventKind::Sync.
     let loop_gate = active_gate.clone();
     let loop_latest_cmd = latest_cmd.clone();
     let loop_base_cmd = base_cmd.clone();
-    let loop_sink = sink.clone();
-    let loop_id = id.clone();
+    let loop_tick_meta = last_append_meta.clone();
     let flight_task = tokio::task::spawn_local(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(33));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1069,18 +1096,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
             let input = encode_sensor_input(dt_s, &samples);
 
             let t0 = Instant::now();
-            if let Ok((run, seq, out_bytes)) = gate.append(Bytes::copy_from_slice(&input)).await {
-                let latency_us = t0.elapsed().as_micros() as u64;
-                if let Ok(output) = decode_control_output(&out_bytes) {
-                    loop_sink.emit(&NodeToSim::Control {
-                        from: loop_id.clone(),
-                        run,
-                        seq,
-                        latency_us,
-                        sample_count,
-                        output,
-                    });
-                }
+            if let Ok((_run, seq, _)) = gate.append(Bytes::copy_from_slice(&input)).await {
+                loop_tick_meta.set((seq, t0.elapsed().as_micros() as u64, sample_count));
             }
         }
     });

@@ -875,7 +875,7 @@ test('Gate preserves supported protocol events', async (t) => {
     { type: 'change' },
     { type: 'commit', seq: 3n },
     { type: 'cmd', cmdSeq: 3n, cmdCount: 1 },
-    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [] },
+    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [], values: [Buffer.from('work')] },
   ]
   const h = harness({
     outputs: (input) => input.type === 'append'
@@ -1074,8 +1074,10 @@ test('Gate validates event-specific fields before delivery', async (t) => {
   const messages = [
     { type: 'commit' }, { type: 'commit', seq: -1n },
     { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: -1 },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [] },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [] },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [], values: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [], values: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: false, agree: ['a'], disagree: ['b'], values: [Buffer.from('bad')] },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: ['a', 'b'], disagree: [], values: 'bad' },
   ]
   for (const message of messages) {
     const h = harness({ outputs: (input) => input.type === 'append' ? [wire.encodePayload({

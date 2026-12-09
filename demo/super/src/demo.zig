@@ -1,6 +1,7 @@
 const std = @import("std");
 const posix = std.posix;
 const sys = @import("sys.zig");
+const voter_mod = @import("voter.zig");
 
 const AIRCRAFT_C172: u32 = 0;
 const AIRCRAFT_F14: u32 = 1;
@@ -590,6 +591,8 @@ pub fn main(init: std.process.Init) !void {
     var last_control_lat_us: u64 = 0;
     var last_control_samples: u32 = 0;
     var last_control_ms: ?u64 = null;
+    var actuator_voters: u8 = 0;
+    var synth_voter: voter_mod.ActuatorVoter = .{};
     var stale_logged = false;
     var controls_applied: u64 = 0;
 
@@ -737,6 +740,9 @@ pub fn main(init: std.process.Init) !void {
                 ias_kt: f32 = 0,
                 roll_deg: f32 = 0,
                 pitch_deg: f32 = 0,
+                // actuator_voted fields (from flight-bridge 2-of-3 voter)
+                voters: u8 = 0,
+                applied: bool = false,
                 // Xt message fields
                 from: ?[]const u8 = null,
                 state: ?[]const u8 = null,
@@ -770,20 +776,45 @@ pub fn main(init: std.process.Init) !void {
                 if (sim.paused) show_idle_since_ms = null;
                 continue;
             }
+            if (std.mem.eql(u8, m.type, "actuator_voted")) {
+                actuator_voters = m.voters;
+                if (m.applied) {
+                    controls_applied += 1;
+                    last_control_ms = t;
+                    stale_logged = false;
+                }
+                continue;
+            }
 
             const from = m.from orelse "?";
             if (std.mem.eql(u8, m.type, "control")) {
                 if (m.output) |out| {
-                    controls_applied += 1;
-                    xt_leader.set(from);
-                    if (m.run) |r| xt_run.set(r);
-                    last_control = out;
-                    last_control_from.set(from);
-                    last_control_seq = m.seq;
-                    last_control_lat_us = m.latency_us;
-                    last_control_samples = m.sample_count;
-                    last_control_ms = t;
-                    stale_logged = false;
+                    const run_s = m.run orelse "";
+                    const same_run = xt_run.eql(run_s);
+                    if (!same_run or m.seq >= last_control_seq) {
+                        if (run_s.len > 0) xt_run.set(run_s);
+                        last_control = out;
+                        last_control_seq = m.seq;
+                    }
+                    if (m.sample_count > 0) {
+                        last_control_from.set(from);
+                        last_control_lat_us = m.latency_us;
+                        last_control_samples = m.sample_count;
+                    }
+                    if (cfg.no_xplane) {
+                        const vote = synth_voter.submit(from, run_s, m.seq, .{
+                            .roll = out.roll,
+                            .pitch = out.pitch,
+                            .yaw = out.yaw,
+                            .throttle = out.throttle,
+                        });
+                        if (vote.voters >= 2) actuator_voters = vote.voters;
+                        if (vote.apply_now) {
+                            controls_applied += 1;
+                            last_control_ms = t;
+                            stale_logged = false;
+                        }
+                    }
                 }
             } else if (std.mem.eql(u8, m.type, "status")) {
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
@@ -1019,12 +1050,13 @@ pub fn main(init: std.process.Init) !void {
             const rf_tag: []const u8 = if (rf_up) "UP" else "BLACKOUT";
             if (last_control) |out| {
                 std.debug.print(
-                    "XT[L={s} #{d} {d:.2}ms imu={d}/3] FT[L={s} m={d} db={d} f={d}] RF={s} | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
+                    "XT[L={s} #{d} {d:.2}ms imu={d}/3 vote={d}/3] FT[L={s} m={d} db={d} f={d}] RF={s} | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}\n",
                     .{
-                        last_control_from.slice(),
+                        if (xt_leader.isEmpty()) last_control_from.slice() else xt_leader.slice(),
                         last_control_seq,
                         @as(f64, @floatFromInt(last_control_lat_us)) / 1000.0,
                         last_control_samples,
+                        actuator_voters,
                         if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
                         ft_missions,
                         ft_db_rows,

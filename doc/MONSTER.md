@@ -157,7 +157,7 @@ no findings
 
 ## `applySync`
 
-Applies command agreement and stops a node that must restart.
+Applies command agreement, emits the `sync` event (including verified output `values` when quorum matches this node, or `null` otherwise), and stops a node that must restart.
 
 ### findings
 

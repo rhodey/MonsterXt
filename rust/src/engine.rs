@@ -249,6 +249,7 @@ pub(crate) struct LeaderCommand {
 pub(crate) struct PendingCommand {
     pub seq: i64,
     pub digest: Digest,
+    pub values: Option<Vec<Bytes>>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -323,6 +324,7 @@ impl Engine {
         let pending_command = meta.pending_cmd_seq.map(|seq| PendingCommand {
             seq,
             digest: meta.applied_local_digest.expect("validated metadata"),
+            values: None,
         });
         let mut random = Random::new(seed)?;
         let next_cid = random.int(1, u32::MAX as u64)?;

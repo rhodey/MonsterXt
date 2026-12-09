@@ -57,6 +57,8 @@ pub enum Event {
         quorum: bool,
         agree: Vec<String>,
         disagree: Vec<String>,
+        #[serde(deserialize_with = "crate::binary::optional_many")]
+        values: Option<Vec<Bytes>>,
     },
 }
 impl Event {
@@ -88,12 +90,20 @@ impl Event {
             Self::Sync {
                 cmd_seq,
                 sync_seq,
+                quorum,
                 agree,
                 disagree,
+                values,
                 ..
             } if *cmd_seq >= 0 && *sync_seq >= 0 => {
                 validate_members(agree, nodes, None, Code::RpcIllegal)?;
                 validate_members(disagree, nodes, None, Code::RpcIllegal)?;
+                if !*quorum && values.is_some() {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "sync event values require quorum",
+                    ));
+                }
             }
             _ => return Err(Error::new(Code::RpcIllegal, "event fields are illegal")),
         }
