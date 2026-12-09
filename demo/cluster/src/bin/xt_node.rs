@@ -17,8 +17,8 @@ use monsterxt::{
 };
 use monsterxt_demo_cluster::{
     autopilot::{
-        command_mission_seq, decode_control_output, encode_command_input_with_crc,
-        encode_sensor_input, verify_command_crc,
+        command_mission_seq, decode_control_output, encode_command_batch,
+        encode_command_input_with_crc, encode_sensor_input, imu_sample_crc32, verify_command_crc,
     },
     protocol::{
         NodeToSim, PollXtReply, SamplePayload, SimToNode, WorkerPids, decode_sample_wire,
@@ -1001,8 +1001,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
         })
     });
 
-    // Leader flight loop: drains Gate::samples() (IMU + follower/leader RF commands),
-    // verifies RF CRC32, and submits WASM steps via gate.append().
+    // Leader flight loop: drains Gate::samples() (IMU + follower/leader RF commands)
+    // and submits batches to step.c so both IMU voting and RF voting happen under MonsterXt SYNC.
     // Verified Control outputs are emitted by EVERY node (leader + followers) in EventKind::Sync.
     let loop_gate = active_gate.clone();
     let loop_tick_meta = last_append_meta.clone();
@@ -1011,9 +1011,9 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let flight_task = tokio::task::spawn_local(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(33));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_applied_run: Option<String> = None;
-        let mut base_applied = false;
-        let mut last_applied_seq: u64 = 0;
+        let mut last_append_run: Option<String> = None;
+        let mut base_append = false;
+        let mut last_append_seq: u64 = 0;
 
         loop {
             ticker.tick().await;
@@ -1028,10 +1028,10 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 continue;
             };
 
-            if last_applied_run.as_deref() != Some(active_run.as_str()) {
-                last_applied_run = Some(active_run.clone());
-                base_applied = false;
-                last_applied_seq = 0;
+            if last_append_run.as_deref() != Some(active_run.as_str()) {
+                last_append_run = Some(active_run.clone());
+                base_append = false;
+                last_append_seq = 0;
             }
 
             let Ok(Some((_sample_run, entries))) = gate.samples() else {
@@ -1043,11 +1043,19 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
             let mut latest_by_node: BTreeMap<String, (f32, monsterxt_demo_cluster::autopilot::ImuSample)> =
                 BTreeMap::new();
-            let mut rf_cmds: BTreeMap<u64, [u8; 40]> = BTreeMap::new();
+            let mut rf_batches: BTreeMap<u64, BTreeMap<String, [u8; 40]>> = BTreeMap::new();
             let mut dt_s = 0.033f32;
             for (from, _ts_ns, data) in entries {
                 match decode_sample_wire(&data) {
                     Some(SamplePayload::Imu(dt, sample)) => {
+                        if sample.crc32 != imu_sample_crc32(&sample) {
+                            loop_sink.emit(&NodeToSim::Fault {
+                                from: loop_id.clone(),
+                                kind: "imu_crc_bad".into(),
+                                detail: format!("dropped corrupt IMU sample from xt-{from}"),
+                            });
+                            continue;
+                        }
                         dt_s = dt;
                         latest_by_node.insert(from, (dt, sample));
                     }
@@ -1061,24 +1069,33 @@ async fn run_parent(args: &[String]) -> Result<()> {
                             continue;
                         }
                         let mseq = command_mission_seq(&cmd);
-                        rf_cmds.entry(mseq).or_insert(cmd);
+                        rf_batches.entry(mseq).or_default().insert(from, cmd);
                     }
                     None => {}
                 }
             }
 
-            // Apply valid checksummed RF commands in mission_seq order (1-of-3 accepted).
-            for (mseq, cmd_bytes) in rf_cmds {
-                let should_apply = if mseq == 0 {
-                    !base_applied
+            // Submit up to 3 CRC-verified RF command copies per mission_seq into step.c
+            // so final command selection/voting runs deterministically under MonsterXt SYNC.
+            for (mseq, per_node) in rf_batches {
+                let should_append = if mseq == 0 {
+                    !base_append
                 } else {
-                    mseq > last_applied_seq
+                    mseq > last_append_seq
                 };
-                if should_apply && gate.append(Bytes::copy_from_slice(&cmd_bytes)).await.is_ok() {
+                if !should_append {
+                    continue;
+                }
+                let copies: Vec<[u8; 40]> = per_node.into_values().take(3).collect();
+                if copies.is_empty() {
+                    continue;
+                }
+                let batch = encode_command_batch(&copies);
+                if gate.append(Bytes::copy_from_slice(&batch)).await.is_ok() {
                     if mseq == 0 {
-                        base_applied = true;
+                        base_append = true;
                     } else {
-                        last_applied_seq = mseq;
+                        last_append_seq = mseq;
                     }
                 }
             }

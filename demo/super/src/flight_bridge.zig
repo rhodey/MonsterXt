@@ -42,13 +42,25 @@ fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, ar
 }
 
 fn sendImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, st: xplane.FlightState, corrupt: bool) void {
-    const roll = if (corrupt) 90.0 else st.roll_deg;
-    const roll_rate = if (corrupt) 120.0 else st.roll_rate_dps;
+    const roll: f32 = if (corrupt) 90.0 else st.roll_deg;
+    const roll_rate: f32 = if (corrupt) 120.0 else st.roll_rate_dps;
+    const alt_ft = st.altFt();
+    const crc = voter_mod.imuSampleCrc32(
+        roll,
+        st.pitch_deg,
+        st.heading_deg,
+        roll_rate,
+        st.pitch_rate_dps,
+        st.yaw_rate_dps,
+        st.ias_kt,
+        alt_ft,
+        st.vsi_fpm,
+    );
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d:.4},\"sample\":{{\"roll_deg\":{d:.4},\"pitch_deg\":{d:.4},\"heading_deg\":{d:.4},\"roll_rate_dps\":{d:.4},\"pitch_rate_dps\":{d:.4},\"yaw_rate_dps\":{d:.4},\"ias_kt\":{d:.4},\"alt_ft\":{d:.4},\"vsi_fpm\":{d:.4}}}}}",
-        .{ tick, dt_s, roll, st.pitch_deg, st.heading_deg, roll_rate, st.pitch_rate_dps, st.yaw_rate_dps, st.ias_kt, st.altFt(), st.vsi_fpm },
+        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":{d},\"roll_rate_dps\":{d},\"pitch_rate_dps\":{d},\"yaw_rate_dps\":{d},\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":{d},\"crc32\":{d}}}}}",
+        .{ tick, dt_s, roll, st.pitch_deg, st.heading_deg, roll_rate, st.pitch_rate_dps, st.yaw_rate_dps, st.ias_kt, alt_ft, st.vsi_fpm, crc },
     );
 }
 

@@ -13,7 +13,11 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 1. **Onboard Flight Control Computer — MonsterXt (3 nodes)**
    - Runs as 3 nodes on `mac2` (local TCP) or on **3× Raspberry Pi Zero 2 W** connected in a full 3-node UART mesh via **SC16IS752** dual-UART SPI breakouts (`/dev/ttySC0`, `/dev/ttySC1`, 921600 baud, **COBS** framing with `0x00` packet delimiter and no redundant CRC because MonsterXt already verifies an 8-byte XXH3 checksum on every frame).
    - Each `xt-node` runs **4 isolated OS processes** (`gate`, `procA`, `procB`, `apply`) via `monsterxt::supervisor::Supervisor` communicating over shared-memory IPC (`iceoryx2`/`shmem-ipc`).
-   - Executes a deterministic C11 WASM autopilot (`demo/autopilot/target/step.wasm`) at 30 Hz with triplex IMU median voting (`sample()` / `samples()`), **follower-relayed RF commands** via tagged `gate.sample()` (so the leader borrows a follower's radio if its own RF link is down), **app-level IEEE CRC32 verification** on incoming RF commands inside `step.c`, **app-level IEEE CRC32 stamping** on outgoing `control_output` structs, stall and overspeed guards, two-band altitude envelope (`7,000–12,000 ft` start box, `4,500–18,000 ft` hard abort), and gimbal-lock-free body-rate aerobatics.
+   - Executes a deterministic C11 WASM autopilot (`demo/autopilot/target/step.wasm`) at 30 Hz with end-to-end app-level IEEE CRC32 across all three boundaries:
+     - **IMU in:** `flight-bridge` stamps IEEE CRC32 onto every IMU sample; `step.c` verifies each sample's CRC32 before triplex median voting under MonsterXt `SYNC`.
+     - **RF commands in:** `demo` stamps IEEE CRC32 onto RF commands; all 3 Xt nodes relay received RF commands via tagged `gate.sample()` (so the leader borrows a follower's radio if its own RF link is down), and `step.c` verifies CRC32 and votes/selects the winning command deterministically under MonsterXt `SYNC`.
+     - **Control outputs out:** `step.c` stamps IEEE CRC32 onto every `control_output`; `flight-bridge` (`voter.zig`) verifies CRC32 and requires 2-of-3 node agreement before moving flight surfaces.
+   - Includes stall and overspeed guards, two-band altitude envelope (`7,000–12,000 ft` start box, `4,500–18,000 ft` hard abort), and gimbal-lock-free body-rate aerobatics.
 
 2. **Ground Control Station (GCS) — MonsterFt (3 nodes)**
    - Runs on `mac2` alongside X-Plane 12 as 3 nodes.
@@ -78,7 +82,7 @@ All faults are triggered by `demo` over UDP (`corrupt_imu` via `flight-bridge`, 
 Ideas to circle back to and wire into the Chaos Director / `super-node` switchboard:
 
 1. **Leader-Only RF Failure (Radio Borrowing)** — Drop RF uplink packets to the active Xt leader while followers still hear the radio; prove the leader receives the valid CRC32 command relayed via a follower's `gate.sample()` and executes the maneuver with zero interruption.
-2. **Corrupt RF Uplink Packet (Bad Checksum)** — Flip a byte in a broadcast RF command (e.g., bogus mode or flipped CRC32); prove both `xt-node` pre-filtering and `step.c`'s deterministic CRC32 check reject the command without affecting flight.
+2. **Corrupt RF / IMU Packet (Bad Checksum)** — Flip a byte in a broadcast RF command or an IMU sample; prove `step.c`'s deterministic CRC32 check rejects the corrupted frame under `SYNC` without affecting flight.
 3. **Corrupt Actuator Output CRC32 (Output Wire Glitch)** — Have `super-node` flip a bit in one node's outgoing `Control` packet on the way to `flight-bridge`; prove `voter.zig` catches the bad `step.c` CRC32 and drops the corrupted vote immediately while the other 2 nodes fly the plane.
 4. **Rogue Actuator Output Disagreement (Compromised Node/Gate)** — Have `super-node` rewrite one node's outgoing `Control` to a valid-CRC32 hard-left deflection (`roll = -1.0`) or spoofed future `seq`; prove `voter.zig` logs `ACTUATOR VOTE DISAGREEMENT`, refuses to move the yoke or advance `last_seq`, and applies the honest 2-of-3 majority output cleanly.
 5. **Single-Channel Output Loss** — Silence one Xt node's output path to `flight-bridge` while keeping its cluster UART/TCP link alive; prove `flight-bridge` keeps flying smoothly on the remaining 2-of-3 output channels (removing the leader output path as a single point of failure).

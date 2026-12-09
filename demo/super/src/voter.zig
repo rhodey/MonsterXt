@@ -37,6 +37,32 @@ pub const ActuatorCmd = struct {
     }
 };
 
+/// Compute IEEE 802.3 CRC32 over the canonical 36-byte little-endian `struct imu_sample`
+/// payload expected by `demo/autopilot/step.c`.
+pub fn imuSampleCrc32(
+    roll_deg: f32,
+    pitch_deg: f32,
+    heading_deg: f32,
+    roll_rate_dps: f32,
+    pitch_rate_dps: f32,
+    yaw_rate_dps: f32,
+    ias_kt: f32,
+    alt_ft: f32,
+    vsi_fpm: f32,
+) u32 {
+    var buf: [36]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], @bitCast(roll_deg), .little);
+    std.mem.writeInt(u32, buf[4..8], @bitCast(pitch_deg), .little);
+    std.mem.writeInt(u32, buf[8..12], @bitCast(heading_deg), .little);
+    std.mem.writeInt(u32, buf[12..16], @bitCast(roll_rate_dps), .little);
+    std.mem.writeInt(u32, buf[16..20], @bitCast(pitch_rate_dps), .little);
+    std.mem.writeInt(u32, buf[20..24], @bitCast(yaw_rate_dps), .little);
+    std.mem.writeInt(u32, buf[24..28], @bitCast(ias_kt), .little);
+    std.mem.writeInt(u32, buf[28..32], @bitCast(alt_ft), .little);
+    std.mem.writeInt(u32, buf[32..36], @bitCast(vsi_fpm), .little);
+    return std.hash.Crc32.hash(&buf);
+}
+
 /// Compute IEEE 802.3 CRC32 over the canonical 32-byte little-endian `struct command_input`
 /// prefix expected by `demo/autopilot/step.c` (`INPUT_KIND_COMMAND = 2`).
 pub fn rfCommandCrc32(

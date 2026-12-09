@@ -1,7 +1,7 @@
 use crate::autopilot::{COMMAND_INPUT_SIZE, ControlOutput, ImuSample};
 use serde::{Deserialize, Serialize};
 
-pub const IMU_SAMPLE_WIRE_SIZE: usize = 40; // dt_s (4B) + 9*f32 (36B)
+pub const IMU_SAMPLE_WIRE_SIZE: usize = 44; // dt_s (4B) + 9*f32 (36B) + crc32 (4B)
 pub const SAMPLE_TAG_IMU: u8 = 1;
 pub const SAMPLE_TAG_RF_CMD: u8 = 2;
 
@@ -23,6 +23,7 @@ pub fn encode_imu_sample(dt_s: f32, s: &ImuSample) -> [u8; 1 + IMU_SAMPLE_WIRE_S
     buf[29..33].copy_from_slice(&s.ias_kt.to_le_bytes());
     buf[33..37].copy_from_slice(&s.alt_ft.to_le_bytes());
     buf[37..41].copy_from_slice(&s.vsi_fpm.to_le_bytes());
+    buf[41..45].copy_from_slice(&s.crc32.to_le_bytes());
     buf
 }
 
@@ -38,6 +39,7 @@ pub fn decode_sample_wire(buf: &[u8]) -> Option<SamplePayload> {
         SAMPLE_TAG_IMU if buf.len() == 1 + IMU_SAMPLE_WIRE_SIZE => {
             let b = &buf[1..];
             let f = |off: usize| f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+            let crc = u32::from_le_bytes(b[40..44].try_into().unwrap());
             Some(SamplePayload::Imu(
                 f(0),
                 ImuSample {
@@ -50,6 +52,7 @@ pub fn decode_sample_wire(buf: &[u8]) -> Option<SamplePayload> {
                     ias_kt: f(28),
                     alt_ft: f(32),
                     vsi_fpm: f(36),
+                    crc32: crc,
                 },
             ))
         }

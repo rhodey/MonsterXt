@@ -14,8 +14,9 @@
  * Supports Cessna 172 (POC) and F-14 Tomcat (aerobatics).
  */
 
-#define INPUT_KIND_SENSOR  1u
-#define INPUT_KIND_COMMAND 2u
+#define INPUT_KIND_SENSOR        1u
+#define INPUT_KIND_COMMAND       2u
+#define INPUT_KIND_COMMAND_BATCH 3u
 
 #define AIRCRAFT_C172 0u
 #define AIRCRAFT_F14  1u
@@ -43,6 +44,7 @@ struct imu_sample {
     float ias_kt;
     float alt_ft;
     float vsi_fpm;
+    uint32_t crc32; /* IEEE 802.3 CRC32 over bytes 0..36 */
 };
 
 struct sensor_input {
@@ -65,6 +67,12 @@ struct command_input {
     uint32_t _pad;
 };
 
+struct command_batch {
+    uint32_t kind;         /* INPUT_KIND_COMMAND_BATCH */
+    uint32_t cmd_count;    /* 1..=3 */
+    struct command_input cmds[MAX_SAMPLES];
+};
+
 struct control_output {
     float roll;            /* -1..+1 yoke aileron (+ right) */
     float pitch;           /* -1..+1 yoke elevator (+ pull / nose up) */
@@ -79,6 +87,7 @@ struct control_output {
 
 struct ap_state {
     uint32_t initialized;
+    uint32_t base_configured;
     uint32_t aircraft;
     uint32_t mode;
     uint32_t return_mode;
@@ -140,11 +149,34 @@ static float median3(float a, float b, float c) {
     return b;
 }
 
-static struct imu_sample vote_samples(const struct sensor_input *in) {
-    if (in->sample_count >= 3u) {
-        const struct imu_sample *a = &in->samples[0];
-        const struct imu_sample *b = &in->samples[1];
-        const struct imu_sample *c = &in->samples[2];
+static uint32_t crc32_ieee(const uint8_t *data, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static int vote_samples(const struct sensor_input *in, struct imu_sample *out_voted) {
+    struct imu_sample valid[MAX_SAMPLES];
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < in->sample_count && i < MAX_SAMPLES; i++) {
+        const struct imu_sample *s = &in->samples[i];
+        if (s->crc32 == crc32_ieee((const uint8_t *)s, 36u)) {
+            valid[n++] = *s;
+        }
+    }
+    if (n == 0u) {
+        return 0;
+    }
+    if (n >= 3u) {
+        const struct imu_sample *a = &valid[0];
+        const struct imu_sample *b = &valid[1];
+        const struct imu_sample *c = &valid[2];
         struct imu_sample out;
         out.roll_deg = median3(a->roll_deg, b->roll_deg, c->roll_deg);
         out.pitch_deg = median3(a->pitch_deg, b->pitch_deg, c->pitch_deg);
@@ -160,11 +192,13 @@ static struct imu_sample vote_samples(const struct sensor_input *in) {
         out.ias_kt = median3(a->ias_kt, b->ias_kt, c->ias_kt);
         out.alt_ft = median3(a->alt_ft, b->alt_ft, c->alt_ft);
         out.vsi_fpm = median3(a->vsi_fpm, b->vsi_fpm, c->vsi_fpm);
-        return out;
+        out.crc32 = 0u;
+        *out_voted = out;
+        return 1;
     }
-    if (in->sample_count == 2u) {
-        const struct imu_sample *a = &in->samples[0];
-        const struct imu_sample *b = &in->samples[1];
+    if (n == 2u) {
+        const struct imu_sample *a = &valid[0];
+        const struct imu_sample *b = &valid[1];
         struct imu_sample out;
         out.roll_deg = 0.5f * (a->roll_deg + b->roll_deg);
         out.pitch_deg = 0.5f * (a->pitch_deg + b->pitch_deg);
@@ -178,9 +212,12 @@ static struct imu_sample vote_samples(const struct sensor_input *in) {
         out.ias_kt = 0.5f * (a->ias_kt + b->ias_kt);
         out.alt_ft = 0.5f * (a->alt_ft + b->alt_ft);
         out.vsi_fpm = 0.5f * (a->vsi_fpm + b->vsi_fpm);
-        return out;
+        out.crc32 = 0u;
+        *out_voted = out;
+        return 1;
     }
-    return in->samples[0];
+    *out_voted = valid[0];
+    return 1;
 }
 
 static void reset_state(void) {
@@ -218,34 +255,22 @@ static void box_limits(
     }
 }
 
-static uint32_t crc32_ieee(const uint8_t *data, uint32_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (uint32_t i = 0u; i < len; i++) {
-        crc ^= (uint32_t)data[i];
-        for (int b = 0; b < 8; b++) {
-            uint32_t mask = -(crc & 1u);
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
-        }
-    }
-    return ~crc;
-}
-
 static void handle_command(const struct command_input *cmd) {
     /* Verify app-level RF command checksum before trusting any field. */
     if (cmd->crc32 != crc32_ieee((const uint8_t *)cmd, 32u)) {
         return;
     }
     if (cmd->mission_seq == 0u) {
-        if (state.initialized) {
+        if (state.base_configured || state.last_mission_seq > 0u) {
             return;
         }
+        state.base_configured = 1u;
     } else if (cmd->mission_seq <= state.last_mission_seq) {
         return;
-    }
-    state.initialized = 1u;
-    if (cmd->mission_seq > state.last_mission_seq) {
+    } else {
         state.last_mission_seq = cmd->mission_seq;
     }
+    state.initialized = 1u;
     state.aircraft = (cmd->aircraft == AIRCRAFT_F14) ? AIRCRAFT_F14 : AIRCRAFT_C172;
 
     float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
@@ -290,6 +315,39 @@ static void handle_command(const struct command_input *cmd) {
     state.last_out.mode = state.mode;
     state.last_out.phase = state.phase;
     state.last_out.mission_seq = state.last_mission_seq;
+}
+
+/* Deterministic RF command voter under MonsterXt SYNC:
+ * - Filters out any copy with a bad IEEE CRC32.
+ * - Prefers a 2-of-3 byte-identical majority if present.
+ * - Otherwise accepts a single valid CRC32 copy (e.g. leader radio dead, 1 follower heard RF). */
+static void handle_command_batch(const struct command_batch *batch) {
+    struct command_input valid[MAX_SAMPLES];
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < batch->cmd_count && i < MAX_SAMPLES; i++) {
+        const struct command_input *c = &batch->cmds[i];
+        if (c->crc32 == crc32_ieee((const uint8_t *)c, 32u)) {
+            valid[n++] = *c;
+        }
+    }
+    if (n == 0u) {
+        return;
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        for (uint32_t j = i + 1u; j < n; j++) {
+            if (memcmp(&valid[i], &valid[j], 32u) == 0) {
+                handle_command(&valid[i]);
+                return;
+            }
+        }
+    }
+    uint32_t best = 0u;
+    for (uint32_t i = 1u; i < n; i++) {
+        if (valid[i].mission_seq > valid[best].mission_seq) {
+            best = i;
+        }
+    }
+    handle_command(&valid[best]);
 }
 
 /* Inner-loop body-rate controller with aircraft-specific dynamic-pressure scaling */
@@ -547,7 +605,11 @@ static void handle_sensor(const struct sensor_input *in) {
         __builtin_trap();
     }
     float dt = clampf(in->dt_s, 0.005f, 0.25f);
-    struct imu_sample s = vote_samples(in);
+    struct imu_sample s;
+    if (!vote_samples(in, &s)) {
+        /* All incoming IMU samples failed CRC32: hold previous control output safely. */
+        return;
+    }
 
     float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
     box_limits(&start_floor, &start_ceil, &hard_floor, &hard_ceil, &center_ft);
@@ -614,6 +676,10 @@ uint32_t step(const uint8_t *input, uint32_t len, uint64_t seq, uint32_t idx) {
             struct command_input cmd;
             memcpy(&cmd, input, sizeof(cmd));
             handle_command(&cmd);
+        } else if (kind == INPUT_KIND_COMMAND_BATCH && len == sizeof(struct command_batch)) {
+            struct command_batch batch;
+            memcpy(&batch, input, sizeof(batch));
+            handle_command_batch(&batch);
         } else {
             __builtin_trap();
         }

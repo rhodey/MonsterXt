@@ -184,11 +184,12 @@ fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, ar
 fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: SimState, corrupt: bool) void {
     const roll: f32 = if (corrupt) 90.0 else sim.roll_deg;
     const roll_rate: f32 = if (corrupt) 120.0 else 0.0;
+    const crc = voter_mod.imuSampleCrc32(roll, sim.pitch_deg, 0.0, roll_rate, 0.0, 0.0, sim.ias_kt, sim.alt_ft, 0.0);
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d:.4},\"sample\":{{\"roll_deg\":{d:.4},\"pitch_deg\":{d:.4},\"heading_deg\":0.0,\"roll_rate_dps\":{d:.4},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d:.4},\"alt_ft\":{d:.4},\"vsi_fpm\":0.0}}}}",
-        .{ tick, dt_s, roll, sim.pitch_deg, roll_rate, sim.ias_kt, sim.alt_ft },
+        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":0.0,\"roll_rate_dps\":{d},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":0.0,\"crc32\":{d}}}}}",
+        .{ tick, dt_s, roll, sim.pitch_deg, roll_rate, sim.ias_kt, sim.alt_ft, crc },
     );
 }
 

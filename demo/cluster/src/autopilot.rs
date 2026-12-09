@@ -3,6 +3,7 @@ use std::io;
 
 pub const INPUT_KIND_SENSOR: u32 = 1;
 pub const INPUT_KIND_COMMAND: u32 = 2;
+pub const INPUT_KIND_COMMAND_BATCH: u32 = 3;
 
 pub const AIRCRAFT_C172: u32 = 0;
 pub const AIRCRAFT_F14: u32 = 1;
@@ -18,8 +19,9 @@ pub const PHASE_ENTRY: u32 = 1;
 pub const PHASE_EXEC: u32 = 2;
 pub const PHASE_RECOVER: u32 = 3;
 
-const SENSOR_INPUT_SIZE: usize = 124;
+const SENSOR_INPUT_SIZE: usize = 136;
 pub const COMMAND_INPUT_SIZE: usize = 40;
+pub const COMMAND_BATCH_SIZE: usize = 128;
 pub const CONTROL_OUTPUT_SIZE: usize = 40;
 
 /// Standard IEEE 802.3 CRC32 (matches step.c and Zig std.hash.Crc32).
@@ -67,6 +69,22 @@ pub struct ImuSample {
     pub ias_kt: f32,
     pub alt_ft: f32,
     pub vsi_fpm: f32,
+    #[serde(default)]
+    pub crc32: u32,
+}
+
+pub fn imu_sample_crc32(s: &ImuSample) -> u32 {
+    let mut buf = [0u8; 36];
+    buf[0..4].copy_from_slice(&s.roll_deg.to_le_bytes());
+    buf[4..8].copy_from_slice(&s.pitch_deg.to_le_bytes());
+    buf[8..12].copy_from_slice(&s.heading_deg.to_le_bytes());
+    buf[12..16].copy_from_slice(&s.roll_rate_dps.to_le_bytes());
+    buf[16..20].copy_from_slice(&s.pitch_rate_dps.to_le_bytes());
+    buf[20..24].copy_from_slice(&s.yaw_rate_dps.to_le_bytes());
+    buf[24..28].copy_from_slice(&s.ias_kt.to_le_bytes());
+    buf[28..32].copy_from_slice(&s.alt_ft.to_le_bytes());
+    buf[32..36].copy_from_slice(&s.vsi_fpm.to_le_bytes());
+    crc32(&buf)
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -90,7 +108,7 @@ pub fn encode_sensor_input(dt_s: f32, samples: &[ImuSample]) -> [u8; SENSOR_INPU
     buf[4..8].copy_from_slice(&dt_s.to_le_bytes());
     buf[8..12].copy_from_slice(&(samples.len() as u32).to_le_bytes());
     for (i, s) in samples.iter().enumerate() {
-        let base = 16 + i * 36;
+        let base = 16 + i * 40;
         buf[base..base + 4].copy_from_slice(&s.roll_deg.to_le_bytes());
         buf[base + 4..base + 8].copy_from_slice(&s.pitch_deg.to_le_bytes());
         buf[base + 8..base + 12].copy_from_slice(&s.heading_deg.to_le_bytes());
@@ -100,6 +118,19 @@ pub fn encode_sensor_input(dt_s: f32, samples: &[ImuSample]) -> [u8; SENSOR_INPU
         buf[base + 24..base + 28].copy_from_slice(&s.ias_kt.to_le_bytes());
         buf[base + 28..base + 32].copy_from_slice(&s.alt_ft.to_le_bytes());
         buf[base + 32..base + 36].copy_from_slice(&s.vsi_fpm.to_le_bytes());
+        buf[base + 36..base + 40].copy_from_slice(&s.crc32.to_le_bytes());
+    }
+    buf
+}
+
+pub fn encode_command_batch(cmds: &[[u8; COMMAND_INPUT_SIZE]]) -> [u8; COMMAND_BATCH_SIZE] {
+    assert!(!cmds.is_empty() && cmds.len() <= 3);
+    let mut buf = [0u8; COMMAND_BATCH_SIZE];
+    buf[0..4].copy_from_slice(&INPUT_KIND_COMMAND_BATCH.to_le_bytes());
+    buf[4..8].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+    for (i, cmd) in cmds.iter().enumerate() {
+        let base = 8 + i * COMMAND_INPUT_SIZE;
+        buf[base..base + COMMAND_INPUT_SIZE].copy_from_slice(cmd);
     }
     buf
 }
@@ -290,8 +321,18 @@ impl AutopilotWasm {
         self.step_raw(&bytes)
     }
 
-    pub fn step_sensor(&mut self, dt_s: f32, samples: &[ImuSample]) -> io::Result<ControlOutput> {
-        let bytes = encode_sensor_input(dt_s, samples);
+    fn step_sensor(&mut self, dt_s: f32, samples: &[ImuSample]) -> io::Result<ControlOutput> {
+        let stamped: Vec<ImuSample> = samples
+            .iter()
+            .copied()
+            .map(|mut s| {
+                if s.crc32 == 0 {
+                    s.crc32 = imu_sample_crc32(&s);
+                }
+                s
+            })
+            .collect();
+        let bytes = encode_sensor_input(dt_s, &stamped);
         self.step_raw(&bytes)
     }
 }
@@ -437,5 +478,38 @@ mod tests {
         assert_eq!(accepted.mode, MODE_LOOP);
         assert_eq!(accepted.mission_seq, 1);
         assert!(verify_control_output_crc(&accepted));
+
+        // Command batch voting: 1 bad-CRC copy + 2 valid copies -> accepts valid majority under SYNC.
+        let good_roll = encode_command_input(AIRCRAFT_F14, MODE_AILERON_ROLL, 2, 0.0, 0.0, 1.0);
+        let mut bad_batch_item = encode_command_input(AIRCRAFT_F14, MODE_BARREL_ROLL, 2, 0.0, 0.0, -1.0);
+        bad_batch_item[32] ^= 0xAA;
+        let batch = encode_command_batch(&[bad_batch_item, good_roll, good_roll]);
+        let voted = ap.step_raw(&batch).expect("command batch");
+        assert_eq!(voted.mode, MODE_AILERON_ROLL);
+        assert_eq!(voted.mission_seq, 2);
+        assert!(verify_control_output_crc(&voted));
+
+        // Bad-CRC IMU sample is filtered out inside step.c before median voting.
+        let mut good_imu = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: 2.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            ..Default::default()
+        };
+        good_imu.crc32 = imu_sample_crc32(&good_imu);
+        let mut bad_imu = ImuSample {
+            roll_deg: 90.0,
+            pitch_deg: -60.0,
+            ias_kt: 50.0,
+            alt_ft: 100.0,
+            ..Default::default()
+        };
+        bad_imu.crc32 = imu_sample_crc32(&bad_imu) ^ 0x55;
+        let raw_sensor = encode_sensor_input(0.033, &[bad_imu, good_imu]);
+        let sensor_out = ap.step_raw(&raw_sensor).expect("filtered imu step");
+        // Altitude abort would have aborted ROLL if bad_imu (alt=100ft) had not been dropped!
+        assert_eq!(sensor_out.mode, MODE_AILERON_ROLL);
+        assert!(verify_control_output_crc(&sensor_out));
     }
 }
