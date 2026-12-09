@@ -110,13 +110,13 @@ Ideas to circle back to and wire into the Chaos Director / `super-node` switchbo
 ./demo/sync-mac2.sh
 
 # 5. Fly live F-14 airshow + 9-fault chaos on mac2
-ssh mac2 "cd ~/dev/nitro/monsterxt && ./demo/super/zig-out/bin/demo --mode show --chaos"
+ssh mac2 "cd ~/dev/nitro/monsterxt && ./demo/super/zig-out/bin/demo --chaos"
 
 # Headless cluster smoke test (no X-Plane needed)
 ./demo/super/zig-out/bin/demo --no-xplane --chaos --seconds 25
 
 # Running with 3 remote Raspberry Pi Xt super-nodes
-./demo/super/zig-out/bin/demo --external-xt 1=pi1:49101,2=pi2:49101,3=pi3:49101 --mode show --chaos
+./demo/super/zig-out/bin/demo --external-xt 1=pi1:49101,2=pi2:49101,3=pi3:49101 --chaos
 ```
 
 ---

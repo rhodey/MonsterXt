@@ -5,11 +5,10 @@ pub const INPUT_KIND_SENSOR: u32 = 1;
 pub const INPUT_KIND_COMMAND: u32 = 2;
 pub const INPUT_KIND_COMMAND_BATCH: u32 = 3;
 
-pub const MODE_LEVEL_HOLD: u32 = 0;
-pub const MODE_ORBIT: u32 = 1;
-pub const MODE_AILERON_ROLL: u32 = 2;
-pub const MODE_BARREL_ROLL: u32 = 3;
-pub const MODE_LOOP: u32 = 4;
+pub const MODE_ORBIT: u32 = 0;
+pub const MODE_AILERON_ROLL: u32 = 1;
+pub const MODE_BARREL_ROLL: u32 = 2;
+pub const MODE_LOOP: u32 = 3;
 
 pub const PHASE_IDLE: u32 = 0;
 pub const PHASE_ENTRY: u32 = 1;
@@ -36,7 +35,6 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 pub fn mode_name(mode: u32) -> &'static str {
     match mode {
-        MODE_LEVEL_HOLD => "LEVEL",
         MODE_ORBIT => "ORBIT",
         MODE_AILERON_ROLL => "ROLL",
         MODE_BARREL_ROLL => "BARREL",

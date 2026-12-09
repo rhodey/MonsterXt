@@ -4,11 +4,10 @@ const sys = @import("sys.zig");
 const voter_mod = @import("voter.zig");
 
 // Must match demo/autopilot/step.c & demo/cluster/src/autopilot.rs!
-const MODE_LEVEL_HOLD: u32 = 0;
-const MODE_ORBIT: u32 = 1;
-const MODE_AILERON_ROLL: u32 = 2;
-const MODE_BARREL_ROLL: u32 = 3;
-const MODE_LOOP: u32 = 4;
+const MODE_ORBIT: u32 = 0;
+const MODE_AILERON_ROLL: u32 = 1;
+const MODE_BARREL_ROLL: u32 = 2;
+const MODE_LOOP: u32 = 3;
 
 const PHASE_IDLE: u32 = 0;
 
@@ -22,7 +21,6 @@ const BRIDGE_CTRL_PORT: u16 = 49301;
 
 fn modeName(mode: u32) []const u8 {
     return switch (mode) {
-        MODE_LEVEL_HOLD => "LEVEL",
         MODE_ORBIT => "ORBIT",
         MODE_AILERON_ROLL => "ROLL",
         MODE_BARREL_ROLL => "BARREL",
@@ -65,12 +63,6 @@ const Config = struct {
     xplane_addr: []const u8 = "127.0.0.1:49000",
     hz: i32 = 30,
     seconds: u64 = 0,
-    mode: u32 = MODE_ORBIT,
-    show: bool = true,
-    target_alt_ft: f32 = 0.0,
-    ias_kt: ?f32 = null,
-    bank_deg: ?f32 = null,
-    hdg_deg: f32 = 0.0,
     chaos: bool = false,
     use_gcs: bool = true,
     laptop_timeouts: bool = true,
@@ -203,19 +195,12 @@ fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd)
     }
 }
 
-fn sendFtIssueManeuver(
-    fd: sys.fd_t,
-    dest: sys.SockAddrV4,
-    mode: u32,
-    target_alt_ft: f32,
-    target_ias_kt: f32,
-    param_deg: f32,
-) void {
+fn sendFtIssueManeuver(fd: sys.fd_t, dest: sys.SockAddrV4, mode: u32, param_deg: f32) void {
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"issue_maneuver\",\"mode\":{d},\"target_alt_ft\":{d},\"target_ias_kt\":{d},\"param_deg\":{d}}}",
-        .{ mode, target_alt_ft, target_ias_kt, param_deg },
+        "{{\"type\":\"issue_maneuver\",\"mode\":{d},\"target_alt_ft\":0.0,\"target_ias_kt\":0.0,\"param_deg\":{d}}}",
+        .{ mode, param_deg },
     );
 }
 
@@ -377,11 +362,6 @@ fn usage() noreturn {
         \\  --addr HOST:PORT        X-Plane 12 UDP address (default 127.0.0.1:49000)
         \\  --hz N                  Sim dataref frequency in Hz (default 30)
         \\  --seconds N             Run duration in seconds (default 0 = Ctrl+C)
-        \\  --mode orbit|level|roll|barrel|loop|show  (default show)
-        \\  --alt FT                Target altitude in feet (default 0 = box center)
-        \\  --ias KT                Target IAS in knots (default 350)
-        \\  --bank DEG              Orbit bank angle (default 25)
-        \\  --hdg DEG               Target heading for --mode level
         \\  --chaos                 Enable automated 9-fault Chaos Director
         \\  --no-gcs                Run MonsterXt only (no MonsterFt Ground Control)
         \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
@@ -424,21 +404,6 @@ pub fn main(init: std.process.Init) !void {
             cfg.hz = try std.fmt.parseInt(i32, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--seconds")) {
             cfg.seconds = try std.fmt.parseInt(u64, next(args, &i), 10);
-        } else if (std.mem.eql(u8, a, "--mode")) {
-            const v = next(args, &i);
-            cfg.show = false;
-            if (std.mem.eql(u8, v, "orbit")) cfg.mode = MODE_ORBIT else if (std.mem.eql(u8, v, "level")) cfg.mode = MODE_LEVEL_HOLD else if (std.mem.eql(u8, v, "roll")) cfg.mode = MODE_AILERON_ROLL else if (std.mem.eql(u8, v, "barrel")) cfg.mode = MODE_BARREL_ROLL else if (std.mem.eql(u8, v, "loop")) cfg.mode = MODE_LOOP else if (std.mem.eql(u8, v, "show")) {
-                cfg.mode = MODE_ORBIT;
-                cfg.show = true;
-            } else usage();
-        } else if (std.mem.eql(u8, a, "--alt")) {
-            cfg.target_alt_ft = try std.fmt.parseFloat(f32, next(args, &i));
-        } else if (std.mem.eql(u8, a, "--ias")) {
-            cfg.ias_kt = try std.fmt.parseFloat(f32, next(args, &i));
-        } else if (std.mem.eql(u8, a, "--bank")) {
-            cfg.bank_deg = try std.fmt.parseFloat(f32, next(args, &i));
-        } else if (std.mem.eql(u8, a, "--hdg")) {
-            cfg.hdg_deg = try std.fmt.parseFloat(f32, next(args, &i));
         } else if (std.mem.eql(u8, a, "--chaos")) {
             cfg.chaos = true;
         } else if (std.mem.eql(u8, a, "--no-gcs")) {
@@ -551,24 +516,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const ias_kt = cfg.ias_kt orelse @as(f32, 350.0);
-    const bank_deg = cfg.bank_deg orelse @as(f32, 25.0);
-    const manual_param = if (cfg.mode == MODE_LEVEL_HOLD) cfg.hdg_deg else if (cfg.mode == MODE_ORBIT) bank_deg else @as(f32, 1.0);
-    var manual_cmd_sent = cfg.show or (cfg.mode == MODE_ORBIT and cfg.target_alt_ft == 0.0 and cfg.ias_kt == null and cfg.bank_deg == null);
-
     std.debug.print(
-        "[demo] Director active (aircraft=f14, mode={s}, gcs={any}, chaos={any}, xplane={any})\n",
-        .{
-            if (cfg.show) "SHOW" else modeName(cfg.mode),
-            cfg.use_gcs,
-            cfg.chaos,
-            !cfg.no_xplane,
-        },
+        "[demo] Director active (F-14 airshow, gcs={any}, chaos={any}, xplane={any})\n",
+        .{ cfg.use_gcs, cfg.chaos, !cfg.no_xplane },
     );
 
     var sim: SimState = .{};
     if (cfg.no_xplane) {
-        sim = .{ .paused = false, .alt_ft = 9500.0, .ias_kt = ias_kt, .roll_deg = 0.0, .pitch_deg = 2.0 };
+        sim = .{ .paused = false, .alt_ft = 9500.0, .ias_kt = 350.0, .roll_deg = 0.0, .pitch_deg = 2.0 };
     }
 
     const start_ms = sys.nowMs();
@@ -916,36 +871,8 @@ pub fn main(init: std.process.Init) !void {
             if (t - at >= 2000) ft_maneuver_inflight_ms = null;
         }
 
-        // 7a. One-shot manual mode command (when user runs a non-show --mode or custom --alt/--ias/--bank).
-        if (!manual_cmd_sent and control_fresh and ft_maneuver_inflight_ms == null) {
-            if (cfg.use_gcs) {
-                if (!ft_leader.isEmpty()) {
-                    manual_cmd_sent = true;
-                    ft_maneuver_inflight_ms = t;
-                    sendFtIssueManeuver(
-                        ft_udp,
-                        cfg.ft_addrs[nodeIndex(ft_leader.slice())],
-                        cfg.mode,
-                        cfg.target_alt_ft,
-                        ias_kt,
-                        manual_param,
-                    );
-                }
-            } else if (rf_up) {
-                manual_cmd_sent = true;
-                local_mission_seq += 1;
-                broadcastRfCommand(dir_udp, cfg.xt_addrs, .{
-                    .mode = cfg.mode,
-                    .mission_seq = local_mission_seq,
-                    .target_alt_ft = cfg.target_alt_ft,
-                    .target_ias_kt = ias_kt,
-                    .param_deg = manual_param,
-                });
-            }
-        }
-
-        // 7b. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
-        if (cfg.show and control_fresh and insideStartBox(sim.alt_ft)) {
+        // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
+        if (control_fresh and insideStartBox(sim.alt_ft)) {
             if (last_control) |out| {
                 if (out.phase == PHASE_IDLE) {
                     const idle_start = show_idle_since_ms orelse blk: {
@@ -965,8 +892,6 @@ pub fn main(init: std.process.Init) !void {
                                     ft_udp,
                                     cfg.ft_addrs[nodeIndex(ft_leader.slice())],
                                     next_mode,
-                                    0.0,
-                                    0.0,
                                     dir,
                                 );
                             }

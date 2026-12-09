@@ -11,18 +11,17 @@
  *   uint8_t *output_buffer(void);
  *
  * Pure deterministic C11, fixed linear memory, zero heap allocation.
- * F-14 Tomcat flight control law (stabilized orbit/level + body-rate aerobatics).
+ * F-14 Tomcat flight control law (stabilized orbit + body-rate aerobatics).
  */
 
 #define INPUT_KIND_SENSOR        1u
 #define INPUT_KIND_COMMAND       2u
 #define INPUT_KIND_COMMAND_BATCH 3u
 
-#define MODE_LEVEL_HOLD   0u
-#define MODE_ORBIT        1u
-#define MODE_AILERON_ROLL 2u
-#define MODE_BARREL_ROLL  3u
-#define MODE_LOOP         4u
+#define MODE_ORBIT        0u
+#define MODE_AILERON_ROLL 1u
+#define MODE_BARREL_ROLL  2u
+#define MODE_LOOP         3u
 
 #define PHASE_IDLE    0u
 #define PHASE_ENTRY   1u
@@ -58,7 +57,7 @@ struct command_input {
     uint64_t mission_seq;
     float target_alt_ft;   /* <= 0 keeps current target */
     float target_ias_kt;   /* <= 0 keeps F-14 default (350 kt) */
-    float param_deg;       /* heading (LEVEL), bank (ORBIT), or roll dir (+/-1) */
+    float param_deg;       /* orbit bank (ORBIT) or roll dir (+/-1) */
     uint32_t crc32;        /* IEEE 802.3 CRC32 over bytes 0..28 */
 };
 
@@ -81,15 +80,12 @@ struct control_output {
 };
 
 struct ap_state {
-    uint32_t initialized;
     uint32_t mode;
-    uint32_t return_mode;
     uint32_t phase;
     uint64_t last_mission_seq;
 
     float target_alt_ft;
     float target_ias_kt;
-    float target_hdg_deg;
     float orbit_bank_deg;
 
     /* Aerobatic maneuver tracking (body-rate integration avoids gimbal lock) */
@@ -216,7 +212,6 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
 static void reset_state(void) {
     memset(&state, 0, sizeof(state));
     state.mode = MODE_ORBIT;
-    state.return_mode = MODE_ORBIT;
     state.phase = PHASE_IDLE;
     state.target_alt_ft = 9000.0f;
     state.target_ias_kt = 350.0f;
@@ -249,7 +244,6 @@ static void handle_command(const struct command_input *cmd) {
         return;
     }
     state.last_mission_seq = cmd->mission_seq;
-    state.initialized = 1u;
 
     float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
     box_limits(&start_floor, &start_ceil, &hard_floor, &hard_ceil, &center_ft);
@@ -269,12 +263,7 @@ static void handle_command(const struct command_input *cmd) {
     state.maneuver_accum = 0.0f;
     state.maneuver_timer = 0.0f;
 
-    if (cmd->mode == MODE_LEVEL_HOLD) {
-        state.return_mode = MODE_LEVEL_HOLD;
-        state.phase = PHASE_IDLE;
-        state.target_hdg_deg = cmd->param_deg;
-    } else if (cmd->mode == MODE_ORBIT) {
-        state.return_mode = MODE_ORBIT;
+    if (cmd->mode == MODE_ORBIT) {
         state.phase = PHASE_IDLE;
         if (cmd->param_deg != 0.0f) {
             state.orbit_bank_deg = clampf(cmd->param_deg, -45.0f, 45.0f);
@@ -282,7 +271,7 @@ static void handle_command(const struct command_input *cmd) {
             state.orbit_bank_deg = 25.0f;
         }
     } else {
-        /* Aerobatic maneuver: start in ENTRY phase and return to return_mode after */
+        /* Aerobatic maneuver: start in ENTRY phase and return to MODE_ORBIT after */
         state.phase = PHASE_ENTRY;
         state.maneuver_dir = (cmd->param_deg < 0.0f) ? -1.0f : 1.0f;
         state.roll_rate_int = 0.0f;
@@ -499,7 +488,7 @@ static void fly_aerobatic(
             state.pitch_rate_int = 0.0f;
         } else if (state.maneuver_timer > 6.0f) {
             /* Never force a stunt from an unstabilized attitude; abort safely back to orbit */
-            state.mode = state.return_mode;
+            state.mode = MODE_ORBIT;
             state.phase = PHASE_IDLE;
             state.maneuver_timer = 0.0f;
         }
@@ -547,12 +536,12 @@ static void fly_aerobatic(
         return;
     }
 
-    /* PHASE_RECOVER: level wings & smoothly return to return_mode */
+    /* PHASE_RECOVER: level wings & smoothly return to MODE_ORBIT */
     fly_stabilized(s, dt, 0.0f, out_roll, out_pitch, out_yaw, out_thr);
     if ((fabsf_local(s->roll_deg) < 10.0f && fabsf_local(s->pitch_deg) < 12.0f
          && state.maneuver_timer > 1.5f)
         || state.maneuver_timer > 5.0f) {
-        state.mode = state.return_mode;
+        state.mode = MODE_ORBIT;
         state.phase = PHASE_IDLE;
         state.maneuver_timer = 0.0f;
     }
@@ -572,23 +561,13 @@ static void handle_sensor(const struct sensor_input *in) {
     float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
     box_limits(&start_floor, &start_ceil, &hard_floor, &hard_ceil, &center_ft);
 
-    if (!state.initialized) {
-        state.initialized = 1u;
-        if (state.target_alt_ft <= 0.0f) {
-            state.target_alt_ft = center_ft;
-        }
-        if (state.mode == MODE_LEVEL_HOLD && state.target_hdg_deg == 0.0f) {
-            state.target_hdg_deg = s.heading_deg;
-        }
-    }
-
     /* Two-band altitude guard: stunts may only start inside [start_floor, start_ceil],
        and once executing are allowed to finish inside [hard_floor, hard_ceil]. */
-    if (state.mode != MODE_ORBIT && state.mode != MODE_LEVEL_HOLD) {
+    if (state.mode != MODE_ORBIT) {
         int outside_start = (s.alt_ft < start_floor || s.alt_ft > start_ceil);
         int outside_hard = (s.alt_ft < hard_floor || s.alt_ft > hard_ceil);
         if ((state.phase == PHASE_ENTRY && outside_start) || outside_hard) {
-            state.mode = state.return_mode;
+            state.mode = MODE_ORBIT;
             state.phase = PHASE_IDLE;
             state.maneuver_timer = 0.0f;
         }
@@ -601,10 +580,6 @@ static void handle_sensor(const struct sensor_input *in) {
 
     if (state.mode == MODE_ORBIT) {
         fly_stabilized(&s, dt, state.orbit_bank_deg, &roll, &pitch, &yaw, &throttle);
-    } else if (state.mode == MODE_LEVEL_HOLD) {
-        float hdg_err = wrap180(state.target_hdg_deg - s.heading_deg);
-        float bank = clampf(1.2f * hdg_err, -35.0f, 35.0f);
-        fly_stabilized(&s, dt, bank, &roll, &pitch, &yaw, &throttle);
     } else {
         fly_aerobatic(&s, dt, &roll, &pitch, &yaw, &throttle);
     }
