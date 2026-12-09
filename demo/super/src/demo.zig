@@ -775,7 +775,7 @@ pub fn main(init: std.process.Init) !void {
                 @intCast(49201 + idx),
                 BRIDGE_FT_PORT,
                 33401,
-                false,
+                cfg.laptop_timeouts,
             );
             try spawned.append(alloc, pid);
         }
@@ -855,6 +855,7 @@ pub fn main(init: std.process.Init) !void {
     var rf_drop_until_ms: u64 = 0;
     var last_out_crc_log_ms: u64 = 0;
     var last_out_disagree_log_ms: u64 = 0;
+    var last_imu_crc_log_ms: u64 = 0;
     var chaos_busy_until_ms: u64 = 0;
     var bridge_ready_sent = false;
     var last_ready_send_ms: u64 = 0;
@@ -1173,6 +1174,10 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 const kind_s = m.kind orelse "?";
                 const detail_s = m.detail orelse "";
+                if (std.mem.eql(u8, kind_s, "imu_crc_bad")) {
+                    if (t - last_imu_crc_log_ms < 2000) continue;
+                    last_imu_crc_log_ms = t;
+                }
                 logLine("[XT-FC] FAULT xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
                 if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                     sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
@@ -1642,8 +1647,8 @@ pub fn main(init: std.process.Init) !void {
             hud_dirty = true;
         }
 
-        // 10. Push live HUD state snapshot over SSE (~20 Hz or immediately on discrete events).
-        if (hud_dirty or (t - last_hud_push_ms) >= 50) {
+        // 10. Push live HUD state snapshot over SSE (~10 Hz or immediately on discrete events).
+        if (hud_dirty or (t - last_hud_push_ms) >= 100) {
             last_hud_push_ms = t;
             hud_dirty = false;
             publishHudSnapshot(&hud, .{

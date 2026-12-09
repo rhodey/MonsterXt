@@ -66,11 +66,21 @@ fn endpoints(role: &str) -> (String, String) {
     (format!("gate-{role}"), format!("{role}-gate"))
 }
 
+fn laptop_timeouts_enabled() -> bool {
+    env::var_os("MONSTERXT_LAPTOP_TIMEOUTS").is_some()
+}
+
 fn proc_options() -> ProcOptions {
     let mut opts = ProcOptions::default();
-    opts.protocol.election_timeout = 350;
-    opts.protocol.append_timeout = 1_000;
-    opts.local_timeout = Duration::from_secs(1);
+    if laptop_timeouts_enabled() {
+        opts.protocol.election_timeout = 600;
+        opts.protocol.append_timeout = 1_200;
+        opts.local_timeout = Duration::from_secs(1);
+    } else {
+        opts.protocol.election_timeout = 350;
+        opts.protocol.append_timeout = 1_000;
+        opts.local_timeout = Duration::from_secs(1);
+    }
     opts
 }
 

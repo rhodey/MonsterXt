@@ -358,7 +358,7 @@ mod tests {
         );
 
         let good = ImuSample {
-            roll_deg: 25.0,
+            roll_deg: 15.0,
             pitch_deg: 1.5,
             heading_deg: 180.0,
             ias_kt: 350.0,
@@ -426,7 +426,7 @@ mod tests {
         };
         let out = ap.step_sensor(0.05, &[loop_entry]).expect("loop entry");
         assert_eq!(out.phase, PHASE_EXEC);
-        assert_eq!(out.throttle, 1.0);
+        assert!(out.throttle > 0.95, "expected loop throttle ramp toward 1.0, got {}", out.throttle);
 
         let looping = ImuSample {
             pitch_rate_dps: 22.0,

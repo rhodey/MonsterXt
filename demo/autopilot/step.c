@@ -116,6 +116,13 @@ uint8_t *output_buffer(void) {
     return output_bytes;
 }
 
+static float slew_limit(float prev, float target, float max_delta) {
+    float d = target - prev;
+    if (d > max_delta) return prev + max_delta;
+    if (d < -max_delta) return prev - max_delta;
+    return target;
+}
+
 static float clampf(float x, float lo, float hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
@@ -216,7 +223,7 @@ static void reset_state(void) {
     state.phase = PHASE_IDLE;
     state.target_alt_ft = 9000.0f;
     state.target_ias_kt = 350.0f;
-    state.orbit_bank_deg = 25.0f;
+    state.orbit_bank_deg = 15.0f;
     state.maneuver_dir = 1.0f;
     state.last_out.throttle = 0.62f;
     state.last_out.mode = state.mode;
@@ -269,14 +276,12 @@ static void handle_command(const struct command_input *cmd) {
         if (cmd->param_deg != 0.0f) {
             state.orbit_bank_deg = clampf(cmd->param_deg, -45.0f, 45.0f);
         } else {
-            state.orbit_bank_deg = 25.0f;
+            state.orbit_bank_deg = 15.0f;
         }
     } else {
-        /* Aerobatic maneuver: start in ENTRY phase and return to MODE_ORBIT after */
+        /* Aerobatic maneuver: bumpless entry (keep rate trim integrators intact) */
         state.phase = PHASE_ENTRY;
         state.maneuver_dir = (cmd->param_deg < 0.0f) ? -1.0f : 1.0f;
-        state.roll_rate_int = 0.0f;
-        state.pitch_rate_int = 0.0f;
     }
 
     state.last_out.mode = state.mode;
@@ -469,9 +474,10 @@ static void fly_aerobatic(
             entry_pitch = 10.0f;
         }
 
-        float target_p = clampf(2.0f * (0.0f - s->roll_deg), -60.0f, 60.0f);
-        float target_q = clampf(1.8f * (entry_pitch - s->pitch_deg), -20.0f, 20.0f);
-        rate_controller(s, dt, target_p, target_q, 0.0f, out_roll, out_pitch, out_yaw);
+        float target_p = clampf(1.0f * (0.0f - s->roll_deg), -28.0f, 28.0f);
+        float target_q = clampf(1.0f * (entry_pitch - s->pitch_deg), -10.0f, 10.0f);
+        float target_r = coordinated_yaw_rate(s);
+        rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
         *out_thr = entry_thr;
 
         int wings_level = fabsf_local(s->roll_deg) < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f;
@@ -592,6 +598,15 @@ static void handle_sensor(const struct sensor_input *in) {
         fly_stabilized(&s, dt, state.orbit_bank_deg, &roll, &pitch, &yaw, &throttle);
     } else {
         fly_aerobatic(&s, dt, &roll, &pitch, &yaw, &throttle);
+    }
+
+    /* Fly-by-wire stick/throttle slew-rate limiter for smooth pilot-like transitions.
+       Bypass throttle slew during stall/overspeed protection so safety response stays instant. */
+    roll = slew_limit(state.last_out.roll, roll, 2.0f * dt);
+    pitch = slew_limit(state.last_out.pitch, pitch, 2.0f * dt);
+    yaw = slew_limit(state.last_out.yaw, yaw, 1.5f * dt);
+    if (s.ias_kt >= 175.0f && s.ias_kt <= 450.0f) {
+        throttle = slew_limit(state.last_out.throttle, throttle, 1.2f * dt);
     }
 
     state.last_out.roll = roll;

@@ -101,8 +101,8 @@ fn laptop_timeouts_enabled() -> bool {
 fn proc_options() -> monsterxt::proc::Options {
     let mut opts = monsterxt::proc::Options::default();
     if laptop_timeouts_enabled() {
-        opts.protocol.election_timeout = 180;
-        opts.protocol.append_timeout = 300;
+        opts.protocol.election_timeout = 450;
+        opts.protocol.append_timeout = 600;
         opts.local_timeout = Duration::from_millis(800);
     }
     opts
