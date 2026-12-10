@@ -423,6 +423,7 @@ impl Proc {
             // Remain alive for Gate's two-Proc agreement and Supervisor cleanup.
             self.fenced = true;
             self.engine.as_mut().unwrap().stop();
+            self.repair1.close();
             self.executor.clear();
             diagnostics.push(Diagnostic::Error(error));
         }

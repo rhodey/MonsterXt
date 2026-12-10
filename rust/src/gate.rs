@@ -695,6 +695,15 @@ impl GateRunner {
                     let _ = reply.send(Err(self.error()));
                     return Ok(());
                 }
+                if self.queue.len() >= self.options.mailbox_capacity
+                    || self.clients.len() >= self.options.mailbox_capacity
+                {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate command capacity is exhausted",
+                    )));
+                    return Ok(());
+                }
                 self.draining = true;
                 self.drain_waiters.push(reply);
                 let client_id = random_id()?;
@@ -868,6 +877,12 @@ impl GateRunner {
                 let wasm_id = wasm_id.ok_or_else(|| {
                     Error::new(Code::RpcIllegal, "Apply open WASM identity missing")
                 })?;
+                if self.queue.len() >= self.options.mailbox_capacity {
+                    return Err(Error::new(
+                        Code::SendError,
+                        "Gate ordered input capacity is exhausted",
+                    ));
+                }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
                 self.queue.push_front(Input::Start { wasm_id });
@@ -1087,7 +1102,9 @@ impl GateRunner {
                 "local reply has invalid sender",
             ));
         }
-        if self.stopped() && self.requests.is_empty() {
+        if (self.stage == Stage::Idle && !self.stopped())
+            || (self.stopped() && self.requests.is_empty())
+        {
             return Ok(());
         }
         let value: Value = wire::decode_frame(&frame)?;

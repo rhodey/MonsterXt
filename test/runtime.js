@@ -3,6 +3,7 @@ import test from 'tape'
 import crypto from 'node:crypto'
 import xxhash from 'xxhash-addon'
 import { Executor } from '../src/executor.js'
+import { MonsterProc } from '../src/proc.js'
 import { FRAME_CHK_BYTES } from '../src/util.js'
 import { Random } from '../src/random.js'
 import {
@@ -217,5 +218,69 @@ test('frames reject corrupt bytes and malformed payloads', (t) => {
     'checksum verification leaves payload decoding to the recipient')
   t.throws(() => decodeFrame(malformedFrame),
     (err) => err.code === Err.FRAME_CORRUPT, 'a valid checksum does not authorize malformed MessagePack')
+  t.end()
+})
+
+test('MonsterProc rejects reserved local destination names in nodes', (t) => {
+  for (const reserved of ['procA', 'procB', 'apply', 'gate']) {
+    t.throws(() => new MonsterProc('procA', 'a', ['a', 'b', reserved], () => {}),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL,
+      `reserved node id ${reserved} is rejected`)
+    t.throws(() => new MonsterProc('procA', reserved, [reserved, 'b', 'c'], () => {}),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL,
+      `reserved self id ${reserved} is rejected`)
+  }
+  t.end()
+})
+
+test('fenced MonsterProc still sends its fence ACK when stop cleanup throws', (t) => {
+  const replies = []
+  const errors = []
+  let ackCountAtFirstError = null
+  const proc = new MonsterProc('procA', 'a', ['a', 'b', 'c'], (to, frame) => {
+    t.equal(to, 'gate')
+    replies.push(decodeFrame(frame))
+  })
+  proc.on('error', (err) => {
+    if (ackCountAtFirstError === null) { ackCountAtFirstError = replies.length }
+    errors.push(err)
+  })
+  try {
+    proc.onReceive(encodeFrame({ type: 'hello', cid: rpcId('hello'), seed: Buffer.alloc(16, 1) }), 'gate')
+    proc.onReceive(encodeFrame({ type: 'open', cid: rpcId('open') }), 'gate')
+    proc.onReceive(encodeFrame({
+      type: 'start',
+      cid: rpcId('start'),
+      tickCount: 1n,
+      timems: 1,
+      wasmId: { moduleHash: Buffer.alloc(16, 2), ramHash: Buffer.alloc(16, 3) },
+    }), 'gate')
+    let closeCalls = 0
+    const origClose = proc._repair1.close.bind(proc._repair1)
+    proc._repair1.close = () => {
+      closeCalls++
+      if (closeCalls === 1) { throw new Error('repair1 close boom') }
+      return origClose()
+    }
+    const fenceErr = new Err.ErrorWithCode('no repair quorum', Err.REPAIR_NO_QUORUM)
+    proc.engine.fatalError = fenceErr
+    const before = replies.length
+    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('fence-tick'), tickCount: 2n, timems: 2 }), 'gate')
+    t.equal(proc._fenced, true, 'proc records fenced state')
+    t.equal(proc._stopped, false, 'fenced proc stays alive for supervisor cleanup')
+    t.equal(replies.length, before + 1, 'fence ACK is still sent despite stop cleanup error')
+    t.equal(replies.at(-1).type, 'ack', 'completion reply is an ACK')
+    t.equal(replies.at(-1).cid, rpcId('fence-tick'), 'ACK matches the fencing tick')
+    t.equal(ackCountAtFirstError, before + 1, 'ACK is sent before local error listeners run')
+    t.ok(replies.at(-1).outputs.some((payload) => {
+      const decoded = decodePayload(payload)
+      return decoded.to === 'gate' && decoded.message.type === 'fence' && decoded.message.code === Err.REPAIR_NO_QUORUM
+    }), 'ACK carries the fence notice output')
+    t.equal(errors.length, 2, 'both cleanup error and fence error are emitted')
+    t.match(errors[0].message, /repair1 close boom/, 'cleanup error is reported locally')
+    t.equal(errors[1].code, Err.REPAIR_NO_QUORUM, 'fence error is reported locally')
+  } finally {
+    proc.close()
+  }
   t.end()
 })

@@ -23,6 +23,9 @@ class MonsterProc extends EventEmitter {
     if (!nodes.includes(id) || new Set(nodes).size < 3) {
       throw new Err.ErrorWithCode('nodes must contain at least 3 ids including its id', Err.ARGUMENT_ILLEGAL)
     }
+    if (nodes.some((node) => ['procA', 'procB', 'apply', 'gate'].includes(node))) {
+      throw new Err.ErrorWithCode('node ids must not name local destinations', Err.ARGUMENT_ILLEGAL)
+    }
     if (typeof localSend !== 'function') {
       throw new Err.ErrorWithCode('localSend must be a function', Err.ARGUMENT_ILLEGAL)
     }
@@ -198,7 +201,9 @@ class MonsterProc extends EventEmitter {
     if (repairError !== null) {
       // Remain alive for Gate's agreement and Supervisor cleanup.
       this._fenced = true
-      this.engine.stop()
+      try { this.engine.stop() } catch (err) {
+        localEvents.push({ type: 'error', error: Err.wrapError(err) })
+      }
       this.executor.clear()
     }
     // Complete startup after commit, before synchronous ACK delivery can reenter.
