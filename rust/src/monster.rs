@@ -14,7 +14,6 @@ pub(crate) const REPAIR_NONE: i64 = 0;
 const REPAIR_NO_REPL: i64 = Code::RepairNoRepl.number();
 const REPAIR_NO_QUORUM: i64 = Code::RepairNoQuorum.number();
 const REPAIR_OUTSIDE: i64 = Code::RepairOutside.number();
-const MAX_SQLITE_BYTES: usize = 999_999_000;
 fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
     items.iter().fold(
         64usize.saturating_add(9usize.saturating_mul(nodes)),
@@ -745,8 +744,9 @@ impl Engine {
             items,
             replied: false,
         };
+        let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
-            if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
+            if command_bytes(&request.items, self.nodes.len()) > max_bytes {
                 Err(Error::new(
                     Code::ArgumentIllegal,
                     "command items are illegal",
@@ -824,8 +824,8 @@ impl Engine {
                     items,
                     replied: false,
                 };
-                let validation =
-                    if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
+                let max_bytes = wire::max_frame_bytes()?;
+                let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
                         Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
                     } else if self.state != State::Leader {
                         Err(Error::new(Code::NotLeader, "node not leader"))

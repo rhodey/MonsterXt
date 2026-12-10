@@ -4,8 +4,19 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Cursor, Write};
 
 pub const HASH_BYTES: usize = 16;
-pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DEPTH: usize = 128;
+
+pub fn max_frame_bytes() -> Result<usize> {
+    let limit = crate::protocol::env_positive_usize("XT_MAX_FRAME_BYTES", MAX_FRAME_BYTES)?;
+    if limit <= HASH_BYTES || limit > u32::MAX as usize {
+        return Err(Error::new(
+            Code::ArgumentIllegal,
+            "XT_MAX_FRAME_BYTES is illegal",
+        ));
+    }
+    Ok(limit)
+}
 
 fn width(name: &str, fallback: usize) -> Result<usize> {
     match std::env::var(name) {
@@ -135,7 +146,7 @@ pub fn encode_payload<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
     let width = widths()?.frame;
     let mut writer = Encoder {
         bytes: Vec::new(),
-        limit: MAX_FRAME_BYTES - width,
+        limit: max_frame_bytes()? - width,
     };
     value
         .serialize(&mut rmp_serde::Serializer::new(&mut writer).with_struct_map())
@@ -147,7 +158,7 @@ pub fn encode_frame<T: Serialize + ?Sized>(value: &T) -> Result<Bytes> {
     let width = widths()?.frame;
     let mut writer = Encoder {
         bytes: vec![0; width],
-        limit: MAX_FRAME_BYTES,
+        limit: max_frame_bytes()?,
     };
     value
         .serialize(&mut rmp_serde::Serializer::new(&mut writer).with_struct_map())
@@ -161,7 +172,7 @@ pub fn encode_frame<T: Serialize + ?Sized>(value: &T) -> Result<Bytes> {
 /// encoded output; this function deliberately does not replace it with a hash.
 pub fn frame_payload(payload: &[u8], hash: &[u8]) -> Result<Bytes> {
     let width = widths()?.frame;
-    if hash.len() != width || payload.is_empty() || payload.len() > MAX_FRAME_BYTES - width {
+    if hash.len() != width || payload.is_empty() || payload.len() > max_frame_bytes()? - width {
         return Err(Error::new(Code::FrameCorrupt, "frame length is illegal"));
     }
     let mut frame = Vec::with_capacity(width + payload.len());
@@ -172,7 +183,7 @@ pub fn frame_payload(payload: &[u8], hash: &[u8]) -> Result<Bytes> {
 
 pub fn verify_frame(frame: &[u8]) -> Result<&[u8]> {
     let width = widths()?.frame;
-    if frame.len() <= width || frame.len() > MAX_FRAME_BYTES {
+    if frame.len() <= width || frame.len() > max_frame_bytes()? {
         return Err(Error::new(Code::FrameCorrupt, "frame length is illegal"));
     }
     let payload = &frame[width..];
@@ -184,7 +195,7 @@ pub fn verify_frame(frame: &[u8]) -> Result<&[u8]> {
 
 pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
     let width = widths()?.frame;
-    if payload.is_empty() || payload.len() > MAX_FRAME_BYTES - width {
+    if payload.is_empty() || payload.len() > max_frame_bytes()? - width {
         return Err(Error::new(Code::FrameCorrupt, "payload length is illegal"));
     }
     let mut decoder = rmp_serde::Deserializer::new(Cursor::new(payload));

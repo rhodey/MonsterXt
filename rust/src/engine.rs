@@ -46,8 +46,9 @@ impl Default for Options {
         Self {
             election_timeout: 100,
             append_timeout: 200,
-            rpc_max: 1024,
-            rpc_max_bytes: 67_108_864,
+            rpc_max: protocol::env_positive_usize("XT_RPL_MAX", 1024).unwrap_or(0),
+            rpc_max_bytes: protocol::env_positive_usize("XT_RPL_MAX_BYTES", 32 * 1024 * 1024)
+                .unwrap_or(0),
             quorum: None,
             keep: Some(Retention::default()),
             repair: RepairOptions::default(),

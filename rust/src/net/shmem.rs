@@ -27,10 +27,11 @@ pub struct ShmemOptions {
 }
 impl Default for ShmemOptions {
     fn default() -> Self {
+        let max_frame_bytes = super::tcp::default_max_frame_bytes();
         Self {
             ring_bytes: 64 * 1024,
-            max_frame_bytes: 128 * 1024 * 1024,
-            max_queued_bytes: 256 * 1024 * 1024,
+            max_frame_bytes,
+            max_queued_bytes: super::tcp::default_max_queued_bytes(max_frame_bytes),
             max_queued_messages: 64,
         }
     }

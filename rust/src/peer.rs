@@ -351,7 +351,8 @@ pub(crate) fn destination(payload: &[u8]) -> Result<Option<&str>> {
 
 fn check_len(len: usize) -> Result<()> {
     wire::validate_widths()?;
-    if len == 0 || len > wire::MAX_FRAME_BYTES - wire::frame_bytes() {
+    let max_frame = wire::max_frame_bytes()?;
+    if len == 0 || len > max_frame - wire::frame_bytes() {
         return Err(Error::new(
             Code::FrameCorrupt,
             "peer payload length is illegal",

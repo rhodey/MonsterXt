@@ -3,7 +3,7 @@ import { BinaryReader } from '@bufbuild/protobuf/wire'
 import { PeerSchema, GatePeerSchema } from './proto/peer_pb.js'
 import * as Err from './error.js'
 import { asBuffer, FRAME_CHK_BYTES, isRun, isRpcCid } from './util.js'
-import { MAX_FRAME_BYTES } from './wire.js'
+import { maxFrameBytes } from './wire.js'
 
 const bodyCases = new Map(PeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
 const gateBodyCases = new Map(GatePeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
@@ -21,7 +21,7 @@ function illegal(message) {
 }
 
 function checkPeerLength(length) {
-  if (length === 0 || length > MAX_FRAME_BYTES - FRAME_CHK_BYTES) {
+  if (length === 0 || length > maxFrameBytes() - FRAME_CHK_BYTES) {
     throw new Err.ErrorWithCode('peer payload length is illegal', Err.FRAME_CORRUPT)
   }
 }
