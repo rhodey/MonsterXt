@@ -115,6 +115,7 @@ impl ProtocolStore {
             || meta.applied_seq != seq
             || next.seq != seq
             || meta.pending_cmd_seq.is_some()
+            || meta.repair_state != 0
             || !marker.as_ref().is_some_and(|row| {
                 matches!(Entry::decode(&row.entry), Ok(Entry::RepairBegin { .. }))
             })

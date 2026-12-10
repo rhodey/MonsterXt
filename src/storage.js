@@ -42,7 +42,8 @@ class ProtocolStore {
       const meta = sql.readMeta(next.db)
       const marker = next.iter(seq, { iterStepSize: 1 }).next().value
       if (meta.run !== run || meta.applied_seq !== seq || next.seq !== seq ||
-          meta.pending_cmd_seq !== null || !marker || decodeEntry(marker.entry).type !== 'repair_begin') {
+          meta.pending_cmd_seq !== null || meta.repair_state !== BigInt(Err.REPAIR_NONE) ||
+          !marker || decodeEntry(marker.entry).type !== 'repair_begin') {
         throw new Err.ErrorWithCode('DB1 checkpoint differs', Err.REPAIR_FAILED)
       }
       sql.verifyEntry(next.db, run, seq, meta.applied_entry_hash)

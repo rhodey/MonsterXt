@@ -124,7 +124,7 @@ fn invalid_images_never_replace_the_live_connection() -> Result<()> {
 }
 #[test]
 fn install_rejects_nonmarker_or_pending_command_or_wrong_head() -> Result<()> {
-    for scenario in 0..3 {
+    for scenario in 0..4 {
         let mut donor = checkpoint()?;
         match scenario {
             0 => {
@@ -141,6 +141,12 @@ fn install_rejects_nonmarker_or_pending_command_or_wrong_head() -> Result<()> {
                 donor
                     .db()?
                     .execute("UPDATE monsterft_meta SET pending_cmd_seq=1", [])?;
+            }
+            2 => {
+                donor.db()?.execute(
+                    "UPDATE monsterft_meta SET repair_state=?",
+                    [Code::RepairOutside.number()],
+                )?;
             }
             _ => {
                 donor.log.append(
