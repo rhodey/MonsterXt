@@ -1366,8 +1366,11 @@ pub fn main(init: std.process.Init) !void {
                     if ((t - idle_start) >= idle_wait_ms and ft_maneuver_inflight_ms == null) {
                         const nav = sfBayNav(sim);
                         const rim_override = !need_dive and (if (nav) |n| n.rim_turn_needed else false);
+                        const slot = show_idx % SHOW_SEQUENCE.len;
+                        const cycle = show_idx / SHOW_SEQUENCE.len;
+                        const alt_dir: f32 = if ((cycle + slot) % 2 == 0) 1.0 else -1.0;
                         const next_mode: u32 = if (need_dive) MODE_DIVE else if (rim_override) MODE_HIGH_G_TURN else blk: {
-                            const m = SHOW_SEQUENCE[show_idx % SHOW_SEQUENCE.len];
+                            const m = SHOW_SEQUENCE[slot];
                             show_idx += 1;
                             break :blk m;
                         };
@@ -1375,8 +1378,8 @@ pub fn main(init: std.process.Init) !void {
                             if (nav) |n| {
                                 if (n.dist_nm >= 3.5 or rim_override) break :blk n.home_dir;
                             }
-                            break :blk if (show_idx % 2 == 0) -1.0 else 1.0;
-                        } else if (show_idx % 2 == 0) -1.0 else 1.0;
+                            break :blk alt_dir;
+                        } else alt_dir;
                         show_idle_since_ms = null;
 
                         if (cfg.use_gcs) {

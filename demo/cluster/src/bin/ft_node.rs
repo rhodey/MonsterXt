@@ -3,6 +3,7 @@ use futures_util::FutureExt;
 use monsterft::{
     Value,
     apply::{Apply, apply_sync},
+    engine::Retention,
     error::{Code, Error, Result},
     gate::{EventKind, Gate, GateEvent, GateOptions},
     local::{COMPONENTS, Received, SendFrame},
@@ -81,6 +82,10 @@ fn proc_options() -> ProcOptions {
         opts.protocol.append_timeout = 1_000;
         opts.local_timeout = Duration::from_secs(1);
     }
+    opts.protocol.keep = Some(Retention {
+        target: 2_000,
+        trigger: 2_500,
+    });
     opts.protocol.repair.pages = 64;
     opts.protocol.repair.timeout = 30_000;
     opts
@@ -276,6 +281,13 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
                     imu_count as i64
                 ],
             )?;
+            let row_id = db.last_insert_rowid();
+            if row_id > 2_000 {
+                db.execute(
+                    "DELETE FROM black_box_log WHERE id <= ?1",
+                    params![row_id - 2_000],
+                )?;
+            }
             query_stats(db)?
         }
         SimToFt::RecordFault {
@@ -288,6 +300,13 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
                 "INSERT INTO fault_log (cluster, node, kind, detail) VALUES (?1, ?2, ?3, ?4)",
                 params![cluster, node, kind, detail],
             )?;
+            let row_id = db.last_insert_rowid();
+            if row_id > 2_000 {
+                db.execute(
+                    "DELETE FROM fault_log WHERE id <= ?1",
+                    params![row_id - 2_000],
+                )?;
+            }
             query_stats(db)?
         }
     };
