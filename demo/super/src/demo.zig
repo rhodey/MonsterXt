@@ -164,7 +164,7 @@ const Config = struct {
     use_gcs: bool = true,
     laptop_timeouts: bool = true,
     teleport: bool = true,
-    time_spec: []const u8 = "afternoon",
+    time_spec: []const u8 = "daylight",
     weather_spec: []const u8 = "fair",
     physics_visual: ?u32 = null,
     hud_port: u16 = hud_mod.DEFAULT_PORT,
@@ -668,7 +668,7 @@ fn usage() noreturn {
         \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
         \\  --external-xt SPEC      Use remote Pi Xt super-nodes (1=IP:PORT,2=...,3=...)
         \\  --no-teleport           Skip initial SF Bay PREL teleport
-        \\  --time SPEC             Time of day: morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default afternoon)
+        \\  --time SPEC             Time of day: daylight|morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default daylight)
         \\  --weather PRESET        Weather: clear|fair|cloudy|storm|keep (default fair)
         \\  --physics-visual N      X-Plane 3D aero force overlay (0=off, 1=forces, 2=streamlines, ...)
         \\  --hud-port PORT         OBS Browser Source HUD HTTP/SSE port (default 49400, 0=off)
@@ -720,7 +720,7 @@ pub fn main(init: std.process.Init) !void {
             cfg.teleport = false;
         } else if (std.mem.eql(u8, a, "--time")) {
             cfg.time_spec = next(args, &i);
-            _ = try xplane.parseTimeUtcSec(cfg.time_spec);
+            _ = try xplane.parseTimeMode(cfg.time_spec);
         } else if (std.mem.eql(u8, a, "--weather")) {
             cfg.weather_spec = next(args, &i);
             _ = try xplane.WeatherPreset.parse(cfg.weather_spec);

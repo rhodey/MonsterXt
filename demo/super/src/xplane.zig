@@ -30,20 +30,39 @@ pub const WeatherPreset = enum {
     }
 };
 
-/// Parse a time-of-day preset (tuned for June SF Bay PDT = UTC-7) or "HH:MM" UTC
-/// into seconds since midnight UTC. Returns null for "keep".
-pub fn parseTimeUtcSec(s: []const u8) !?f32 {
-    if (std.mem.eql(u8, s, "keep")) return null;
-    if (std.mem.eql(u8, s, "morning")) return 16.0 * 3600.0; // ~09:00 PDT
-    if (std.mem.eql(u8, s, "noon")) return 20.0 * 3600.0; // ~13:00 PDT
-    if (std.mem.eql(u8, s, "afternoon")) return 23.5 * 3600.0; // ~16:30 PDT
-    if (std.mem.eql(u8, s, "sunset")) return 3.0 * 3600.0; // ~20:00 PDT
-    if (std.mem.eql(u8, s, "night")) return 6.0 * 3600.0; // ~23:00 PDT
+/// June 21 (summer solstice) in San Francisco (PDT = UTC-7):
+///   Sunrise ~5:48 AM PDT (12:48 UTC), Sunset ~8:35 PM PDT (03:35 UTC next day).
+/// Daylight loop runs naturally from 7:00 AM PDT (~13° morning sun) to 8:20 PM PDT
+/// (~2° golden sunset) — 13h 20m of real-time daylight — then jumps straight back
+/// to 7:00 AM PDT without pausing or reloading scenery.
+pub const SF_DAYLIGHT_DATE_DAYS: i32 = 172;
+pub const SF_DAYLIGHT_START_UTC_SEC: f32 = 14.0 * 3600.0; // 14:00 UTC = 7:00 AM PDT
+pub const SF_DAYLIGHT_END_UTC_SEC: f32 = 3.0 * 3600.0 + 20.0 * 60.0; // 03:20 UTC = 8:20 PM PDT
+
+pub const TimeMode = union(enum) {
+    keep,
+    daylight,
+    fixed: f32,
+};
+
+pub fn isOutsideSfDaylight(zulu_sec: f32) bool {
+    return zulu_sec >= SF_DAYLIGHT_END_UTC_SEC and zulu_sec < SF_DAYLIGHT_START_UTC_SEC;
+}
+
+/// Parse a time-of-day preset (tuned for June 21 SF Bay PDT = UTC-7) or "HH:MM" UTC.
+pub fn parseTimeMode(s: []const u8) !TimeMode {
+    if (std.mem.eql(u8, s, "keep")) return .keep;
+    if (std.mem.eql(u8, s, "daylight")) return .daylight;
+    if (std.mem.eql(u8, s, "morning")) return .{ .fixed = 16.0 * 3600.0 }; // ~09:00 PDT
+    if (std.mem.eql(u8, s, "noon")) return .{ .fixed = 20.0 * 3600.0 }; // ~13:00 PDT
+    if (std.mem.eql(u8, s, "afternoon")) return .{ .fixed = 23.5 * 3600.0 }; // ~16:30 PDT
+    if (std.mem.eql(u8, s, "sunset")) return .{ .fixed = 3.0 * 3600.0 }; // ~20:00 PDT
+    if (std.mem.eql(u8, s, "night")) return .{ .fixed = 6.0 * 3600.0 }; // ~23:00 PDT
     const colon = std.mem.indexOfScalar(u8, s, ':') orelse return error.InvalidTimeSpec;
     const hh = try std.fmt.parseInt(u32, s[0..colon], 10);
     const mm = try std.fmt.parseInt(u32, s[colon + 1 ..], 10);
     if (hh >= 24 or mm >= 60) return error.InvalidTimeSpec;
-    return @floatFromInt(hh * 3600 + mm * 60);
+    return .{ .fixed = @floatFromInt(hh * 3600 + mm * 60) };
 }
 
 /// Ordered X-Plane 12 dataref subscriptions used by the flight bridge.
@@ -67,9 +86,10 @@ pub const SIM_DATAREFS = [_][]const u8{
     "sim/flightmodel/position/longitude", // 16: longitude (deg, + East)
 };
 
-/// Slow (1 Hz) fuel-tank datarefs used to snapshot initial fuel distribution and keep tanks topped up.
+/// Slow (1 Hz) fuel-tank & sim-clock datarefs used to keep tanks topped up and daylight wrapped.
 pub const FUEL_TANK_COUNT: usize = 9;
 pub const FUEL_BASE_INDEX: i32 = 17;
+pub const ZULU_TIME_INDEX: i32 = FUEL_BASE_INDEX + @as(i32, @intCast(FUEL_TANK_COUNT));
 pub const FUEL_DATAREFS = [FUEL_TANK_COUNT][]const u8{
     "sim/flightmodel/weight/m_fuel[0]",
     "sim/flightmodel/weight/m_fuel[1]",
@@ -100,6 +120,7 @@ pub const FlightState = struct {
     flight_time_s: f32 = 0,
     lat_deg: f32 = 0,
     lon_deg: f32 = 0,
+    zulu_time_sec: ?f32 = null,
     fuel_kg: [FUEL_TANK_COUNT]f32 = @splat(0),
     seen_mask: u32 = 0,
 
@@ -112,6 +133,10 @@ pub const FlightState = struct {
     }
 
     pub fn apply(self: *FlightState, index: i32, value: f32) void {
+        if (index == ZULU_TIME_INDEX) {
+            self.zulu_time_sec = value;
+            return;
+        }
         if (index >= FUEL_BASE_INDEX and index < FUEL_BASE_INDEX + @as(i32, @intCast(FUEL_TANK_COUNT))) {
             const tank: usize = @intCast(index - FUEL_BASE_INDEX);
             self.fuel_kg[tank] = value;
@@ -171,10 +196,11 @@ pub const XPlaneUdp = struct {
         for (SIM_DATAREFS, 0..) |dref, i| {
             self.sendRref(@intCast(i), freq_hz, dref);
         }
-        const fuel_hz: i32 = if (freq_hz > 0) 1 else 0;
+        const slow_hz: i32 = if (freq_hz > 0) 1 else 0;
         for (FUEL_DATAREFS, 0..) |dref, i| {
-            self.sendRref(FUEL_BASE_INDEX + @as(i32, @intCast(i)), fuel_hz, dref);
+            self.sendRref(FUEL_BASE_INDEX + @as(i32, @intCast(i)), slow_hz, dref);
         }
+        self.sendRref(ZULU_TIME_INDEX, slow_hz, "sim/time/zulu_time_sec");
     }
 
     pub fn unsubscribeDatarefs(self: XPlaneUdp) void {
@@ -373,10 +399,23 @@ pub fn encodePrelPacket(
 }
 
 test "parse time and weather presets" {
-    try std.testing.expectEqual(@as(?f32, null), try parseTimeUtcSec("keep"));
-    try std.testing.expectApproxEqAbs(@as(f32, 84600.0), (try parseTimeUtcSec("afternoon")).?, 1e-3);
-    try std.testing.expectApproxEqAbs(@as(f32, 14 * 3600 + 30 * 60), (try parseTimeUtcSec("14:30")).?, 1e-3);
-    try std.testing.expectError(error.InvalidTimeSpec, parseTimeUtcSec("25:00"));
+    try std.testing.expectEqual(TimeMode.keep, try parseTimeMode("keep"));
+    try std.testing.expectEqual(TimeMode.daylight, try parseTimeMode("daylight"));
+    switch (try parseTimeMode("afternoon")) {
+        .fixed => |z| try std.testing.expectApproxEqAbs(@as(f32, 84600.0), z, 1e-3),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (try parseTimeMode("14:30")) {
+        .fixed => |z| try std.testing.expectApproxEqAbs(@as(f32, 14 * 3600 + 30 * 60), z, 1e-3),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectError(error.InvalidTimeSpec, parseTimeMode("25:00"));
+    try std.testing.expect(!isOutsideSfDaylight(SF_DAYLIGHT_START_UTC_SEC)); // 7:00 AM PDT
+    try std.testing.expect(!isOutsideSfDaylight(20.0 * 3600.0)); // 1:00 PM PDT
+    try std.testing.expect(!isOutsideSfDaylight(0.0)); // 5:00 PM PDT (midnight UTC)
+    try std.testing.expect(!isOutsideSfDaylight(SF_DAYLIGHT_END_UTC_SEC - 60.0)); // 8:19 PM PDT
+    try std.testing.expect(isOutsideSfDaylight(SF_DAYLIGHT_END_UTC_SEC)); // 8:20 PM PDT -> wrap
+    try std.testing.expect(isOutsideSfDaylight(9.0 * 3600.0)); // 2:00 AM PDT -> wrap
     try std.testing.expectEqual(WeatherPreset.fair, try WeatherPreset.parse("fair"));
     try std.testing.expectEqual(WeatherPreset.storm, try WeatherPreset.parse("storm"));
     try std.testing.expectError(error.InvalidWeatherPreset, WeatherPreset.parse("tornado"));

@@ -12,13 +12,12 @@ const SF_LON_DEG: f64 = -122.4783;
 const SF_ELE_MTR: f64 = 2743.2;
 const SF_PSI_TRU: f64 = 90.0;
 const SF_SPD_MSC: f64 = 180.0;
-const SF_SUMMER_DAY: i32 = 172; // June 21: high sun angle and clear summer SF light
 
 const Config = struct {
     xplane_addr: sys.SockAddrV4 = xplane.DEFAULT_ADDR,
     hz: i32 = 30,
     teleport: bool = true,
-    time_utc_sec: ?f32 = 23.5 * 3600.0, // "afternoon" (~16:30 PDT)
+    time_mode: xplane.TimeMode = .daylight,
     weather: xplane.WeatherPreset = .fair,
     physics_visual: ?u32 = null,
     xt_bind: sys.SockAddrV4 = .{ .ip = .{ 0, 0, 0, 0 }, .port = 49100 },
@@ -89,7 +88,7 @@ fn usage() noreturn {
         \\  --director-addr IP:PORT UDP target of demo director for mirrored events (default 127.0.0.1:49300)
         \\  --xt SPEC               Xt super-node UDP map (default 1=127.0.0.1:49101,...)
         \\  --no-teleport           Skip initial SF Bay PREL teleport
-        \\  --time SPEC             Time of day: morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default afternoon)
+        \\  --time SPEC             Time of day: daylight|morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default daylight)
         \\  --weather PRESET        Weather: clear|fair|cloudy|storm|keep (default fair)
         \\  --physics-visual N      X-Plane 3D aero force overlay level (0=off, 1=forces, 2=streamlines, ...)
         \\
@@ -135,7 +134,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--no-teleport")) {
             cfg.teleport = false;
         } else if (std.mem.eql(u8, a, "--time")) {
-            cfg.time_utc_sec = try xplane.parseTimeUtcSec(next(args, &i));
+            cfg.time_mode = try xplane.parseTimeMode(next(args, &i));
         } else if (std.mem.eql(u8, a, "--weather")) {
             cfg.weather = try xplane.WeatherPreset.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--physics-visual")) {
@@ -175,6 +174,7 @@ pub fn main(init: std.process.Init) !void {
     var gear_retracted = false;
     var target_fuel_kg: [xplane.FUEL_TANK_COUNT]f32 = @splat(0);
     var last_refuel_ms: u64 = sys.nowMs();
+    var last_daylight_wrap_ms: u64 = 0;
     var tick: u64 = 0;
 
     var env_applied = false;
@@ -342,8 +342,10 @@ pub fn main(init: std.process.Init) !void {
             }
             if (!env_applied) {
                 env_applied = true;
-                if (cfg.time_utc_sec) |zulu_sec| {
-                    xp.setTimeOfDay(zulu_sec, SF_SUMMER_DAY);
+                switch (cfg.time_mode) {
+                    .keep => {},
+                    .daylight => xp.setTimeOfDay(xplane.SF_DAYLIGHT_START_UTC_SEC, xplane.SF_DAYLIGHT_DATE_DAYS),
+                    .fixed => |zulu_sec| xp.setTimeOfDay(zulu_sec, xplane.SF_DAYLIGHT_DATE_DAYS),
                 }
                 xp.setWeather(cfg.weather);
                 if (cfg.physics_visual) |lvl| {
@@ -400,6 +402,18 @@ pub fn main(init: std.process.Init) !void {
         if ((t - last_refuel_ms) >= 30_000) {
             last_refuel_ms = t;
             xp.topUpFuel(target_fuel_kg);
+        }
+
+        // In --time daylight mode, let June 21 progress naturally from 7:00 AM PDT to 8:20 PM PDT
+        // (13h 20m of continuous daylight), then jump smoothly back to 7:00 AM PDT with no pause/reload.
+        if (cfg.time_mode == .daylight) {
+            if (state.zulu_time_sec) |zulu_sec| {
+                if (xplane.isOutsideSfDaylight(zulu_sec) and (t - last_daylight_wrap_ms) >= 5_000) {
+                    last_daylight_wrap_ms = t;
+                    xp.setTimeOfDay(xplane.SF_DAYLIGHT_START_UTC_SEC, xplane.SF_DAYLIGHT_DATE_DAYS);
+                    std.debug.print("[BRIDGE] Daylight cycle wrap: 8:20 PM PDT -> 7:00 AM PDT (June 21)\n", .{});
+                }
+            }
         }
 
         const default_dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
