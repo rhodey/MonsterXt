@@ -334,7 +334,7 @@ static void rate_controller(
     float *out_yaw
 ) {
     float v = clampf(s->ias_kt, 180.0f, 520.0f);
-    float q_scale = clampf((350.0f / v) * (350.0f / v), 0.45f, 2.0f);
+    float q_scale = clampf((350.0f / v) * (350.0f / v), 0.55f, 2.0f);
     float kp_p = 0.0045f * q_scale;
     float ki_p = 0.0012f * q_scale;
     float kp_q = 0.014f * q_scale;
@@ -370,7 +370,7 @@ static float speed_throttle(const struct imu_sample *s, float dt, float target_i
     float kp = 0.012f;
     float ki = 0.002f;
     float stall_ias = 175.0f;
-    float overspeed_ias = 450.0f;
+    float overspeed_ias = 520.0f;
     float min_thr = 0.02f;
     if (s->ias_kt > overspeed_ias) {
         state.ias_int = 0.0f;
@@ -407,8 +407,13 @@ static void fly_stabilized(
     float max_p = 65.0f;
     float max_q = 25.0f;
 
-    if (s->ias_kt < stall_high) {
+    /* Steep-dive recovery: roll upright first if heavily banked, then pull crisply out of the dive. */
+    int steep_dive = (s->pitch_deg < -12.0f);
+    if (s->ias_kt < stall_high || steep_dive) {
         target_bank_deg = 0.0f;
+    }
+    if (steep_dive && fabsf_local(s->roll_deg) > 45.0f) {
+        max_p = 95.0f;
     }
 
     float roll_err = target_bank_deg - s->roll_deg;
@@ -421,6 +426,10 @@ static void fly_stabilized(
     } else if (s->ias_kt < stall_high) {
         target_pitch_deg = 0.0f;
         state.vsi_int *= 0.95f;
+    } else if (steep_dive && fabsf_local(s->roll_deg) < 60.0f) {
+        target_pitch_deg = 12.0f;
+        max_q = 42.0f;
+        state.vsi_int = 0.0f;
     } else {
         float alt_err = state.target_alt_ft - s->alt_ft;
         float target_vsi = clampf(alt_err * alt_kp, -max_vsi, max_vsi);
@@ -441,7 +450,12 @@ static void fly_stabilized(
     float target_r = coordinated_yaw_rate(s);
 
     rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
-    *out_thr = speed_throttle(s, dt, state.target_ias_kt);
+    if (steep_dive && fabsf_local(s->roll_deg) < 55.0f) {
+        /* Extra pull-out authority at high airspeed where dynamic-pressure scaling softens elevator. */
+        float dive_ff = clampf((-12.0f - s->pitch_deg) * 0.015f, 0.0f, 0.35f);
+        *out_pitch = clampf(*out_pitch + dive_ff, -0.85f, 0.75f);
+    }
+    *out_thr = steep_dive ? 0.02f : speed_throttle(s, dt, state.target_ias_kt);
 }
 
 static void fly_aerobatic(
@@ -452,7 +466,7 @@ static void fly_aerobatic(
     float *out_yaw,
     float *out_thr
 ) {
-    float overspeed_ias = 450.0f;
+    float overspeed_ias = 520.0f;
     state.maneuver_timer += dt;
 
     /* Overspeed safety: abort any active stunt and recover to level/orbit */
@@ -465,8 +479,8 @@ static void fly_aerobatic(
     if (state.phase == PHASE_ENTRY) {
         /* Level wings, set entry pitch & energy before executing maneuver */
         float entry_pitch = (state.mode == MODE_LOOP) ? 2.0f : 10.0f;
-        float entry_thr = (s->pitch_deg < -12.0f) ? 0.30f
-            : ((state.mode == MODE_LOOP) ? 1.0f : 0.92f);
+        float entry_thr = (s->pitch_deg < -12.0f || s->ias_kt > 420.0f) ? 0.30f
+            : ((state.mode == MODE_LOOP) ? 1.0f : 0.82f);
         float min_ias = (state.mode == MODE_LOOP) ? 310.0f : 260.0f;
 
         /* Safety altitude floor before starting a loop */
@@ -513,7 +527,7 @@ static void fly_aerobatic(
         if (state.mode == MODE_AILERON_ROLL) {
             target_p = state.maneuver_dir * 140.0f;
             target_q = 0.0f;
-            thr = 0.92f;
+            thr = 0.80f;
             float droll = wrap180(s->roll_deg - state.prev_roll_deg) * state.maneuver_dir;
             state.prev_roll_deg = s->roll_deg;
             if (droll > 0.0f) {
@@ -524,7 +538,7 @@ static void fly_aerobatic(
             /* Coordinated helical roll + positive pitch keeps positive G around the corkscrew */
             target_p = state.maneuver_dir * 65.0f;
             target_q = 14.0f;
-            thr = 0.95f;
+            thr = 0.72f;
             float droll = wrap180(s->roll_deg - state.prev_roll_deg) * state.maneuver_dir;
             state.prev_roll_deg = s->roll_deg;
             if (droll > 0.0f) {
@@ -605,7 +619,7 @@ static void handle_sensor(const struct sensor_input *in) {
     roll = slew_limit(state.last_out.roll, roll, 2.0f * dt);
     pitch = slew_limit(state.last_out.pitch, pitch, 2.0f * dt);
     yaw = slew_limit(state.last_out.yaw, yaw, 1.5f * dt);
-    if (s.ias_kt >= 175.0f && s.ias_kt <= 450.0f) {
+    if (s.ias_kt >= 175.0f && s.ias_kt <= 520.0f) {
         throttle = slew_limit(state.last_out.throttle, throttle, 1.2f * dt);
     }
 

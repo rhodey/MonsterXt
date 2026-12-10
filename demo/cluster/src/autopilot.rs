@@ -426,19 +426,28 @@ mod tests {
         };
         let out = ap.step_sensor(0.05, &[loop_entry]).expect("loop entry");
         assert_eq!(out.phase, PHASE_EXEC);
-        assert!(out.throttle > 0.95, "expected loop throttle ramp toward 1.0, got {}", out.throttle);
+        assert!(
+            out.throttle > 0.80,
+            "expected loop throttle ramp toward 1.0, got {}",
+            out.throttle
+        );
 
         let looping = ImuSample {
             pitch_rate_dps: 22.0,
             ..loop_entry
         };
         let mut last = out;
+        let mut peak_thr = out.throttle;
         for _ in 0..350 {
             last = ap.step_sensor(0.05, &[looping]).expect("loop exec");
+            if last.throttle > peak_thr {
+                peak_thr = last.throttle;
+            }
             if last.phase == PHASE_RECOVER {
                 break;
             }
         }
+        assert!(peak_thr >= 0.99, "expected loop peak throttle 1.0, got {peak_thr}");
         assert_eq!(last.phase, PHASE_RECOVER);
         assert!(verify_control_output_crc(&last));
     }
