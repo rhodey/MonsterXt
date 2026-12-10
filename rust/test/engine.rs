@@ -576,3 +576,70 @@ fn orphaned_repair_begin_from_dead_leader_is_a_noop_for_new_leader() {
     assert!(named(&done, "repair_ram_pin").is_none());
     assert_eq!(b.procs[0].store.load().unwrap().applied_seq, 2);
 }
+
+#[test]
+fn rpc_validates_vote_sentinels_and_future_append_entry_terms() {
+    use monsterxt::log::LogEntry;
+    for (term_p, seq_p) in [(-1, 0), (0, -1)] {
+        let err = Rpc::VoteRequest {
+            cid: 1,
+            term: 1,
+            term_p,
+            seq_p,
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.code, Some(Code::RpcIllegal));
+    }
+    let err = Rpc::Append {
+        cid: 2,
+        term: 1,
+        seq_p: 0,
+        term_p: 0,
+        commit_seq: 0,
+        repair_required: false,
+        established: true,
+        data: Some(vec![LogEntry {
+            term: 2,
+            entry: vec![],
+        }]),
+        repl_cancelled: None,
+    }
+    .validate()
+    .unwrap_err();
+    assert_eq!(err.code, Some(Code::RpcIllegal));
+}
+
+#[test]
+fn non_leader_higher_term_vote_preserves_election_deadline() {
+    let mut b = Protocol::new(
+        &["b", "a", "c"],
+        Options {
+            election_timeout: 300,
+            ..Options::default()
+        },
+    );
+    // Advance clock partway through the election timeout and receive a higher-term vote.
+    b.now = 200;
+    b.peer(
+        "a",
+        None,
+        Rpc::Vote {
+            cid: 1,
+            term: 2,
+            vote_granted: false,
+        },
+    );
+    assert_eq!(b.status.as_ref().unwrap().term, 2);
+    // Original election deadline is in [300, 360); if reset at t=200 it would be >= 500.
+    let election = b.at(370);
+    assert_eq!(
+        b.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Candidate,
+        "election still fires on original deadline without being pushed back"
+    );
+    assert!(matches!(
+        rpc(&election, "a", "vote_request"),
+        Rpc::VoteRequest { term: 3, .. }
+    ));
+}

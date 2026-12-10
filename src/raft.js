@@ -188,7 +188,7 @@ class RaftEngine {
   }
 
   request(to, message, timeout, callback, validate = () => true, timeoutError = null) {
-    const cid = message.cid ?? this.nextRpcCid()
+    const cid = this.nextRpcCid()
     const timer = this.executor.after(timeout, () => {
       if (!this.requests.delete(cid)) {
         return
@@ -346,7 +346,7 @@ class RaftEngine {
       this.warn(err)
       return
     }
-    if (this.advanceTerm(msg.term)) {
+    if (this.advanceTerm(msg.term, null, this.state === LEADER)) {
       return
     }
     if (this.state !== CANDIDATE || msg.term !== this.term || !msg.voteGranted) {
@@ -473,9 +473,12 @@ class RaftEngine {
 
   notifyCommit(seq) {
     if (this.state !== LEADER || this.commitSeq !== seq) return
+    const followers = this.followers
     for (const state of this.replication.values()) {
       if (state.cancelled || !this.admitted.has(state.to)) {
-        this.heartbeatFollower(state)
+        if (followers.includes(state.to) && state.heartbeatCids.size < 4) {
+          this.heartbeatFollower(state)
+        }
         continue
       }
       const append = this.requests.get(state.cid)?.message
@@ -597,11 +600,17 @@ class RaftEngine {
       bytes += size
       rows++
     }
+    if (rows === 0) {
+      throw failure('replication page is missing', Err.RAFT_ILLEGAL)
+    }
     for (const record of this.log.iter(begin, { iterStepSize: rows })) {
       data.push(record)
       if (data.length >= rows) {
         break
       }
+    }
+    if (data.length === 0) {
+      throw failure('replication page is missing', Err.RAFT_ILLEGAL)
     }
     const term = this.term
     const msg = {
@@ -682,6 +691,9 @@ class RaftEngine {
       util.validate(util.raftSchemas.append, msg, 'append')
       if (data !== undefined && !util.isSeq(seqP + BigInt(data.length))) {
         throw failure('append sequence is illegal', Err.RPC_ILLEGAL)
+      }
+      if (data !== undefined && data.some((record) => record.term > term)) {
+        throw failure('append entry term is illegal', Err.RPC_ILLEGAL)
       }
     } catch (err) {
       if (util.isRpcCid(cid)) {

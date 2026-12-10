@@ -298,3 +298,61 @@ test('new leader handles an orphaned repair_begin from a dead leader and switche
   } finally { f5.close() }
   t.end()
 })
+
+test('voteRequest sentinel pairing, voteReply deadline, append term guard, and notifyCommit heartbeat cap', t => {
+  const f = engines()
+  try {
+    // 1. Mismatched vote_request sentinels are rejected.
+    const nodeB = f.nodes.get('b')
+    const warnsBefore = f.diagnostics.filter(d => d.id === 'b' && d.type === 'warn').length
+    f.input('b', engine => engine.receive('a', {
+      from: 'a', type: 'vote_request', cid: 99n, run: null, term: 1n, termP: -1n, seqP: 0n
+    }))
+    f.input('b', engine => engine.receive('a', {
+      from: 'a', type: 'vote_request', cid: 100n, run: null, term: 1n, termP: 0n, seqP: -1n
+    }))
+    t.equal(f.diagnostics.filter(d => d.id === 'b' && d.type === 'warn').length, warnsBefore + 2,
+      'mismatched vote_request sentinels emit warnings')
+    t.equal(nodeB.engine.term, 0n, 'mismatched vote_request does not advance term')
+
+    // 2. Non-leader voteReply with higher term preserves election deadline.
+    const deadlineBefore = nodeB.proc.executor.timers.get(nodeB.engine.electionTimer).due
+    f.clock = 50
+    f.input('b', engine => engine.receive('a', {
+      from: 'a', type: 'vote', cid: 1n, run: null, term: 2n, voteGranted: false
+    }))
+    t.equal(nodeB.engine.term, 2n, 'higher-term vote advances term')
+    t.equal(nodeB.proc.executor.timers.get(nodeB.engine.electionTimer).due, deadlineBefore,
+      'non-leader higher-term vote preserves election deadline')
+
+    // 3. Elect leader b (at term 2), verify appendRequest rejects entry with term > msg.term.
+    f.input('b', engine => engine.voteSelf())
+    f.flush()
+    const leader = f.leader()
+    const run = leader.engine.run
+    const term = leader.engine.term
+    f.queue.length = 0
+    f.input('a', engine => engine.receive(leader.proc.id, {
+      from: leader.proc.id, type: 'append', cid: 555n, run, term,
+      seqP: 0n, termP: 0n, commitSeq: 0n, repairRequired: false, established: true,
+      data: [{ term: term + 1n, entry: Buffer.alloc(0) }]
+    }))
+    const errReply = f.queue.find(item => item.from === 'a' && item.message.type === 'err' && item.message.cid === 555n)
+    t.equal(errReply?.message.code, Err.RPC_ILLEGAL, 'append entry with term > msg.term is rejected with RPC_ILLEGAL')
+
+    // 4. notifyCommit skips offline cancelled followers and caps live cancelled heartbeats at 4.
+    const stateC = leader.engine.replication.get('c')
+    stateC.cancelled = true
+    leader.engine.pongs.delete('c')
+    stateC.heartbeatCids.clear()
+    f.queue.length = 0
+    f.input(leader.proc.id, engine => engine.notifyCommit(engine.commitSeq))
+    t.equal(stateC.heartbeatCids.size, 0, 'notifyCommit does not send heartbeats to offline cancelled follower')
+    leader.engine.pongs.set('c', leader.engine.now)
+    for (let i = 0; i < 6; i++) {
+      f.input(leader.proc.id, engine => engine.notifyCommit(engine.commitSeq))
+    }
+    t.equal(stateC.heartbeatCids.size, 4, 'notifyCommit caps in-flight heartbeats for live cancelled follower at 4')
+  } finally { f.close() }
+  t.end()
+})

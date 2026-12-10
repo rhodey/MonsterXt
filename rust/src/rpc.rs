@@ -186,8 +186,11 @@ impl Rpc {
         let valid = self.cid().is_none_or(|cid| cid >= 1)
             && self.term().is_none_or(|term| term >= 0)
             && match self {
-                Self::VoteRequest { term_p, seq_p, .. } => *term_p >= -1 && *seq_p >= -1,
+                Self::VoteRequest { term_p, seq_p, .. } => {
+                    *term_p >= -1 && *seq_p >= -1 && (*seq_p == -1) == (*term_p == -1)
+                }
                 Self::Append {
+                    term,
                     seq_p,
                     term_p,
                     commit_seq,
@@ -201,7 +204,9 @@ impl Rpc {
                         && match data {
                             Some(data) => {
                                 !data.is_empty()
-                                    && data.iter().all(|item| item.term >= 0)
+                                    && data
+                                        .iter()
+                                        .all(|item| item.term >= 0 && item.term <= *term)
                                     && repl_cancelled.is_none()
                                     && i64::try_from(data.len())
                                         .ok()

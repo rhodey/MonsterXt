@@ -183,7 +183,7 @@ impl Engine {
         term: i64,
         granted: bool,
     ) -> Result<()> {
-        if self.advance_term(ctx, term, None, true)?
+        if self.advance_term(ctx, term, None, self.state == State::Leader)?
             || self.state != State::Candidate
             || term != self.term
             || !granted
@@ -401,6 +401,7 @@ impl Engine {
         if self.state != State::Leader || self.commit_seq != seq {
             return Ok(());
         }
+        let followers = self.followers(ctx.executor.timems());
         let states: Vec<_> = self
             .replication
             .iter()
@@ -409,7 +410,9 @@ impl Engine {
         for (to, id) in states {
             let state = &self.replication[&to];
             if state.cancelled || !self.admitted.contains(&to) {
-                self.heartbeat_follower(ctx, &to, id)?;
+                if followers.iter().any(|peer| peer == &to) && state.heartbeat_cids.len() < 4 {
+                    self.heartbeat_follower(ctx, &to, id)?;
+                }
                 continue;
             }
             let append = state.cid.and_then(|cid| self.requests.get(&cid));
