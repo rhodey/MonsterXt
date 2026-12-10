@@ -10,6 +10,7 @@ pub const MODE_AILERON_ROLL: u32 = 1;
 pub const MODE_BARREL_ROLL: u32 = 2;
 pub const MODE_LOOP: u32 = 3;
 pub const MODE_HIGH_G_TURN: u32 = 4;
+pub const MODE_DIVE: u32 = 5;
 
 pub const PHASE_IDLE: u32 = 0;
 pub const PHASE_ENTRY: u32 = 1;
@@ -41,6 +42,7 @@ pub fn mode_name(mode: u32) -> &'static str {
         MODE_BARREL_ROLL => "BARREL",
         MODE_LOOP => "LOOP",
         MODE_HIGH_G_TURN => "TURN",
+        MODE_DIVE => "DIVE",
         _ => "?",
     }
 }
@@ -607,31 +609,90 @@ mod tests {
         assert_eq!(last.phase, PHASE_RECOVER);
         assert!(verify_control_output_crc(&last));
 
-        // High-altitude fast descent: at 18,000 ft pitched -16 deg, should keep pitching down
-        // toward -24 deg and idle throttle instead of fighting steep_dive at -12 deg.
+        // High-altitude fast descent: works all the way through 18k -> 11k ft without
+        // fighting steep_dive at -12 deg, pitching nose-down with idle throttle.
         let mut ap2 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        let high_desc = ImuSample {
-            roll_deg: 15.0,
-            pitch_deg: -16.0,
+        for alt in [18000.0_f32, 11000.0_f32] {
+            let high_desc = ImuSample {
+                roll_deg: 15.0,
+                pitch_deg: -16.0,
+                heading_deg: 90.0,
+                ias_kt: 350.0,
+                alt_ft: alt,
+                vsi_fpm: -5000.0,
+                ..Default::default()
+            };
+            let mut out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
+            for _ in 0..20 {
+                out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
+            }
+            assert!(
+                out_desc.pitch < -0.05,
+                "expected nose-down pitch during {alt} ft descent, got pitch={}",
+                out_desc.pitch
+            );
+            assert!(
+                out_desc.throttle <= 0.05,
+                "expected idle throttle during {alt} ft descent, got thr={}",
+                out_desc.throttle
+            );
+        }
+
+        // Seamless LOOP -> NOSE DIVE transition when still high (>10,500 ft) on loop backside:
+        // transitions straight from LOOP/EXEC into DIVE/EXEC (no RECOVER/ENTRY), then recovers <= 9,800 ft.
+        let mut ap3 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        ap3.send_command(MODE_LOOP, 1, 0.0, 0.0, 1.0)
+            .expect("command high loop");
+        let high_loop_entry = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: 2.0,
             heading_deg: 90.0,
-            ias_kt: 350.0,
-            alt_ft: 18000.0,
-            vsi_fpm: -5000.0,
+            ias_kt: 360.0,
+            alt_ft: 11500.0,
             ..Default::default()
         };
-        let mut out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
-        for _ in 0..20 {
-            out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
+        let out = ap3
+            .step_sensor(0.05, &[high_loop_entry])
+            .expect("high loop entry -> exec");
+        assert_eq!(out.mode, MODE_LOOP);
+        assert_eq!(out.phase, PHASE_EXEC);
+
+        let mut looping_high = ImuSample {
+            pitch_rate_dps: 28.0,
+            pitch_deg: -75.0,
+            alt_ft: 13500.0,
+            ias_kt: 320.0,
+            ..high_loop_entry
+        };
+        let mut transitioned = out;
+        for _ in 0..300 {
+            transitioned = ap3
+                .step_sensor(0.05, &[looping_high])
+                .expect("high loop exec");
+            if transitioned.mode == MODE_DIVE {
+                break;
+            }
         }
-        assert!(
-            out_desc.pitch < -0.05,
-            "expected nose-down pitch during 18k ft descent, got pitch={}",
-            out_desc.pitch
-        );
-        assert!(
-            out_desc.throttle <= 0.05,
-            "expected idle throttle during 18k ft descent, got thr={}",
-            out_desc.throttle
-        );
+        assert_eq!(transitioned.mode, MODE_DIVE);
+        assert_eq!(transitioned.phase, PHASE_EXEC);
+
+        // Next tick in MODE_DIVE holds -68 deg dive with idle throttle, then pulls into
+        // PHASE_RECOVER once reaching the speed-scaled pull-out altitude (<= 8,000 ft at 320 kt).
+        looping_high.pitch_deg = -68.0;
+        looping_high.pitch_rate_dps = 0.0;
+        let diving = ap3
+            .step_sensor(0.05, &[looping_high])
+            .expect("dive exec");
+        assert_eq!(diving.mode, MODE_DIVE);
+        assert_eq!(diving.phase, PHASE_EXEC);
+        assert!(diving.throttle <= 0.15, "expected dive idle throttle ramp, got {}", diving.throttle);
+
+        looping_high.alt_ft = 7950.0;
+        let pullout = ap3
+            .step_sensor(0.05, &[looping_high])
+            .expect("dive pullout");
+        assert_eq!(pullout.mode, MODE_DIVE);
+        assert_eq!(pullout.phase, PHASE_RECOVER);
+        assert!(verify_control_output_crc(&pullout));
     }
 }

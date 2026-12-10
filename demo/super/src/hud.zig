@@ -275,14 +275,21 @@ pub const HudServer = struct {
         }
 
         if (std.mem.eql(u8, path, "/events")) {
-            const hdr =
+            const hud_hash: u64 = std.hash.Wyhash.hash(0, HUD_HTML);
+            const hdr = std.fmt.bufPrint(
+                &cl.out_buf,
                 "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: text/event-stream\r\n" ++
-                "Cache-Control: no-cache\r\n" ++
-                "Connection: keep-alive\r\n" ++
-                "Access-Control-Allow-Origin: *\r\n" ++
-                "\r\n";
-            @memcpy(cl.out_buf[0..hdr.len], hdr);
+                    "Content-Type: text/event-stream\r\n" ++
+                    "Cache-Control: no-store, no-cache\r\n" ++
+                    "Connection: keep-alive\r\n" ++
+                    "Access-Control-Allow-Origin: *\r\n" ++
+                    "\r\n" ++
+                    "event: version\ndata: {x}\n\n",
+                .{hud_hash},
+            ) catch {
+                cl.close();
+                return;
+            };
             cl.out_len = hdr.len;
             cl.out_off = 0;
             cl.mode = .sse;
@@ -313,7 +320,7 @@ pub const HudServer = struct {
         if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html") or std.mem.eql(u8, path, "/hud")) {
             const hdr = std.fmt.bufPrint(
                 &cl.out_buf,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
                 .{HUD_HTML.len},
             ) catch {
                 cl.close();

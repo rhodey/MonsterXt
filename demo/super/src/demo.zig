@@ -11,6 +11,7 @@ const MODE_AILERON_ROLL: u32 = 1;
 const MODE_BARREL_ROLL: u32 = 2;
 const MODE_LOOP: u32 = 3;
 const MODE_HIGH_G_TURN: u32 = 4;
+const MODE_DIVE: u32 = 5;
 
 const PHASE_IDLE: u32 = 0;
 
@@ -108,6 +109,7 @@ fn modeName(mode: u32) []const u8 {
         MODE_BARREL_ROLL => "BARREL",
         MODE_LOOP => "LOOP",
         MODE_HIGH_G_TURN => "TURN",
+        MODE_DIVE => "DIVE",
         else => "UNKNOWN",
     };
 }
@@ -1350,17 +1352,21 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
-        if (control_fresh and insideStartBox(sim.alt_ft)) {
+        // If ORBIT/IDLE ever finds itself above 12,000 ft (up to hard_ceil 24,000 ft),
+        // dispatch a standalone NOSE DIVE after a short 2.5s beat instead of idling.
+        const need_dive = sim.alt_ft > 12000.0 and sim.alt_ft <= 24000.0;
+        if (control_fresh and (insideStartBox(sim.alt_ft) or need_dive)) {
             if (last_control) |out| {
                 if (out.phase == PHASE_IDLE) {
                     const idle_start = show_idle_since_ms orelse blk: {
                         show_idle_since_ms = t;
                         break :blk t;
                     };
-                    if ((t - idle_start) >= 6000 and ft_maneuver_inflight_ms == null) {
+                    const idle_wait_ms: u64 = if (need_dive) 2500 else 6000;
+                    if ((t - idle_start) >= idle_wait_ms and ft_maneuver_inflight_ms == null) {
                         const nav = sfBayNav(sim);
-                        const rim_override = if (nav) |n| n.rim_turn_needed else false;
-                        const next_mode: u32 = if (rim_override) MODE_HIGH_G_TURN else blk: {
+                        const rim_override = !need_dive and (if (nav) |n| n.rim_turn_needed else false);
+                        const next_mode: u32 = if (need_dive) MODE_DIVE else if (rim_override) MODE_HIGH_G_TURN else blk: {
                             const m = SHOW_SEQUENCE[show_idx % SHOW_SEQUENCE.len];
                             show_idx += 1;
                             break :blk m;

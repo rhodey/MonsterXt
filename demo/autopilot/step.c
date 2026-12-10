@@ -23,6 +23,7 @@
 #define MODE_BARREL_ROLL  2u
 #define MODE_LOOP         3u
 #define MODE_HIGH_G_TURN  4u
+#define MODE_DIVE         5u
 
 #define PHASE_IDLE    0u
 #define PHASE_ENTRY   1u
@@ -416,13 +417,14 @@ static void fly_stabilized(
     float stall_low = 160.0f;
     float stall_high = 185.0f;
     float alt_err = state.target_alt_ft - s->alt_ft;
-    /* High-altitude fast descent blend: 0 at <=10,000 ft, 1 at >=12,000 ft (for target 9,000 ft). */
-    float desc_blend = clampf((-alt_err - 1000.0f) / 2000.0f, 0.0f, 1.0f);
+    /* Fast descent ramp: 0 at <=9,300 ft, 1 at >=10,300 ft (for target 9,000 ft).
+       Descends briskly all the way from >12k down through 10k, then levels cleanly onto 9k. */
+    float desc_blend = clampf((-alt_err - 300.0f) / 1000.0f, 0.0f, 1.0f);
     float max_climb_vsi = 6500.0f;
-    float max_desc_vsi = 6500.0f + 5500.0f * desc_blend; /* up to 12,000 fpm when high */
-    float alt_kp = 4.0f;
+    float max_desc_vsi = 6500.0f + 7500.0f * desc_blend; /* up to 14,000 fpm when above 10.3k */
+    float alt_kp = (alt_err < 0.0f) ? 6.0f : 4.0f;
     float trim_pitch = 2.0f;
-    float min_pitch = -12.0f - 12.0f * desc_blend; /* -12 deg normal, down to -24 deg when high */
+    float min_pitch = -12.0f - 12.0f * desc_blend; /* -12 deg near 9k, down to -24 deg above 10.3k */
     if (s->ias_kt > 450.0f) {
         /* Shallow descent gently as airspeed climbs toward 500 kt so we never overspeed. */
         min_pitch += clampf((s->ias_kt - 450.0f) * 0.25f, 0.0f, 14.0f);
@@ -433,9 +435,9 @@ static void fly_stabilized(
     float max_p = 65.0f;
     float max_q = 25.0f;
 
-    /* Steep-dive recovery: keep emergency threshold below commanded descent pitch when high,
-       and strict (-12 deg) when low (< 6500 ft) so intentional high-alt descents aren't fought. */
-    float dive_limit = (s->alt_ft < 6500.0f) ? -12.0f : (min_pitch - 4.0f);
+    /* Steep-dive recovery: keep 6 deg margin below commanded descent pitch when high so
+       pull-out inertia never trips emergency recovery; keep strict (-12 deg) below 6500 ft. */
+    float dive_limit = (s->alt_ft < 6500.0f) ? -12.0f : (min_pitch - 6.0f);
     int steep_dive = (s->pitch_deg < dive_limit);
     if (s->ias_kt < stall_high || steep_dive) {
         target_bank_deg = 0.0f;
@@ -479,10 +481,10 @@ static void fly_stabilized(
     rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
     if (steep_dive && fabsf_local(s->roll_deg) < 55.0f) {
         /* Extra pull-out authority at high airspeed where dynamic-pressure scaling softens elevator. */
-        float dive_ff = clampf((dive_limit - s->pitch_deg) * 0.015f, 0.0f, 0.35f);
-        *out_pitch = clampf(*out_pitch + dive_ff, -0.85f, 0.75f);
+        float dive_ff = clampf((dive_limit - s->pitch_deg) * 0.015f, 0.0f, 0.45f);
+        *out_pitch = clampf(*out_pitch + dive_ff, -0.85f, 0.80f);
     }
-    int idle_descent = (desc_blend > 0.25f && s->ias_kt > 270.0f);
+    int idle_descent = (desc_blend > 0.25f && s->ias_kt > 260.0f);
     if (steep_dive || idle_descent) {
         state.ias_int = 0.0f;
         *out_thr = 0.02f;
@@ -548,12 +550,14 @@ static void fly_aerobatic(
 
     if (state.phase == PHASE_ENTRY) {
         /* Level wings (or lean smoothly into turn for HIGH_G_TURN), set entry pitch & energy */
-        float entry_pitch = (state.mode == MODE_LOOP || state.mode == MODE_HIGH_G_TURN) ? 2.0f : 10.0f;
-        float entry_thr = (s->pitch_deg < -12.0f || s->ias_kt > 420.0f) ? 0.30f
+        float entry_pitch = (state.mode == MODE_DIVE) ? -8.0f
+            : ((state.mode == MODE_LOOP || state.mode == MODE_HIGH_G_TURN) ? 2.0f : 10.0f);
+        float entry_thr = (state.mode == MODE_DIVE || s->pitch_deg < -12.0f || s->ias_kt > 420.0f) ? 0.02f
             : ((state.mode == MODE_LOOP) ? 1.0f
                 : ((state.mode == MODE_HIGH_G_TURN) ? 0.90f : 0.82f));
         float min_ias = (state.mode == MODE_LOOP) ? 310.0f
-            : ((state.mode == MODE_HIGH_G_TURN) ? 280.0f : 260.0f);
+            : ((state.mode == MODE_HIGH_G_TURN) ? 280.0f
+                : ((state.mode == MODE_DIVE) ? 210.0f : 260.0f));
 
         /* Safety altitude floor before starting a loop */
         if (state.mode == MODE_LOOP && s->alt_ft < 3500.0f) {
@@ -569,12 +573,16 @@ static void fly_aerobatic(
 
         int wings_ok = (state.mode == MODE_HIGH_G_TURN)
             ? (fabsf_local(s->roll_deg) < 35.0f && fabsf_local(s->roll_rate_dps) < 25.0f)
-            : (fabsf_local(s->roll_deg) < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f);
+            : ((state.mode == MODE_DIVE)
+                ? (fabsf_local(s->roll_deg) < 15.0f && fabsf_local(s->roll_rate_dps) < 20.0f)
+                : (fabsf_local(s->roll_deg) < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f));
         int pitch_ok = (state.mode == MODE_LOOP)
             ? (s->pitch_deg > -5.0f && s->alt_ft >= 3200.0f)
             : ((state.mode == MODE_HIGH_G_TURN)
                 ? (s->pitch_deg > -6.0f && s->pitch_deg < 16.0f)
-                : (s->pitch_deg >= 6.0f));
+                : ((state.mode == MODE_DIVE)
+                    ? (s->pitch_deg < 10.0f)
+                    : (s->pitch_deg >= 6.0f)));
         int speed_ok = s->ias_kt >= min_ias;
 
         if (wings_ok && pitch_ok && speed_ok) {
@@ -656,11 +664,24 @@ static void fly_aerobatic(
                 state.maneuver_accum += dpsi;
             }
             done_deg = 165.0f;
+        } else if (state.mode == MODE_DIVE) {
+            /* MODE_DIVE: dramatic steep (-68 deg) wings-level nose dive at idle throttle
+               down to a speed-scaled pull-out floor (~8,000-9,200 ft -> bottoms ~6,300 ft). */
+            target_p = clampf(1.8f * (0.0f - s->roll_deg), -55.0f, 55.0f);
+            float dive_pitch = -68.0f;
+            if (s->ias_kt > 450.0f) {
+                dive_pitch += clampf((s->ias_kt - 450.0f) * 0.85f, 0.0f, 43.0f);
+            }
+            target_q = clampf(1.5f * (dive_pitch - s->pitch_deg), -30.0f, 35.0f);
+            target_r = coordinated_yaw_rate(s);
+            thr = 0.02f;
+            done_deg = 1e9f;
         } else {
-            /* MODE_LOOP: brisk body-rate pull-up over the top with zero gimbal-lock issues */
+            /* MODE_LOOP: brisk body-rate pull-up over the top with zero gimbal-lock issues;
+               cut throttle to idle over the top so backside airspeed stays crisp for dive exit. */
             target_p = 0.0f;
             target_q = 28.0f;
-            thr = (state.maneuver_accum < 165.0f) ? 1.0f : 0.40f;
+            thr = (state.maneuver_accum < 165.0f) ? 1.0f : 0.02f;
             state.maneuver_accum += s->pitch_rate_dps * dt;
             done_deg = 340.0f;
         }
@@ -668,9 +689,28 @@ static void fly_aerobatic(
         rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
         *out_thr = thr;
 
+        /* Seamless LOOP -> NOSE DIVE transition right on the vertical backside (~270+ deg,
+           just past straight-down where Euler roll is upright and nose points at the ground):
+           hold the steep dive down toward SF Bay instead of leveling off early! */
+        if (state.mode == MODE_LOOP
+            && state.maneuver_accum >= 270.0f
+            && s->alt_ft > 9500.0f
+            && fabsf_local(s->roll_deg) < 45.0f
+            && s->pitch_deg < -45.0f) {
+            state.mode = MODE_DIVE;
+            state.phase = PHASE_EXEC;
+            state.maneuver_accum = 0.0f;
+            state.maneuver_timer = 0.0f;
+            state.vsi_int = 0.0f;
+            return;
+        }
+
         float max_time = (state.mode == MODE_LOOP) ? 28.0f
-            : ((state.mode == MODE_HIGH_G_TURN) ? 26.0f : 12.0f);
-        if (state.maneuver_accum >= done_deg || state.maneuver_timer > max_time) {
+            : ((state.mode == MODE_HIGH_G_TURN) ? 26.0f
+                : ((state.mode == MODE_DIVE) ? 24.0f : 12.0f));
+        float pullout_alt = 8000.0f + clampf((s->ias_kt - 320.0f) * 10.0f, 0.0f, 1200.0f);
+        int dive_done = (state.mode == MODE_DIVE && (s->alt_ft <= pullout_alt || s->ias_kt >= 495.0f));
+        if (dive_done || state.maneuver_accum >= done_deg || state.maneuver_timer > max_time) {
             state.phase = PHASE_RECOVER;
             state.maneuver_timer = 0.0f;
             state.vsi_int = 0.0f;
@@ -678,12 +718,16 @@ static void fly_aerobatic(
         return;
     }
 
-    /* PHASE_RECOVER: roll smoothly to wings-level (or gentle homing bank if outside 8 NM) */
-    float recover_bank = geofence_bank(s, 0.0f, 25.0f);
+    /* PHASE_RECOVER: roll smoothly to wings-level (or gentle homing bank if outside 8 NM).
+       Keep wings strictly level during a steep dive pull-out. */
+    float recover_bank = (state.mode == MODE_DIVE && s->pitch_deg < -12.0f)
+        ? 0.0f
+        : geofence_bank(s, 0.0f, 25.0f);
     fly_stabilized(s, dt, recover_bank, out_roll, out_pitch, out_yaw, out_thr);
+    float recover_max_t = (state.mode == MODE_DIVE) ? 8.0f : 5.0f;
     if ((fabsf_local(s->roll_deg - recover_bank) < 10.0f && fabsf_local(s->pitch_deg) < 12.0f
          && state.maneuver_timer > 1.5f)
-        || state.maneuver_timer > 5.0f) {
+        || state.maneuver_timer > recover_max_t) {
         state.mode = MODE_ORBIT;
         state.phase = PHASE_IDLE;
         state.maneuver_timer = 0.0f;
@@ -704,10 +748,13 @@ static void handle_sensor(const struct sensor_input *in) {
     float start_floor, start_ceil, hard_floor, hard_ceil, center_ft;
     box_limits(&start_floor, &start_ceil, &hard_floor, &hard_ceil, &center_ft);
 
-    /* Two-band altitude guard: stunts may only start inside [start_floor, start_ceil],
+    /* Two-band altitude guard: stunts may only start inside [start_floor, start_ceil]
+       (except MODE_DIVE, which is explicitly meant to start above start_ceil!),
        and once executing are allowed to finish inside [hard_floor, hard_ceil]. */
     if (state.mode != MODE_ORBIT) {
-        int outside_start = (s.alt_ft < start_floor || s.alt_ft > start_ceil);
+        int outside_start = (state.mode == MODE_DIVE)
+            ? (s.alt_ft < start_floor || s.alt_ft > hard_ceil)
+            : (s.alt_ft < start_floor || s.alt_ft > start_ceil);
         int outside_hard = (s.alt_ft < hard_floor || s.alt_ft > hard_ceil);
         if ((state.phase == PHASE_ENTRY && outside_start) || outside_hard) {
             state.mode = MODE_ORBIT;

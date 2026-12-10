@@ -748,7 +748,8 @@
       mode === 'ROLL' ? 'AILERON ROLL' :
       mode === 'BARREL' ? 'BARREL ROLL' :
       mode === 'LOOP' ? 'VERTICAL LOOP' :
-      mode === 'TURN' ? 'TURN' : mode;
+      mode === 'TURN' ? 'TURN' :
+      mode === 'DIVE' ? 'NOSE DIVE' : mode;
     return dir ? base + ' ' + dir : base;
   }
 
@@ -922,9 +923,18 @@
     return;
   }
 
-  // Live SSE stream with automatic reconnect
+  // Live SSE stream with automatic reconnect + auto-reload when HUD build changes
+  let seenVersion = null;
   function connect() {
     const es = new EventSource('/events');
+    es.addEventListener('version', (ev) => {
+      if (seenVersion !== null && ev.data !== seenVersion) {
+        es.close();
+        window.location.reload();
+        return;
+      }
+      seenVersion = ev.data;
+    });
     es.onmessage = (ev) => {
       try {
         applyState(JSON.parse(ev.data));
