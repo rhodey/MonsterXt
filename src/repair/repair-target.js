@@ -47,7 +47,11 @@ class RepairTarget {
       engine.fatal(new Err.ErrorWithCode('repair timeout', Err.REPAIR_TIMEOUT))
     })
     this.request({ type: 'repair_request', repairNonce: attempt.repairNonce }, reply => {
-      attempt.seq = reply.seq
+      if (reply.seq !== undefined && reply.seq !== null &&
+          (typeof reply.seq !== 'bigint' || reply.seq < 0n)) {
+        throw new Err.ErrorWithCode('repair request reply is illegal', Err.RPC_ILLEGAL)
+      }
+      attempt.seq = reply.seq ?? null
       attempt.phase = PHASE_STATUS
       this.status()
     })
@@ -83,7 +87,9 @@ class RepairTarget {
         attempt.retry = this.engine.executor.after(this.engine.retryms, () => this.status())
         return
       }
-      if (typeof reply.seq !== 'bigint' || !Buffer.isBuffer(reply.checkpointDigest) ||
+      if (typeof reply.seq !== 'bigint' || reply.seq < 0n ||
+          (attempt.seq !== null && reply.seq !== attempt.seq) ||
+          !Buffer.isBuffer(reply.checkpointDigest) ||
           reply.checkpointDigest.length !== util.CMD_CHK_BYTES ||
           !Buffer.isBuffer(reply.db1Hash) || reply.db1Hash.length !== util.CMD_CHK_BYTES ||
           !Number.isSafeInteger(reply.db1Pages) || reply.db1Pages < 1 ||

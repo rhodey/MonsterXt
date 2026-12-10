@@ -245,6 +245,12 @@ impl Engine {
         };
         match op {
             TargetOp::Request => {
+                if fields.seq.is_some_and(|s| s < 0) {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "repair request reply is illegal",
+                    ));
+                }
                 target.seq = fields.seq;
                 self.target_request(ctx, id, TargetOp::Status)
             }
@@ -253,6 +259,12 @@ impl Engine {
                     return self.retry_target(ctx, id, op);
                 }
                 let (seq, inventory) = Inventory::read(fields, self.opts.repair.pages)?;
+                if target.seq.is_some_and(|expected| expected != seq) {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "repair inventory is illegal",
+                    ));
+                }
                 target.seq = Some(seq);
                 target.inventory = Some(inventory);
                 self.target_request(ctx, id, TargetOp::Db1)

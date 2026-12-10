@@ -90,7 +90,8 @@ impl Engine {
         let Some(donor) = &mut self.repair.donor else {
             return Ok(false);
         };
-        if donor.phase == DonorPhase::Copy
+        if self.repair_state != crate::monster::REPAIR_NONE
+            || donor.phase == DonorPhase::Copy
             || self.leader_command.is_some()
             || self.pending_command.is_some()
             || self.pending_apply.is_some()
@@ -122,6 +123,18 @@ impl Engine {
         target: &str,
         nonce: &str,
     ) -> Result<()> {
+        if seq == 0 {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary precedes run",
+            ));
+        }
+        if self.pending_command.is_some() {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary while a CMD is pending",
+            ));
+        }
         self.advance_applied(ctx, seq, hash)?;
         let run = self.run.clone().expect("active run");
         if self.state == State::Leader {

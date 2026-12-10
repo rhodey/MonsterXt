@@ -10,7 +10,7 @@ use crate::{
 use bytes::Bytes;
 use rusqlite::{Params, params};
 
-const REPAIR_NONE: i64 = 0;
+pub(crate) const REPAIR_NONE: i64 = 0;
 const REPAIR_NO_REPL: i64 = Code::RepairNoRepl.number();
 const REPAIR_NO_QUORUM: i64 = Code::RepairNoQuorum.number();
 const REPAIR_OUTSIDE: i64 = Code::RepairOutside.number();
@@ -501,7 +501,8 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn pump_leader(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        if self.state != State::Leader
+        if self.stopped
+            || self.state != State::Leader
             || !self.ready
             || self.repair_needed
             || self.fatal_error.is_some()

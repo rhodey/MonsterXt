@@ -181,10 +181,8 @@ impl RepairInput {
             | Self::RepairRamReadResult { reply }
             | Self::RepairRamReleaseResult { reply }
             | Self::RepairRamStageResult { reply } => {
-                if !crate::rpc::field(reply, "cid")
-                    .and_then(crate::Value::as_str)
-                    .is_some_and(is_cid)
-                {
+                let decoded: crate::local::LocalReply = crate::local::decode_value(reply.clone())?;
+                if !is_cid(decoded.cid()) {
                     return Err(Error::new(Code::RpcIllegal, "repair reply cid is illegal"));
                 }
             }

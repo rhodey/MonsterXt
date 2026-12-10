@@ -833,7 +833,7 @@ class RaftEngine {
         return true
       }
       if (message.term > this.term) {
-        this.advanceTerm(message.term)
+        this.advanceTerm(message.term, null, this.state === LEADER)
       }
       if (!this.requests.delete(message.cid)) {
         return true

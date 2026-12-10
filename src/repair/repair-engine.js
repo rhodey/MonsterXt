@@ -63,10 +63,11 @@ class RepairEngine extends MonsterEngine {
   }
 
   pumpLeader() {
-    if (this.state !== LEADER || this.fatalError || !this.ready || this.repairNeeded) return
+    if (this.stopped || this.state !== LEADER || this.fatalError || !this.ready || this.repairNeeded) return
     const repair = this.repair
     if (
       repair &&
+      this.repairState === Err.REPAIR_NONE &&
       repair.phase !== PHASE_COPY &&
       !this.leaderCommand &&
       !this.pendingCommand &&
@@ -103,6 +104,12 @@ class RepairEngine extends MonsterEngine {
       return false
     }
     util.validate(utilr.repairBeginSchema, entry, 'repair marker', Err.MONSTER_CORRUPT)
+    if (seq === 0n) {
+      throw failure('repair boundary precedes run', Err.MONSTER_CORRUPT)
+    }
+    if (this.pendingCommand !== null) {
+      throw failure('repair boundary while a CMD is pending', Err.MONSTER_CORRUPT)
+    }
     this.advanceApplied(seq, hash)
     this.repairReport = {
       seq,

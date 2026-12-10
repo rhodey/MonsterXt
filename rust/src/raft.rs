@@ -1103,7 +1103,7 @@ impl Engine {
                         return Ok(());
                     }
                 }
-                self.advance_term(ctx, rpc.term().unwrap(), None, true)?;
+                self.advance_term(ctx, rpc.term().unwrap(), None, self.state == State::Leader)?;
                 if let Some(w) = self.requests.remove(&cid) {
                     ctx.executor.cancel(w.timer);
                     ctx.executor.enqueue(Task::RequestComplete {

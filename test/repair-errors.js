@@ -80,3 +80,85 @@ test('expected repair request rejections remain peer errors', t => {
   } finally { f.close() }
   t.end()
 })
+
+test('repair hardening: applyControl guards, pumpLeader guards, and RepairTarget seq validation', t => {
+  const f = engines()
+  try {
+    f.input('a', engine => engine.voteSelf())
+    f.flush()
+    const leader = f.nodes.get('a').engine
+    const repairNonce = 'a'.repeat(16)
+    const marker = { type: 'repair_begin', target: 'c', repairNonce }
+
+    // 1. applyControl rejects seq === 0n and pendingCommand !== null.
+    t.throws(
+      () => f.input('a', engine => engine.applyControl({ term: engine.term }, 0n, Buffer.alloc(16), marker)),
+      err => err.code === Err.MONSTER_CORRUPT,
+      'applyControl rejects repair_begin at seq 0',
+    )
+    leader.pendingCommand = { cmdSeq: 1n, localDigest: Buffer.alloc(16), values: [] }
+    t.throws(
+      () => f.input('a', engine => engine.applyControl({ term: engine.term }, 2n, Buffer.alloc(16), marker)),
+      err => err.code === Err.MONSTER_CORRUPT,
+      'applyControl rejects repair_begin while a CMD is pending',
+    )
+    leader.pendingCommand = null
+
+    // 2. pumpLeader does not append repair_begin when repairState !== REPAIR_NONE or stopped.
+    const seqBefore = leader.seq
+    leader.repairState = Err.REPAIR_OUTSIDE
+    leader.repair = {
+      target: 'c', repairNonce, phase: 'queued', seq: null, image: null, reports: new Map(), timer: null,
+    }
+    f.input('a', engine => engine.pumpLeader())
+    t.equal(leader.seq, seqBefore, 'pumpLeader does not append repair_begin when repairState is fenced')
+    t.equal(leader.repair.phase, 'queued', 'queued repair stays queued while fenced')
+    leader.repairState = Err.REPAIR_NONE
+    leader.stopped = true
+    f.input('a', engine => engine.pumpLeader())
+    t.equal(leader.seq, seqBefore, 'pumpLeader does not append repair_begin when stopped')
+    leader.stopped = false
+    leader.repair = null
+
+    // 3. RepairTarget rejects negative seq on repair_request ACK and negative/mismatched seq on repair_status ACK.
+    const targetNode = f.nodes.get('c')
+    const run = leader.run
+    const digest = Buffer.alloc(16, 1)
+    f.queue.length = 0
+    f.input('c', engine => engine.repairTarget.start('a', { run }))
+    const req1 = f.queue.find(item => item.from === 'c' && item.message.type === 'repair_request')
+    t.ok(req1, 'target sends repair_request')
+    t.throws(
+      () => {
+        f.input('c', engine => engine.receive('a', {
+          from: 'a', type: 'ack', cid: req1.message.cid, run, term: leader.term, seq: -1n, ready: false,
+        }))
+        f.flush()
+      },
+      err => err.code === Err.RPC_ILLEGAL,
+      'RepairTarget rejects negative seq on repair_request ACK',
+    )
+    targetNode.engine.repairTarget.close()
+    f.queue.length = 0
+    f.input('c', engine => engine.repairTarget.start('a', { run }))
+    const req2 = f.queue.find(item => item.from === 'c' && item.message.type === 'repair_request')
+    f.queue.length = 0
+    f.input('c', engine => engine.receive('a', {
+      from: 'a', type: 'ack', cid: req2.message.cid, run, term: leader.term, seq: 5n, ready: false,
+    }))
+    const statusReq = f.queue.find(item => item.from === 'c' && item.message.type === 'repair_status')
+    t.ok(statusReq, 'target sends repair_status after valid repair_request ACK')
+    t.throws(
+      () => {
+        f.input('c', engine => engine.receive('a', {
+          from: 'a', type: 'ack', cid: statusReq.message.cid, run, term: leader.term,
+          seq: 6n, ready: true, checkpointDigest: digest, db1Hash: digest,
+          db1Pages: 1, repairPages: 1, ramSize: 0,
+        }))
+      },
+      err => err.code === Err.RPC_ILLEGAL,
+      'RepairTarget rejects mismatched seq on repair_status ACK',
+    )
+  } finally { f.close() }
+  t.end()
+})

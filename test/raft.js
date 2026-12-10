@@ -325,6 +325,18 @@ test('voteRequest sentinel pairing, voteReply deadline, append term guard, and n
     t.equal(nodeB.proc.executor.timers.get(nodeB.engine.electionTimer).due, deadlineBefore,
       'non-leader higher-term vote preserves election deadline')
 
+    // 2b. Non-leader higher-term err reply preserves election deadline.
+    f.clock = 70
+    f.input('b', engine => {
+      const cid = engine.request('a', { type: 'repair_status', repairNonce: '1'.repeat(16) }, 200, () => {})
+      engine.receive('a', {
+        from: 'a', type: 'err', cid, run: null, term: 3n, code: Err.NOT_LEADER, message: 'not leader',
+      })
+    })
+    t.equal(nodeB.engine.term, 3n, 'higher-term err reply advances term')
+    t.equal(nodeB.proc.executor.timers.get(nodeB.engine.electionTimer).due, deadlineBefore,
+      'non-leader higher-term err reply preserves election deadline')
+
     // 3. Elect leader b (at term 2), verify appendRequest rejects entry with term > msg.term.
     f.input('b', engine => engine.voteSelf())
     f.flush()
