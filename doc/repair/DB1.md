@@ -9,7 +9,7 @@ Captures a private DB1 checkpoint and its complete image digest.
 
 ### findings
 
-- **Accepted memory cost:** capture copies the whole DB1 synchronously; the frozen image remains resident during transfer.
+- **Accepted memory cost:** capture copies the whole DB1 synchronously and keeps both the backup SQLite handle and its serialized image resident during transfer (3× DB1 per Proc alongside live DB1; 6× across `procA` and `procB`). Users should size retention and memory configs accordingly for their systems.
 
 ## `read`
 

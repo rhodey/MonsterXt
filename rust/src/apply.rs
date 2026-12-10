@@ -28,6 +28,10 @@ pub trait Guest {
     /// The CMD sequence is shared by the batch. Its first input has idx zero.
     fn step(&mut self, input: &[u8], seq: u64, idx: u32) -> impl Future<Output = Result<Bytes>>;
     fn snapshot(&self) -> Result<Bytes>;
+    /// Byte length of guest linear memory without copying it.
+    fn memory_size(&self) -> Result<usize> {
+        Ok(self.snapshot()?.len())
+    }
     /// Hash the same bytes returned by snapshot. A live guest can hash them in place.
     fn memory_hash(&self) -> Result<Hash> {
         Ok(wire::hash(&self.snapshot()?))
@@ -67,6 +71,9 @@ impl Guest for WasmGuest {
     }
     fn snapshot(&self) -> Result<Bytes> {
         Ok(self.reactor()?.snapshot().memory.into())
+    }
+    fn memory_size(&self) -> Result<usize> {
+        Ok(self.reactor()?.memory_size())
     }
     fn memory_hash(&self) -> Result<Hash> {
         Ok(self.reactor()?.memory_hash())
@@ -369,6 +376,14 @@ impl<G: Guest> Apply<G> {
                 data,
                 ..
             } => {
+                let guest_size = self
+                    .guest
+                    .as_ref()
+                    .ok_or_else(|| illegal("guest is not initialized"))?
+                    .memory_size()?;
+                if size != guest_size {
+                    return Err(illegal("RAM transfer size differs from guest memory size"));
+                }
                 if offset == 0
                     && self.staging.as_ref().is_some_and(|s| {
                         s.run != run || s.seq != seq || s.checkpoint_digest != checkpoint_digest
@@ -874,6 +889,10 @@ impl Reactor {
     /// Hash the entire current linear memory directly, without copying it.
     pub fn memory_hash(&self) -> [u8; 16] {
         xxh3_128(self.memory.data(&self.store)).to_be_bytes()
+    }
+
+    pub fn memory_size(&self) -> usize {
+        self.memory.data_size(&self.store)
     }
 
     pub fn snapshot(&self) -> Snapshot {

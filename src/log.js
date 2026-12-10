@@ -295,6 +295,7 @@ class SQLiteLog {
 
       const schema = db.prepare('SELECT name, type FROM sqlite_schema').all()
       if (schema.length === 0) {
+        db.exec('PRAGMA auto_vacuum = FULL')
         db.exec(`
           BEGIN IMMEDIATE;
           CREATE TABLE raft_log (

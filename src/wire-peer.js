@@ -2,7 +2,8 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { BinaryReader } from '@bufbuild/protobuf/wire'
 import { PeerSchema, GatePeerSchema } from './proto/peer_pb.js'
 import * as Err from './error.js'
-import { asBuffer, isRun, isRpcCid } from './util.js'
+import { asBuffer, FRAME_CHK_BYTES, isRun, isRpcCid } from './util.js'
+import { MAX_FRAME_BYTES } from './wire.js'
 
 const bodyCases = new Map(PeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
 const gateBodyCases = new Map(GatePeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
@@ -17,6 +18,12 @@ const REPAIR_NONCE_TYPES = new Set([
 
 function illegal(message) {
   throw new Err.ErrorWithCode(message, Err.RPC_ILLEGAL)
+}
+
+function checkPeerLength(length) {
+  if (length === 0 || length > MAX_FRAME_BYTES - FRAME_CHK_BYTES) {
+    throw new Err.ErrorWithCode('peer payload length is illegal', Err.FRAME_CORRUPT)
+  }
 }
 
 function nonce64ToBigInt(id) {
@@ -65,7 +72,9 @@ function encodePeer({ to, message }) {
     run: message.run == null ? undefined : nonce64ToBigInt(message.run),
     body: { case: bodyCase, value },
   })
-  return asBuffer(toBinary(PeerSchema, peer))
+  const payload = asBuffer(toBinary(PeerSchema, peer))
+  checkPeerLength(payload.length)
+  return payload
 }
 
 // Both Procs use the same generator, which writes field 1 (to) first.
@@ -91,6 +100,7 @@ function encodeGatePeer({ to, message }) {
     body: { case: bodyCase, value: message },
   })
   const encoded = toBinary(GatePeerSchema, peer)
+  checkPeerLength(encoded.length + 1)
   const payload = Buffer.allocUnsafe(encoded.length + 1)
   payload[0] = GATE_PEER_PREFIX
   payload.set(encoded, 1)
@@ -99,6 +109,7 @@ function encodeGatePeer({ to, message }) {
 
 function decodeGatePeer(payload) {
   if (!isGatePeer(payload)) illegal('invalid gate peer prefix')
+  checkPeerLength(payload.length)
   let peer
   try { peer = fromBinary(GatePeerSchema, payload.subarray(1), { readUnknownFields: false }) }
   catch (error) { throw Err.wrapError(error, Err.FRAME_CORRUPT, 'gate peer message decode ') }
@@ -120,6 +131,10 @@ function safeNumber(value) {
 }
 
 function decodePeer(payload) {
+  if (!Buffer.isBuffer(payload) && !(payload instanceof Uint8Array)) {
+    throw new Err.ErrorWithCode('peer payload length is illegal', Err.FRAME_CORRUPT)
+  }
+  checkPeerLength(payload.length)
   let peer
   try { peer = fromBinary(PeerSchema, payload, { readUnknownFields: false }) }
   catch (error) { throw Err.wrapError(error, Err.FRAME_CORRUPT, 'peer message decode ') }

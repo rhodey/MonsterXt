@@ -182,11 +182,24 @@ function validate(schema, value, label, code = Err.RPC_ILLEGAL) {
   throw new Err.ErrorWithCode(`${location} is ${problem}`, code)
 }
 
+function envPositiveInt(name, fallback) {
+  const value = process.env[name]
+  if (value === undefined) { return fallback }
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  return parsed
+}
+
 export {
   isCid, isRun, isRpcCid, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, peerSchema, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,
   HASH_BYTES, FRAME_CHK_BYTES, CMD_CHK_BYTES, asBuffer, hash, cmdHash, hashParts,
-  oneShot,
+  oneShot, envPositiveInt,
 }

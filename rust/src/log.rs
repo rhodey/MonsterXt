@@ -133,6 +133,7 @@ impl SqliteLog {
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
         let schema = crate::storage::schema(&db)?;
         if schema.is_empty() {
+            db.execute_batch("PRAGMA auto_vacuum = FULL")?;
             db.execute_batch(
                 "BEGIN IMMEDIATE;
                 CREATE TABLE raft_log (seq INTEGER PRIMARY KEY, term INTEGER NOT NULL, entry BLOB NOT NULL) STRICT;

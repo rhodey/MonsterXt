@@ -799,3 +799,33 @@ fn run_clock_stays_monotonic_across_leader_failover_and_candidate_gap() {
     let t_demoted = h.follower.now(true).unwrap().unwrap();
     assert!(t_demoted >= t_promoted + 4_900_000);
 }
+
+#[test]
+fn run_clock_enforces_max_sample_bytes_alongside_max_samples() {
+    let now = Rc::new(Cell::new(0u64));
+    let mono_now = now.clone();
+    let mut clock = RunClock::with_limits(
+        "a".into(),
+        vec!["a".into(), "b".into(), "c".into()],
+        10,
+        10,
+        Duration::from_millis(100),
+        Rc::new(move || mono_now.get()),
+    )
+    .unwrap();
+    clock
+        .on_status(&status(State::Leader, Some("a"), Some(RUN1)))
+        .unwrap();
+    now.set(100);
+    assert!(clock.sample(Bytes::from(vec![1; 4]), true).unwrap().2.is_none());
+    now.set(200);
+    assert!(clock.sample(Bytes::from(vec![2; 4]), true).unwrap().2.is_none());
+    now.set(300);
+    assert!(clock.sample(Bytes::from(vec![3; 5]), true).unwrap().2.is_some());
+    now.set(400);
+    let warn = clock.sample(Bytes::from(vec![4; 11]), true).unwrap().2.unwrap();
+    assert!(warn.message.contains("maximum sample bytes"));
+    let (_, drained) = clock.samples(true).unwrap().unwrap();
+    let lengths: Vec<usize> = drained.into_iter().map(|(_, _, b)| b.len()).collect();
+    assert_eq!(lengths, vec![4, 5]);
+}

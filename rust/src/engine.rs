@@ -309,6 +309,8 @@ pub struct Engine {
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<String>,
     pub(crate) fatal_error: Option<Error>,
+    pub(crate) max_commands: usize,
+    pub(crate) max_requests: usize,
     pub(crate) repair: RepairState,
 }
 
@@ -321,6 +323,8 @@ impl Engine {
         store: &ProtocolStore,
     ) -> Result<Self> {
         opts.validate()?;
+        let max_commands = protocol::env_positive_usize("XT_MAX_COMMANDS", 1024)?;
+        let max_requests = protocol::env_positive_usize("XT_MAX_REQUESTS", 1024)?;
         opts.keep = opts.keep.filter(|keep| keep.target != 0);
 
         let (nodes, quorum) = protocol::membership(&id, nodes, opts.quorum)?;
@@ -378,6 +382,8 @@ impl Engine {
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,
+            max_commands,
+            max_requests,
             repair: RepairState::default(),
         })
     }

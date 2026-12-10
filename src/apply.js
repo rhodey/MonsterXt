@@ -25,6 +25,12 @@ function createReactor(module) {
     snapshot() {
       return Buffer.from(new Uint8Array(guest.memory.buffer))
     },
+    memorySize() {
+      return guest.memory.buffer.byteLength
+    },
+    memoryHash() {
+      return util.hash(Buffer.from(guest.memory.buffer))
+    },
     swap(image) {
       const ram = new Uint8Array(guest.memory.buffer)
       if (ram.length !== image.length) { throw new RangeError('snapshot length differs from guest memory size') }
@@ -137,7 +143,9 @@ class MonsterApply extends EventEmitter {
       }
       outcomes.push([0, value])
     }
-    const ramHash = util.hash(this.guest.snapshot())
+    const ramHash = typeof this.guest.memoryHash === 'function'
+      ? this.guest.memoryHash()
+      : util.hash(this.guest.snapshot())
     const receipt = {
       seq: message.seq,
       entry_hash: message.entryHash,
@@ -173,6 +181,12 @@ class MonsterApply extends EventEmitter {
       if (this._snapshot?.run === run && this._snapshot.seq === seq) { this._snapshot = null }
       this._ack(message)
     } else if (message.type === 'repair_ram_stage') {
+      const guestSize = typeof this.guest.memorySize === 'function'
+        ? this.guest.memorySize()
+        : this.guest.snapshot().length
+      if (message.size !== guestSize) {
+        throw illegal('RAM transfer size differs from guest memory size')
+      }
       if (this._staging === null || (message.offset === 0 && (this._staging.run !== run || this._staging.seq !== seq))) {
         this._staging = { run, seq, checkpointDigest: message.checkpointDigest,
           image: Buffer.alloc(message.size), offset: 0 }
@@ -195,7 +209,9 @@ class MonsterApply extends EventEmitter {
         throw illegal('RAM installation requires its complete staged image')
       }
       this.guest.swap(staging.image)
-      const ramHash = util.hash(this.guest.snapshot())
+      const ramHash = typeof this.guest.memoryHash === 'function'
+        ? this.guest.memoryHash()
+        : util.hash(this.guest.snapshot())
       if (!utilm.digestCheckpoint(run, seq, this.moduleHash, ramHash).equals(message.checkpointDigest)) {
         throw new Err.ErrorWithCode('installed checkpoint digest differs', Err.MONSTER_CORRUPT)
       }
@@ -238,7 +254,9 @@ class MonsterApply extends EventEmitter {
         if (this.guest !== null) { throw illegal('Apply is already open') }
         this.guest = this._createGuest()
         this.guest.init()
-        const ramHash = util.hash(this.guest.snapshot())
+        const ramHash = typeof this.guest.memoryHash === 'function'
+          ? this.guest.memoryHash()
+          : util.hash(this.guest.snapshot())
         this._ready = true
         this._ack(message, { moduleHash: this.moduleHash, ramHash })
         return

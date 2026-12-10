@@ -92,15 +92,18 @@ function makeClockHarness({
 }
 
 test('clock option validation and zero-pair disabling', t => {
-  t.deepEqual(normalizeClockOptions({}), { maxSamples: 1_024, clockSyncInterval: 500, enabled: true })
+  t.deepEqual(normalizeClockOptions({}), { maxSamples: 1_024, maxSampleBytes: 16 * 1024 * 1024, clockSyncInterval: 500, enabled: true })
   t.deepEqual(normalizeClockOptions({ maxSamples: 0, clockSyncInterval: 0 }),
-    { maxSamples: 0, clockSyncInterval: 0, enabled: false })
+    { maxSamples: 0, maxSampleBytes: 0, clockSyncInterval: 0, enabled: false })
 
   for (const opts of [
     { maxSamples: 0 },
     { clockSyncInterval: 0 },
     { maxSamples: 0, clockSyncInterval: 10 },
     { maxSamples: 10, clockSyncInterval: 0 },
+    { maxSamples: 10, maxSampleBytes: 0, clockSyncInterval: 500 },
+    { maxSamples: 0, maxSampleBytes: 10, clockSyncInterval: 0 },
+    { maxSamples: 10, maxSampleBytes: -1, clockSyncInterval: 500 },
     { maxSamples: -1, clockSyncInterval: 500 },
     { maxSamples: 10, clockSyncInterval: -5 },
     { maxSamples: 1.5, clockSyncInterval: 500 },
@@ -463,5 +466,35 @@ test('clock event fires once per run with ready now(), works with awaitEvent, an
   } finally {
     await c2.close()
   }
+  t.end()
+})
+
+test('RunClock enforces maxSampleBytes alongside maxSamples', t => {
+  const warnings = []
+  let nowNs = 0n
+  const clock = new RunClock({
+    id: 'a',
+    nodes: ['a', 'b', 'c'],
+    maxSamples: 10,
+    maxSampleBytes: 10,
+    clockSyncInterval: 500,
+    send: () => {},
+    warn: (err) => warnings.push(err),
+    mono: () => nowNs,
+  })
+  clock.onStatus({ state: 'leader', leader: 'a', run: '1'.repeat(16), term: 1n, seq: 0n, commitSeq: 0n, followers: [] })
+  nowNs += 100n
+  clock.sample(Buffer.alloc(4, 1))
+  nowNs += 100n
+  clock.sample(Buffer.alloc(4, 2))
+  t.equal(warnings.length, 0, '8 bytes fits within 10-byte cap')
+  nowNs += 100n
+  clock.sample(Buffer.alloc(5, 3))
+  t.equal(warnings.length, 1, 'evicts oldest sample to respect maxSampleBytes')
+  nowNs += 100n
+  clock.sample(Buffer.alloc(11, 4))
+  t.equal(warnings.length, 2, 'oversized single sample warns and is dropped')
+  const [, drained] = clock.samples()
+  t.deepEqual(drained.map(([, , data]) => data.length), [4, 5], 'only samples fitting within maxSampleBytes remain')
   t.end()
 })

@@ -531,3 +531,22 @@ fn execution_error_reply_is_attempted_before_fatal_listeners() {
         assert_eq!(&*events.borrow(), &["reply", "fatal"]);
     });
 }
+
+#[test]
+fn repair_ram_stage_rejects_mismatched_size_before_allocating() {
+    let mut apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    let err = apply
+        .repair(Repair::RepairRamStage {
+            cid: CID.into(),
+            run: RUN.into(),
+            seq: 1,
+            checkpoint_digest: [1; 16].into(),
+            size: 1024 * 1024 * 1024,
+            offset: 0,
+            data: Bytes::from_static(b"x"),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterIllegal));
+}

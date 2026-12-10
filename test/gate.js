@@ -1188,3 +1188,40 @@ test('Gate protocol errors and encoded application errors remain nonfatal', asyn
   } finally { await h.gate.close() }
   t.end()
 })
+
+test('Gate enforces XT_MAILBOX_CAPACITY and XT_MAX_WAITERS overrides', async (t) => {
+  const prevCap = process.env.XT_MAILBOX_CAPACITY
+  const prevWait = process.env.XT_MAX_WAITERS
+  process.env.XT_MAILBOX_CAPACITY = '2'
+  process.env.XT_MAX_WAITERS = '2'
+  let h
+  try {
+    h = harness({
+      local({ message }) {
+        return message.type === 'append'
+      },
+    })
+    t.equal(h.gate.mailboxCapacity, 2, 'XT_MAILBOX_CAPACITY overrides default')
+    t.equal(h.gate.maxWaiters, 2, 'XT_MAX_WAITERS overrides default')
+    await h.gate.open()
+    const first = h.gate.append(Buffer.from('a'))
+    first.catch(() => {})
+    await immediate()
+    const second = h.gate.append(Buffer.from('b'))
+    second.catch(() => {})
+    await assert.rejects(h.gate.append(Buffer.from('c')), { code: Err.SEND_ERROR })
+    await assert.rejects(h.gate.drainCmd(), { code: Err.SEND_ERROR })
+    t.equal(h.gate._drainWork, null, 'capacity-rejected drainCmd is not cached')
+    t.ok(h.gate.isOpen, 'command capacity rejection does not stop Gate')
+    const w1 = h.gate.awaitEvent('change', () => false)
+    const w2 = h.gate.awaitEvent('change', () => false)
+    w1.catch(() => {}); w2.catch(() => {})
+    await assert.rejects(h.gate.awaitEvent('change', () => false), { code: Err.SEND_ERROR })
+    t.ok(h.gate.isOpen, 'waiter capacity rejection does not stop Gate')
+  } finally {
+    if (prevCap === undefined) { delete process.env.XT_MAILBOX_CAPACITY } else { process.env.XT_MAILBOX_CAPACITY = prevCap }
+    if (prevWait === undefined) { delete process.env.XT_MAX_WAITERS } else { process.env.XT_MAX_WAITERS = prevWait }
+    if (h) { await h.gate.close() }
+  }
+  t.end()
+})

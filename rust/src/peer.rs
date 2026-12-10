@@ -61,7 +61,9 @@ pub fn encode_gate_peer(envelope: &GateEnvelope) -> Result<Bytes> {
         run: parse_nonce64(&envelope.run)?,
         body: Some(body),
     };
-    let mut buf = BytesMut::with_capacity(1 + message.encoded_len());
+    let len = 1 + message.encoded_len();
+    check_len(len)?;
+    let mut buf = BytesMut::with_capacity(len);
     buf.put_u8(GATE_PEER_PREFIX);
     message
         .encode(&mut buf)
@@ -73,6 +75,7 @@ pub fn decode_gate_peer(payload: &[u8]) -> Result<GateEnvelope> {
     if !is_gate_peer(payload) {
         return Err(illegal("gate peer prefix"));
     }
+    check_len(payload.len())?;
     let peer = proto::GatePeer::decode(&payload[1..])
         .map_err(|e| Error::new(Code::FrameCorrupt, format!("gate peer message decode {e}")))?;
     if peer.to.is_empty() || peer.from.is_empty() {

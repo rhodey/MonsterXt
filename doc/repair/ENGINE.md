@@ -122,6 +122,7 @@ Retires the attempt, releases donation state, and resumes replication after inst
 ### findings
 
 - **Accepted:** resumed replication can immediately require another repair if retention has expired. See [MonsterEngine.prune](../MONSTER.md#prune).
+- **Accepted:** `repairRetired` is append-only for the lifetime of the Proc and never evicts older `repairNonce` entries.
 
 ## `receiveRepairRamReadResult`
 
@@ -137,4 +138,4 @@ Handles repair admission, voting, transfer, one-way cancellation, and installed 
 
 ### findings
 
-no findings
+- **Accepted:** concurrent per-session `ramReads` tracking entries are not independently capped beyond the active repair session lifetime.

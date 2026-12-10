@@ -273,3 +273,21 @@ test('Apply rejects wrong local senders and corrupt frames using Ft diagnostics'
   await f.apply.close()
   t.end()
 })
+
+test('Apply rejects repair_ram_stage whose size differs from guest memory before allocating', async t => {
+  const f = await fixture()
+  const reply = await f.request({
+    type: 'repair_ram_stage',
+    run: 'a'.repeat(16),
+    seq: 1n,
+    checkpointDigest: Buffer.alloc(16, 1),
+    size: 1024 * 1024 * 1024,
+    offset: 0,
+    data: Buffer.from('x'),
+  })
+  t.equal(reply.type, 'err')
+  t.equal(reply.code, Err.MONSTER_ILLEGAL)
+  t.equal(f.apply._staging, null, 'no staging buffer allocated for mismatched guest size')
+  await f.apply.close()
+  t.end()
+})

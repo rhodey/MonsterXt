@@ -123,3 +123,4 @@ Opens a fresh or restored private DB1 with exclusive locking.
 
 - **Accepted:** closing the connection loses this DB1; persistence across local restarts is outside Xt's design.
 - **Accepted helper behavior:** an empty schema initializes as a fresh log.
+- **Deferred:** fresh `:memory:` DB1 enables `PRAGMA auto_vacuum = FULL` to reclaim freed pages on commit, while full manual `VACUUM` for internal B-tree fragmentation is deferred.
