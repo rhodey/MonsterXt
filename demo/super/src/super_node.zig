@@ -256,6 +256,30 @@ const SuperNode = struct {
         self.child_buf.clear();
     }
 
+    /// Log an unexpected SuperLink error and restart the child cleanly so a node can
+    /// never sit wedged with a severed local socket.
+    fn abortChildLink(self: *SuperNode, reason: []const u8, now: u64) void {
+        self.dropChildSocket();
+        if (self.child_pid) |pid| {
+            // If the child already exited normally/intentionally, reap it quietly instead of logging a link error.
+            if (sys.reapNonBlock(pid)) {
+                self.child_pid = null;
+                self.frozen = null;
+                self.workers.clear();
+                if (self.node_enabled and self.next_spawn_ms <= now) {
+                    self.next_spawn_ms = now + 75;
+                }
+                return;
+            }
+            if (self.node_enabled) {
+                std.debug.print("[super-{s}-{s}] SuperLink dropped ({s}) — restarting node\n", .{
+                    self.tagPrefix(), self.cfg.id, reason,
+                });
+                self.killChildNow(100, now);
+            }
+        }
+    }
+
     fn thawFrozen(self: *SuperNode) void {
         if (self.frozen) |fr| {
             sys.killPid(fr.pid, .CONT);
@@ -281,7 +305,7 @@ const SuperNode = struct {
         const fd = self.child_fd orelse return;
         self.child_buf.pushSuperFrame(self.alloc, wire.TAG_PEER_RECV, frame) catch return;
         if (!self.child_buf.flushToFd(fd)) {
-            self.dropChildSocket();
+            self.abortChildLink("peer_write_err", sys.nowMs());
         }
     }
 
@@ -547,7 +571,7 @@ const SuperNode = struct {
 
         self.child_buf.pushSuperFrame(self.alloc, wire.TAG_POLL_RES, self.reply_scratch.items) catch return;
         if (!self.child_buf.flushToFd(fd)) {
-            self.dropChildSocket();
+            self.abortChildLink("poll_write_err", sys.nowMs());
         }
     }
 
@@ -816,13 +840,13 @@ const SuperNode = struct {
             // 8. Service child local TCP socket (SuperLink).
             if (self.child_fd) |fd| {
                 if (!self.child_buf.flushToFd(fd)) {
-                    self.dropChildSocket();
+                    self.abortChildLink("write_err", after);
                 } else if (!self.child_buf.readFromFd(self.alloc, fd)) {
-                    self.dropChildSocket();
+                    self.abortChildLink("read_eof", after);
                 } else {
                     while (true) {
-                        const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch {
-                            self.dropChildSocket();
+                        const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch |err| {
+                            self.abortChildLink(@errorName(err), after);
                             break;
                         };
                         if (!got) break;

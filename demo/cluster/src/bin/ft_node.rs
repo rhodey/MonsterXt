@@ -81,6 +81,8 @@ fn proc_options() -> ProcOptions {
         opts.protocol.append_timeout = 1_000;
         opts.local_timeout = Duration::from_secs(1);
     }
+    opts.protocol.repair.pages = 64;
+    opts.protocol.repair.timeout = 30_000;
     opts
 }
 
@@ -854,7 +856,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     }
     std::fs::create_dir_all(&data_dir)?;
 
-    let (cluster_mode, sink, super_link_opt, super_tasks, udp_rx_opt) =
+    let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
         if let Some(ref addr) = super_addr {
             let (link, tasks) = SuperLink::connect(addr).await?;
             (
@@ -994,9 +996,19 @@ async fn run_parent(args: &[String]) -> Result<()> {
     });
 
     let mut sigterm = signal(SignalKind::terminate())?;
+    let super_closed = async {
+        if let Some(tasks) = super_tasks.as_mut() {
+            tasks.wait_disconnected().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
+        _ = super_closed => {
+            eprintln!("[ft-{id}] SuperLink disconnected — shutting down cleanly");
+        }
     }
 
     if let Some(t) = udp_task {

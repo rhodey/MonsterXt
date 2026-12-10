@@ -10,7 +10,7 @@ pub const TAG_POLL_RES: u8 = 0x04; // payload: JSON (PollXtReply or PollFtReply)
 pub const TAG_OUT_SEND: u8 = 0x05; // payload: JSON forwarded to --out-addr over UDP
 pub const TAG_WORKER_PIDS: u8 = 0x06; // payload: JSON (WorkerPids)
 
-pub const MAX_FRAME_BYTES: usize = 512 * 1024; // 512 KiB (room for SQLite page snapshots)
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (matches superlink.rs; room for multi-hour SQLite DB1/DB2 repair snapshots)
 
 /// UART links use COBS (Consistent Overhead Byte Stuffing) with 0x00 as the
 /// sole packet delimiter. No extra CRC32 is added because MonsterXt and MonsterFt

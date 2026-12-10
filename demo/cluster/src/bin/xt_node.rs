@@ -764,7 +764,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         return Err(error("valid --id (1|2|3) and --wasm <path> are required"));
     }
 
-    let (cluster_mode, sink, super_link_opt, super_tasks, udp_rx_opt) =
+    let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
         if let Some(ref addr) = super_addr {
             let (link, tasks) = SuperLink::connect(addr).await?;
             (
@@ -1160,9 +1160,19 @@ async fn run_parent(args: &[String]) -> Result<()> {
     });
 
     let mut sigterm = signal(SignalKind::terminate())?;
+    let super_closed = async {
+        if let Some(tasks) = super_tasks.as_mut() {
+            tasks.wait_disconnected().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
+        _ = super_closed => {
+            eprintln!("[{id}] SuperLink disconnected — shutting down cleanly");
+        }
     }
 
     if let Some(t) = udp_rx_task {

@@ -38,6 +38,13 @@ pub struct SuperLinkTasks {
 }
 
 impl SuperLinkTasks {
+    pub async fn wait_disconnected(&mut self) {
+        tokio::select! {
+            _ = &mut self.reader => {}
+            _ = &mut self.writer => {}
+        }
+    }
+
     pub fn abort(self) {
         self.reader.abort();
         self.writer.abort();
