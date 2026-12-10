@@ -126,6 +126,13 @@ class MonsterApply extends EventEmitter {
     } catch (err) { this._fatal(Err.wrapError(err, Err.SEND_ERROR, 'Apply send ')) }
   }
 
+  _sendBestEffort(message) {
+    try {
+      const work = this._localSend('gate', wire.encodeFrame(message))
+      Promise.resolve(work).catch(noop)
+    } catch {}
+  }
+
   _ack(message, extra = {}) {
     const reply = { type: 'ack', cid: message.cid }
     if (message.tickCount !== undefined) { reply.tickCount = message.tickCount }
@@ -161,7 +168,8 @@ class MonsterApply extends EventEmitter {
     }
     const { run, seq } = message
     if (message.type === 'repair_ram_pin') {
-      if (this._run !== run) { throw illegal('RAM checkpoint run differs') }
+      if (this._run !== null && this._run !== run) { throw illegal('RAM checkpoint run differs') }
+      this._run = run
       if (this._snapshot?.run !== run || this._snapshot.seq !== seq) {
         if (seq < this._seq) { throw illegal('RAM checkpoint is outside current execution') }
         const image = this.guest.snapshot()
@@ -187,12 +195,13 @@ class MonsterApply extends EventEmitter {
       if (message.size !== guestSize) {
         throw illegal('RAM transfer size differs from guest memory size')
       }
-      if (this._staging === null || (message.offset === 0 && (this._staging.run !== run || this._staging.seq !== seq))) {
+      if (this._staging === null || message.offset === 0) {
         this._staging = { run, seq, checkpointDigest: message.checkpointDigest,
           image: Buffer.alloc(message.size), offset: 0 }
       }
       const staging = this._staging
       if (staging.run !== run || staging.seq !== seq || staging.image.length !== message.size ||
+          !staging.checkpointDigest.equals(message.checkpointDigest) ||
           staging.offset !== message.offset || message.data.length > staging.image.length - staging.offset) {
         throw illegal('RAM transfer does not continue the staged image')
       }
@@ -292,7 +301,7 @@ class MonsterApply extends EventEmitter {
         const reply = { type: 'err', cid: message.cid, ...wire.errorToWire(err, false) }
         if (message.tickCount !== undefined) { reply.tickCount = message.tickCount }
         if (message.seq !== undefined) { reply.seq = message.seq }
-        this._send(reply)
+        this._sendBestEffort(reply)
       }
       this._fatal(err)
     }

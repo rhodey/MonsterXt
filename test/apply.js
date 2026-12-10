@@ -291,3 +291,50 @@ test('Apply rejects repair_ram_stage whose size differs from guest memory before
   await f.apply.close()
   t.end()
 })
+
+test('Apply allows fresh repair_ram_pin before first execute, offset-0 stage retry, and rejects digest mismatch on continuation', async t => {
+  // Fresh pin before any execute binds _run instead of crashing with RAM checkpoint run differs.
+  const donor = await fixture()
+  try {
+    const pin = await donor.request({ type: 'repair_ram_pin', run, seq: 2n })
+    t.equal(pin.type, 'ack', 'fresh Apply accepts repair_ram_pin before first execute')
+    t.equal(donor.apply._run, run, 'repair_ram_pin binds run')
+    const wrongRun = await donor.request({ type: 'repair_ram_pin', run: 'b'.repeat(16), seq: 3n })
+    t.equal(wrongRun.type, 'err')
+    t.equal(wrongRun.code, Err.MONSTER_ILLEGAL)
+  } finally { await donor.apply.close() }
+
+  // Stage retry from offset 0 for same (run, seq, digest) resets cleanly; mismatched continuation digest is rejected.
+  const target = await fixture()
+  try {
+    const digestA = utilm.digestCheckpoint(run, 3n, moduleHash, util.hash(Buffer.alloc(8)))
+    const digestB = Buffer.alloc(16, 0xee)
+    const first = await target.request({
+      type: 'repair_ram_stage', run, seq: 3n, checkpointDigest: digestA, size: 8, offset: 0, data: Buffer.alloc(4, 1),
+    })
+    t.equal(first.type, 'ack')
+    const retry = await target.request({
+      type: 'repair_ram_stage', run, seq: 3n, checkpointDigest: digestA, size: 8, offset: 0, data: Buffer.alloc(4, 2),
+    })
+    t.equal(retry.type, 'ack', 'retrying stage from offset 0 resets cleanly')
+    const badCont = await target.request({
+      type: 'repair_ram_stage', run, seq: 3n, checkpointDigest: digestB, size: 8, offset: 4, data: Buffer.alloc(4, 3),
+    })
+    t.equal(badCont.type, 'err', 'continuation chunk with different checkpointDigest is rejected')
+    t.equal(badCont.code, Err.MONSTER_ILLEGAL)
+  } finally { await target.apply.close() }
+
+  // Synchronous localSend error on err reply does not mask primary fatal error.
+  const trap = await fixture()
+  try {
+    trap.apply.guest.step = () => { throw new Error('guest trap boom') }
+    trap.apply._localSend = () => { throw new Error('sync send boom') }
+    await trap.apply.onReceive(wire.encodeFrame({
+      type: 'execute', cid: rpcId('trap'), run, tickCount: 1n, seq: 1n,
+      entryHash: Buffer.alloc(16, 1), items: [Buffer.from([1])],
+    }), 'gate')
+    t.equal(trap.apply._fatalError?.code, Err.APPLY_ERROR, 'primary trap error is preserved over sync send failure')
+    t.match(trap.apply._fatalError?.message, /guest trap boom/)
+  } finally { await trap.apply.close() }
+  t.end()
+})

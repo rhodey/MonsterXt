@@ -330,9 +330,10 @@ impl<G: Guest> Apply<G> {
         let mut reply = LocalReply::ack(request.cid());
         match request {
             RepairApplyRequest::RepairRamPin { run, seq, .. } => {
-                if self.run.as_ref() != Some(&run) {
+                if self.run.as_ref().is_some_and(|r| r != &run) {
                     return Err(illegal("RAM checkpoint run differs"));
                 }
+                self.run = Some(run.clone());
                 let mut snapshot = self.snapshot.borrow_mut();
                 if !snapshot
                     .as_ref()
@@ -384,11 +385,7 @@ impl<G: Guest> Apply<G> {
                 if size != guest_size {
                     return Err(illegal("RAM transfer size differs from guest memory size"));
                 }
-                if offset == 0
-                    && self.staging.as_ref().is_some_and(|s| {
-                        s.run != run || s.seq != seq || s.checkpoint_digest != checkpoint_digest
-                    })
-                {
+                if offset == 0 {
                     self.staging = None;
                 }
                 let staging = self.staging.get_or_insert_with(|| Staging {
@@ -400,6 +397,7 @@ impl<G: Guest> Apply<G> {
                 });
                 if staging.run != run
                     || staging.seq != seq
+                    || staging.checkpoint_digest != checkpoint_digest
                     || staging.image.len() != size
                     || staging.offset != offset
                     || data.len() > size - staging.offset
@@ -494,18 +492,29 @@ impl<G: Guest> Apply<G> {
     ) -> Result<()> {
         let owner_stop = self.stop.clone();
         loop {
-            let incoming =
-                tokio::select! { message=received.recv()=>message,_=owner_stop.stopped()=>None };
+            if self.is_stopped() {
+                break;
+            }
+            let incoming = tokio::select! {
+                biased;
+                _ = owner_stop.stopped() => None,
+                message = received.recv() => message,
+            };
             let Some(incoming) = incoming else { break };
             if incoming.from != "gate" {
                 let warning = Error::new(
                     Code::RpcIllegal,
                     format!("Apply sender {} is illegal, expected gate", incoming.from),
                 );
-                let mut failure = None;
-                emit_warning(&self.stop, &self.diagnostics, &mut failure, &warning);
-                if let Some(error) = failure {
-                    let _ = self.fail::<()>(error);
+                emit_warning(
+                    &self.stop,
+                    &self.diagnostics,
+                    &mut self.fatal_error,
+                    &warning,
+                );
+                if self.is_stopped() {
+                    let _ = self.close();
+                    break;
                 }
                 continue;
             }
@@ -615,7 +624,7 @@ impl<G: Guest> Apply<G> {
                         }
                     };
                     if let Some(error) = control_failure {
-                        self.fatal_error = Some(error);
+                        self.fatal_error.get_or_insert(error);
                     }
                     match result {
                         Ok(completion) if !self.is_stopped() => {
@@ -625,7 +634,7 @@ impl<G: Guest> Apply<G> {
                                 let _ = self.fail::<()>(error);
                             }
                         }
-                        Err(error) if closes.is_empty() => {
+                        Err(error) if !self.is_stopped() => {
                             let _ = send_reply(
                                 &mut send,
                                 error_reply(cid, Some(tick_count), error.clone()),
