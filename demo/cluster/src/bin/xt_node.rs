@@ -416,7 +416,11 @@ async fn setup_attempt(
     cluster: ClusterMode,
     active_ipc_dir: Rc<RefCell<Option<PathBuf>>>,
 ) -> Result<Setup> {
-    let directory = tempfile::Builder::new().prefix("mxt-demo-").tempdir_in("/tmp")?;
+    if let Some(prev) = active_ipc_dir.borrow_mut().take() {
+        let _ = std::fs::remove_dir_all(&prev);
+    }
+    let prefix = format!("mxt-demo-{id}-");
+    let directory = tempfile::Builder::new().prefix(&prefix).tempdir_in("/tmp")?;
     *active_ipc_dir.borrow_mut() = Some(directory.path().to_path_buf());
 
     let mut entropy = [0u8; 8];

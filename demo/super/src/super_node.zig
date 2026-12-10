@@ -166,8 +166,27 @@ const SuperNode = struct {
         };
     }
 
+    /// Sweep stale per-node iceoryx2 IPC tempdirs after the prior child has exited & been reaped.
+    fn cleanupNodeIpcDirs(self: *SuperNode) void {
+        var pfx_buf: [32]u8 = undefined;
+        const tag: []const u8 = switch (self.cfg.kind) {
+            .xt => "mxt-demo-",
+            .ft => "mft-demo-",
+        };
+        const pfx = std.fmt.bufPrint(&pfx_buf, "{s}{s}-", .{ tag, self.cfg.id }) catch return;
+        var tmp = std.Io.Dir.openDirAbsolute(self.io, "/tmp", .{ .iterate = true }) catch return;
+        defer tmp.close(self.io);
+        var it = tmp.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (std.mem.startsWith(u8, entry.name, pfx)) {
+                tmp.deleteTree(self.io, entry.name) catch {};
+            }
+        }
+    }
+
     fn spawnChild(self: *SuperNode) !void {
         if (self.child_pid != null) return;
+        self.cleanupNodeIpcDirs();
 
         var super_addr_buf: [64]u8 = undefined;
         const super_addr = try std.fmt.bufPrint(&super_addr_buf, "127.0.0.1:{d}", .{self.cfg.local_port});

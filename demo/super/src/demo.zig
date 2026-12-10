@@ -630,6 +630,20 @@ fn spawnFlightBridge(
     return child.id orelse return error.SpawnNoPid;
 }
 
+fn cleanupDemoTmpDirs(io: std.Io) void {
+    var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
+    defer tmp.close(io);
+    var it = tmp.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "mxt-gcs-") or
+            std.mem.startsWith(u8, entry.name, "mft-demo-") or
+            std.mem.startsWith(u8, entry.name, "mxt-demo-"))
+        {
+            tmp.deleteTree(io, entry.name) catch {};
+        }
+    }
+}
+
 fn stopAll(pids: []sys.pid_t) void {
     for (pids) |pid| {
         if (pid > 0) sys.killPid(pid, .TERM);
@@ -764,10 +778,15 @@ pub fn main(init: std.process.Init) !void {
     defer sys.closeFd(ft_udp);
     const bridge_ctrl_addr = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_CTRL_PORT };
 
+    // Remove stale SQLite/IPC temp dirs from earlier runs before spawning nodes,
+    // and clean up our own temp dirs after stopping all children on exit.
+    cleanupDemoTmpDirs(io);
+
     var spawned: std.ArrayList(sys.pid_t) = .empty;
     defer {
         stopAll(spawned.items);
         spawned.deinit(alloc);
+        cleanupDemoTmpDirs(io);
     }
 
     // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).

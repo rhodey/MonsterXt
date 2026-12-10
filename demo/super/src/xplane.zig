@@ -81,7 +81,7 @@ pub const SIM_DATAREFS = [_][]const u8{
     "sim/cockpit2/controls/yoke_pitch_ratio", // 11: pitch yoke (-1..1)
     "sim/cockpit2/controls/yoke_heading_ratio", // 12: rudder (-1..1)
     "sim/cockpit2/engine/actuators/throttle_ratio_all", // 13: throttle (0..1)
-    "sim/time/total_flight_time_sec", // 14: simulation flight time (seconds, slows with FPS)
+    "sim/time/sim_speed_actual_ogl", // 14: actual sim-time/wall-time ratio (accounts for FPS < 19 dilation)
     "sim/flightmodel/position/latitude", // 15: latitude (deg, + North)
     "sim/flightmodel/position/longitude", // 16: longitude (deg, + East)
 };
@@ -117,12 +117,13 @@ pub const FlightState = struct {
     yoke_pitch: f32 = 0,
     yoke_yaw: f32 = 0,
     throttle: f32 = 0,
-    flight_time_s: f32 = 0,
+    sim_speed_actual: f32 = 1.0,
     lat_deg: f32 = 0,
     lon_deg: f32 = 0,
     zulu_time_sec: ?f32 = null,
     fuel_kg: [FUEL_TANK_COUNT]f32 = @splat(0),
     seen_mask: u32 = 0,
+    attitude_updates: u64 = 0,
 
     pub fn altFt(self: FlightState) f32 {
         return self.alt_m * 3.28084;
@@ -146,7 +147,10 @@ pub const FlightState = struct {
         const u: u5 = @intCast(index);
         self.seen_mask |= (@as(u32, 1) << u);
         switch (index) {
-            0 => self.roll_deg = value,
+            0 => {
+                self.roll_deg = value;
+                self.attitude_updates += 1;
+            },
             1 => self.pitch_deg = value,
             2 => self.heading_deg = value,
             3 => self.roll_rate_dps = value,
@@ -160,7 +164,7 @@ pub const FlightState = struct {
             11 => self.yoke_pitch = value,
             12 => self.yoke_yaw = value,
             13 => self.throttle = value,
-            14 => self.flight_time_s = value,
+            14 => self.sim_speed_actual = value,
             15 => self.lat_deg = value,
             16 => self.lon_deg = value,
             else => {},
