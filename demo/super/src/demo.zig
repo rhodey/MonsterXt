@@ -114,7 +114,8 @@ fn modeName(mode: u32) []const u8 {
 
 fn dirSuffix(mode: u32, dir: f32) []const u8 {
     return switch (mode) {
-        MODE_AILERON_ROLL, MODE_BARREL_ROLL, MODE_HIGH_G_TURN => if (dir < 0.0) " LEFT" else " RIGHT",
+        MODE_AILERON_ROLL, MODE_BARREL_ROLL => if (dir < 0.0) " LEFT" else " RIGHT",
+        MODE_HIGH_G_TURN => if (dir < 0.0) " LEFT HARD" else " RIGHT HARD",
         else => "",
     };
 }

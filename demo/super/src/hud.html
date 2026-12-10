@@ -474,6 +474,22 @@
     letter-spacing: 0.05em;
   }
 
+  .tmr-bar {
+    padding: 8px 10px;
+    background: var(--scrim);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+    text-align: center;
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    color: var(--text);
+    text-shadow: var(--shadow);
+  }
+
   /* 3-State Status Dot (Strictly Accent Only) */
   .dot {
     width: 10px;
@@ -647,6 +663,8 @@
         <span id="xt-out">OUT 0/3</span>
       </div>
     </div>
+
+    <div class="tmr-bar">TRIPLE MODULAR REDUNDANCY</div>
   </div>
 
   <!-- BOTTOM-RIGHT: CLI Logs -->
@@ -730,7 +748,7 @@
       mode === 'ROLL' ? 'AILERON ROLL' :
       mode === 'BARREL' ? 'BARREL ROLL' :
       mode === 'LOOP' ? 'VERTICAL LOOP' :
-      mode === 'TURN' ? 'HIGH-G TURN' : mode;
+      mode === 'TURN' ? 'TURN' : mode;
     return dir ? base + ' ' + dir : base;
   }
 
