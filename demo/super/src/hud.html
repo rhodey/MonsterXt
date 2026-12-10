@@ -729,7 +729,8 @@
     const base =
       mode === 'ROLL' ? 'AILERON ROLL' :
       mode === 'BARREL' ? 'BARREL ROLL' :
-      mode === 'LOOP' ? 'VERTICAL LOOP' : mode;
+      mode === 'LOOP' ? 'VERTICAL LOOP' :
+      mode === 'TURN' ? 'HIGH-G TURN' : mode;
     return dir ? base + ' ' + dir : base;
   }
 

@@ -10,11 +10,20 @@ const MODE_ORBIT: u32 = 0;
 const MODE_AILERON_ROLL: u32 = 1;
 const MODE_BARREL_ROLL: u32 = 2;
 const MODE_LOOP: u32 = 3;
+const MODE_HIGH_G_TURN: u32 = 4;
 
 const PHASE_IDLE: u32 = 0;
 
 const NODE_IDS = [_][]const u8{ "1", "2", "3" };
-const SHOW_SEQUENCE = [_]u32{ MODE_AILERON_ROLL, MODE_BARREL_ROLL, MODE_LOOP };
+const SHOW_SEQUENCE = [_]u32{ MODE_AILERON_ROLL, MODE_BARREL_ROLL, MODE_LOOP, MODE_HIGH_G_TURN };
+
+// SF Bay soft geofence center (Treasure Island / Berkeley — matches step.c).
+const SF_HOME_LAT_DEG: f32 = 37.82;
+const SF_HOME_LON_DEG: f32 = -122.34;
+const SF_HOME_COS_LAT: f32 = 0.7899;
+const SF_RIM_NM: f32 = 10.5;
+const SF_WEST_RIM_LON: f32 = -122.54;
+const SF_MAX_VALID_NM: f32 = 100.0;
 
 const ChaosFault = enum {
     xt_corrupt_imu,
@@ -98,13 +107,14 @@ fn modeName(mode: u32) []const u8 {
         MODE_AILERON_ROLL => "ROLL",
         MODE_BARREL_ROLL => "BARREL",
         MODE_LOOP => "LOOP",
+        MODE_HIGH_G_TURN => "TURN",
         else => "UNKNOWN",
     };
 }
 
 fn dirSuffix(mode: u32, dir: f32) []const u8 {
     return switch (mode) {
-        MODE_AILERON_ROLL, MODE_BARREL_ROLL => if (dir < 0.0) " LEFT" else " RIGHT",
+        MODE_AILERON_ROLL, MODE_BARREL_ROLL, MODE_HIGH_G_TURN => if (dir < 0.0) " LEFT" else " RIGHT",
         else => "",
     };
 }
@@ -197,7 +207,47 @@ const SimState = struct {
     ias_kt: f32 = 0,
     roll_deg: f32 = 0,
     pitch_deg: f32 = 0,
+    heading_deg: f32 = 0,
+    lat_deg: f32 = 0,
+    lon_deg: f32 = 0,
 };
+
+const BayNav = struct {
+    dist_nm: f32,
+    hdg_err_deg: f32,
+    home_dir: f32,
+    rim_turn_needed: bool,
+};
+
+fn wrap180(deg: f32) f32 {
+    var d = deg;
+    while (d > 180.0) d -= 360.0;
+    while (d < -180.0) d += 360.0;
+    return d;
+}
+
+fn sfBayNav(sim: SimState) ?BayNav {
+    if (@abs(sim.lat_deg) < 0.01 and @abs(sim.lon_deg) < 0.01) return null;
+    const north_nm = (sim.lat_deg - SF_HOME_LAT_DEG) * 60.0;
+    const east_nm = (sim.lon_deg - SF_HOME_LON_DEG) * 60.0 * SF_HOME_COS_LAT;
+    const dist_nm = @sqrt(north_nm * north_nm + east_nm * east_nm);
+    if (dist_nm > SF_MAX_VALID_NM) return null;
+
+    const bearing_deg = std.math.atan2(-east_nm, -north_nm) * (180.0 / std.math.pi);
+    const hdg_err = wrap180(bearing_deg - sim.heading_deg);
+    const home_dir: f32 = if (@abs(hdg_err) > 155.0)
+        (if (sim.roll_deg < -5.0) -1.0 else 1.0)
+    else
+        (if (hdg_err < 0.0) -1.0 else 1.0);
+    const rim_turn_needed = (dist_nm >= SF_RIM_NM and @abs(hdg_err) > 55.0) or
+        (sim.lon_deg <= SF_WEST_RIM_LON and @abs(hdg_err) > 45.0);
+    return .{
+        .dist_nm = dist_nm,
+        .hdg_err_deg = hdg_err,
+        .home_dir = home_dir,
+        .rim_turn_needed = rim_turn_needed,
+    };
+}
 
 const SmallStr = struct {
     buf: [64]u8 = undefined,
@@ -387,13 +437,13 @@ fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, ar
 fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: SimState, corrupt_spike: bool, corrupt_crc: bool) void {
     const roll: f32 = if (corrupt_spike) 90.0 else sim.roll_deg;
     const roll_rate: f32 = if (corrupt_spike) 120.0 else 0.0;
-    var crc = voter_mod.imuSampleCrc32(roll, sim.pitch_deg, 0.0, roll_rate, 0.0, 0.0, sim.ias_kt, sim.alt_ft, 0.0);
+    var crc = voter_mod.imuSampleCrc32(roll, sim.pitch_deg, sim.heading_deg, roll_rate, 0.0, 0.0, sim.ias_kt, sim.alt_ft, 0.0, sim.lat_deg, sim.lon_deg);
     if (corrupt_crc) crc ^= 0x0000_0001;
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":0.0,\"roll_rate_dps\":{d},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":0.0,\"crc32\":{d}}}}}",
-        .{ tick, dt_s, roll, sim.pitch_deg, roll_rate, sim.ias_kt, sim.alt_ft, crc },
+        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":{d},\"roll_rate_dps\":{d},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":0.0,\"lat_deg\":{d},\"lon_deg\":{d},\"crc32\":{d}}}}}",
+        .{ tick, dt_s, roll, sim.pitch_deg, sim.heading_deg, roll_rate, sim.ias_kt, sim.alt_ft, sim.lat_deg, sim.lon_deg, crc },
     );
 }
 
@@ -795,7 +845,16 @@ pub fn main(init: std.process.Init) !void {
 
     var sim: SimState = .{};
     if (cfg.no_xplane) {
-        sim = .{ .paused = false, .alt_ft = 9500.0, .ias_kt = 350.0, .roll_deg = 0.0, .pitch_deg = 2.0 };
+        sim = .{
+            .paused = false,
+            .alt_ft = 9500.0,
+            .ias_kt = 350.0,
+            .roll_deg = 0.0,
+            .pitch_deg = 2.0,
+            .heading_deg = 90.0,
+            .lat_deg = SF_HOME_LAT_DEG,
+            .lon_deg = SF_HOME_LON_DEG,
+        };
     }
 
     const start_ms = sys.nowMs();
@@ -1018,6 +1077,9 @@ pub fn main(init: std.process.Init) !void {
                 ias_kt: f32 = 0,
                 roll_deg: f32 = 0,
                 pitch_deg: f32 = 0,
+                heading_deg: f32 = 0,
+                lat_deg: f32 = 0,
+                lon_deg: f32 = 0,
                 // actuator_voted fields (from flight-bridge 2-of-3 voter)
                 voters: u8 = 0,
                 applied: bool = false,
@@ -1050,6 +1112,9 @@ pub fn main(init: std.process.Init) !void {
                     .ias_kt = m.ias_kt,
                     .roll_deg = m.roll_deg,
                     .pitch_deg = m.pitch_deg,
+                    .heading_deg = m.heading_deg,
+                    .lat_deg = m.lat_deg,
+                    .lon_deg = m.lon_deg,
                 };
                 if (sim.paused) show_idle_since_ms = null;
                 continue;
@@ -1292,9 +1357,19 @@ pub fn main(init: std.process.Init) !void {
                         break :blk t;
                     };
                     if ((t - idle_start) >= 6000 and ft_maneuver_inflight_ms == null) {
-                        const next_mode = SHOW_SEQUENCE[show_idx % SHOW_SEQUENCE.len];
-                        show_idx += 1;
-                        const dir: f32 = if (show_idx % 2 == 0) -1.0 else 1.0;
+                        const nav = sfBayNav(sim);
+                        const rim_override = if (nav) |n| n.rim_turn_needed else false;
+                        const next_mode: u32 = if (rim_override) MODE_HIGH_G_TURN else blk: {
+                            const m = SHOW_SEQUENCE[show_idx % SHOW_SEQUENCE.len];
+                            show_idx += 1;
+                            break :blk m;
+                        };
+                        const dir: f32 = if (next_mode == MODE_HIGH_G_TURN) blk: {
+                            if (nav) |n| {
+                                if (n.dist_nm >= 3.5 or rim_override) break :blk n.home_dir;
+                            }
+                            break :blk if (show_idx % 2 == 0) -1.0 else 1.0;
+                        } else if (show_idx % 2 == 0) -1.0 else 1.0;
                         show_idle_since_ms = null;
 
                         if (cfg.use_gcs) {

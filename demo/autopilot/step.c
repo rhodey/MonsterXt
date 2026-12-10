@@ -22,6 +22,7 @@
 #define MODE_AILERON_ROLL 1u
 #define MODE_BARREL_ROLL  2u
 #define MODE_LOOP         3u
+#define MODE_HIGH_G_TURN  4u
 
 #define PHASE_IDLE    0u
 #define PHASE_ENTRY   1u
@@ -29,6 +30,16 @@
 #define PHASE_RECOVER 3u
 
 #define MAX_SAMPLES 3u
+
+/* SF Bay soft geofence center (Treasure Island / Berkeley — slightly east of SF
+   so the western boundary stays along the Golden Gate / Ocean Beach coast). */
+#define HOME_LAT_DEG       37.82f
+#define HOME_LON_DEG      -122.34f
+#define HOME_COS_LAT       0.7899f
+#define FENCE_INNER_NM     8.0f
+#define FENCE_BLEND_NM     10.5f
+#define FENCE_MAX_VALID_NM 100.0f
+#define FENCE_WEST_LON    -122.52f
 
 struct imu_sample {
     float roll_deg;
@@ -40,7 +51,9 @@ struct imu_sample {
     float ias_kt;
     float alt_ft;
     float vsi_fpm;
-    uint32_t crc32; /* IEEE 802.3 CRC32 over bytes 0..36 */
+    float lat_deg;
+    float lon_deg;
+    uint32_t crc32; /* IEEE 802.3 CRC32 over bytes 0..44 */
 };
 
 struct sensor_input {
@@ -94,6 +107,7 @@ struct ap_state {
     float maneuver_timer;    /* sim seconds in current phase */
     float entry_alt_ft;
     float prev_roll_deg;     /* previous roll_deg for exact wrapped roll tracking */
+    float prev_heading_deg;  /* previous heading_deg for exact wrapped turn tracking */
 
     /* PID integrators (part of consensus-checked WASM linear memory) */
     float roll_rate_int;
@@ -163,7 +177,7 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < in->sample_count && i < MAX_SAMPLES; i++) {
         const struct imu_sample *s = &in->samples[i];
-        if (s->crc32 == crc32_ieee((const uint8_t *)s, 36u)) {
+        if (s->crc32 == crc32_ieee((const uint8_t *)s, 44u)) {
             valid[n++] = *s;
         }
     }
@@ -189,6 +203,8 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
         out.ias_kt = median3(a->ias_kt, b->ias_kt, c->ias_kt);
         out.alt_ft = median3(a->alt_ft, b->alt_ft, c->alt_ft);
         out.vsi_fpm = median3(a->vsi_fpm, b->vsi_fpm, c->vsi_fpm);
+        out.lat_deg = median3(a->lat_deg, b->lat_deg, c->lat_deg);
+        out.lon_deg = median3(a->lon_deg, b->lon_deg, c->lon_deg);
         out.crc32 = 0u;
         *out_voted = out;
         return 1;
@@ -209,6 +225,8 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
         out.ias_kt = 0.5f * (a->ias_kt + b->ias_kt);
         out.alt_ft = 0.5f * (a->alt_ft + b->alt_ft);
         out.vsi_fpm = 0.5f * (a->vsi_fpm + b->vsi_fpm);
+        out.lat_deg = 0.5f * (a->lat_deg + b->lat_deg);
+        out.lon_deg = 0.5f * (a->lon_deg + b->lon_deg);
         out.crc32 = 0u;
         *out_voted = out;
         return 1;
@@ -239,7 +257,7 @@ static void box_limits(
     *start_floor_ft = 7000.0f;
     *start_ceil_ft = 12000.0f;
     *hard_floor_ft = 4500.0f;
-    *hard_ceil_ft = 18000.0f;
+    *hard_ceil_ft = 24000.0f;
     *center_ft = 9000.0f;
 }
 
@@ -397,18 +415,28 @@ static void fly_stabilized(
 ) {
     float stall_low = 160.0f;
     float stall_high = 185.0f;
-    float max_vsi = 6500.0f;
-    float alt_kp = 3.0f;
+    float alt_err = state.target_alt_ft - s->alt_ft;
+    /* High-altitude fast descent blend: 0 at <=10,000 ft, 1 at >=12,000 ft (for target 9,000 ft). */
+    float desc_blend = clampf((-alt_err - 1000.0f) / 2000.0f, 0.0f, 1.0f);
+    float max_climb_vsi = 6500.0f;
+    float max_desc_vsi = 6500.0f + 5500.0f * desc_blend; /* up to 12,000 fpm when high */
+    float alt_kp = 4.0f;
     float trim_pitch = 2.0f;
-    float min_pitch = -18.0f;
+    float min_pitch = -12.0f - 12.0f * desc_blend; /* -12 deg normal, down to -24 deg when high */
+    if (s->ias_kt > 450.0f) {
+        /* Shallow descent gently as airspeed climbs toward 500 kt so we never overspeed. */
+        min_pitch += clampf((s->ias_kt - 450.0f) * 0.25f, 0.0f, 14.0f);
+    }
     float max_pitch = 22.0f;
     float vsi_kp = 0.0045f;
     float vsi_ki = 0.0012f;
     float max_p = 65.0f;
     float max_q = 25.0f;
 
-    /* Steep-dive recovery: roll upright first if heavily banked, then pull crisply out of the dive. */
-    int steep_dive = (s->pitch_deg < -12.0f);
+    /* Steep-dive recovery: keep emergency threshold below commanded descent pitch when high,
+       and strict (-12 deg) when low (< 6500 ft) so intentional high-alt descents aren't fought. */
+    float dive_limit = (s->alt_ft < 6500.0f) ? -12.0f : (min_pitch - 4.0f);
+    int steep_dive = (s->pitch_deg < dive_limit);
     if (s->ias_kt < stall_high || steep_dive) {
         target_bank_deg = 0.0f;
     }
@@ -431,8 +459,7 @@ static void fly_stabilized(
         max_q = 42.0f;
         state.vsi_int = 0.0f;
     } else {
-        float alt_err = state.target_alt_ft - s->alt_ft;
-        float target_vsi = clampf(alt_err * alt_kp, -max_vsi, max_vsi);
+        float target_vsi = clampf(alt_err * alt_kp, -max_desc_vsi, max_climb_vsi);
         float vsi_err = target_vsi - s->vsi_fpm;
         state.vsi_int = clampf(state.vsi_int + vsi_err * dt, -500.0f, 500.0f);
 
@@ -452,10 +479,53 @@ static void fly_stabilized(
     rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
     if (steep_dive && fabsf_local(s->roll_deg) < 55.0f) {
         /* Extra pull-out authority at high airspeed where dynamic-pressure scaling softens elevator. */
-        float dive_ff = clampf((-12.0f - s->pitch_deg) * 0.015f, 0.0f, 0.35f);
+        float dive_ff = clampf((dive_limit - s->pitch_deg) * 0.015f, 0.0f, 0.35f);
         *out_pitch = clampf(*out_pitch + dive_ff, -0.85f, 0.75f);
     }
-    *out_thr = steep_dive ? 0.02f : speed_throttle(s, dt, state.target_ias_kt);
+    int idle_descent = (desc_blend > 0.25f && s->ias_kt > 270.0f);
+    if (steep_dive || idle_descent) {
+        state.ias_int = 0.0f;
+        *out_thr = 0.02f;
+    } else {
+        *out_thr = speed_throttle(s, dt, state.target_ias_kt);
+    }
+}
+
+/* Autonomous SF Bay soft geofence bank target (used in MODE_ORBIT and PHASE_RECOVER).
+   Inside 8 NM: returns base_bank unchanged.
+   Outside 8 NM (or west of the Golden Gate coastline): smoothly blends toward a
+   proportional bank steering back toward SF Bay (37.82 N, -122.34 W).
+   Disabled automatically when lat/lon is unset (0,0) or >100 NM away (--no-teleport elsewhere). */
+static float geofence_bank(const struct imu_sample *s, float base_bank, float max_home_bank) {
+    if (fabsf_local(s->lat_deg) < 0.01f && fabsf_local(s->lon_deg) < 0.01f) {
+        return base_bank;
+    }
+    float north_nm = (s->lat_deg - HOME_LAT_DEG) * 60.0f;
+    float east_nm  = (s->lon_deg - HOME_LON_DEG) * 60.0f * HOME_COS_LAT;
+    float dist_nm  = sqrtf(north_nm * north_nm + east_nm * east_nm);
+    if (dist_nm > FENCE_MAX_VALID_NM) {
+        return base_bank;
+    }
+
+    float alpha_r = clampf((dist_nm - FENCE_INNER_NM) / (FENCE_BLEND_NM - FENCE_INNER_NM), 0.0f, 1.0f);
+    float alpha_w = (s->lon_deg < FENCE_WEST_LON)
+        ? clampf((FENCE_WEST_LON - s->lon_deg) / 0.04f, 0.0f, 1.0f)
+        : 0.0f;
+    float alpha = (alpha_w > alpha_r) ? alpha_w : alpha_r;
+    if (alpha <= 0.0f) {
+        return base_bank;
+    }
+
+    float bearing_deg = atan2f(-east_nm, -north_nm) * (180.0f / 3.14159265f);
+    float hdg_err = wrap180(bearing_deg - s->heading_deg);
+    float home_bank;
+    if (fabsf_local(hdg_err) > 155.0f) {
+        /* Avoid left/right chatter when flying directly away from center: commit to one side. */
+        home_bank = (s->roll_deg < -5.0f) ? -max_home_bank : max_home_bank;
+    } else {
+        home_bank = clampf(0.75f * hdg_err, -max_home_bank, max_home_bank);
+    }
+    return base_bank + alpha * (home_bank - base_bank);
 }
 
 static void fly_aerobatic(
@@ -477,35 +547,43 @@ static void fly_aerobatic(
     }
 
     if (state.phase == PHASE_ENTRY) {
-        /* Level wings, set entry pitch & energy before executing maneuver */
-        float entry_pitch = (state.mode == MODE_LOOP) ? 2.0f : 10.0f;
+        /* Level wings (or lean smoothly into turn for HIGH_G_TURN), set entry pitch & energy */
+        float entry_pitch = (state.mode == MODE_LOOP || state.mode == MODE_HIGH_G_TURN) ? 2.0f : 10.0f;
         float entry_thr = (s->pitch_deg < -12.0f || s->ias_kt > 420.0f) ? 0.30f
-            : ((state.mode == MODE_LOOP) ? 1.0f : 0.82f);
-        float min_ias = (state.mode == MODE_LOOP) ? 310.0f : 260.0f;
+            : ((state.mode == MODE_LOOP) ? 1.0f
+                : ((state.mode == MODE_HIGH_G_TURN) ? 0.90f : 0.82f));
+        float min_ias = (state.mode == MODE_LOOP) ? 310.0f
+            : ((state.mode == MODE_HIGH_G_TURN) ? 280.0f : 260.0f);
 
         /* Safety altitude floor before starting a loop */
         if (state.mode == MODE_LOOP && s->alt_ft < 3500.0f) {
             entry_pitch = 10.0f;
         }
 
-        float target_p = clampf(1.0f * (0.0f - s->roll_deg), -28.0f, 28.0f);
+        float entry_roll = (state.mode == MODE_HIGH_G_TURN) ? (state.maneuver_dir * 20.0f) : 0.0f;
+        float target_p = clampf(1.0f * (entry_roll - s->roll_deg), -28.0f, 28.0f);
         float target_q = clampf(1.0f * (entry_pitch - s->pitch_deg), -10.0f, 10.0f);
         float target_r = coordinated_yaw_rate(s);
         rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
         *out_thr = entry_thr;
 
-        int wings_level = fabsf_local(s->roll_deg) < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f;
+        int wings_ok = (state.mode == MODE_HIGH_G_TURN)
+            ? (fabsf_local(s->roll_deg) < 35.0f && fabsf_local(s->roll_rate_dps) < 25.0f)
+            : (fabsf_local(s->roll_deg) < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f);
         int pitch_ok = (state.mode == MODE_LOOP)
             ? (s->pitch_deg > -5.0f && s->alt_ft >= 3200.0f)
-            : (s->pitch_deg >= 6.0f);
+            : ((state.mode == MODE_HIGH_G_TURN)
+                ? (s->pitch_deg > -6.0f && s->pitch_deg < 16.0f)
+                : (s->pitch_deg >= 6.0f));
         int speed_ok = s->ias_kt >= min_ias;
 
-        if (wings_level && pitch_ok && speed_ok) {
+        if (wings_ok && pitch_ok && speed_ok) {
             state.phase = PHASE_EXEC;
             state.maneuver_accum = 0.0f;
             state.maneuver_timer = 0.0f;
             state.entry_alt_ft = s->alt_ft;
             state.prev_roll_deg = s->roll_deg;
+            state.prev_heading_deg = s->heading_deg;
             state.roll_rate_int = 0.0f;
             state.pitch_rate_int = 0.0f;
         } else if (state.maneuver_timer > 6.0f) {
@@ -545,11 +623,44 @@ static void fly_aerobatic(
                 state.maneuver_accum += droll;
             }
             done_deg = 335.0f;
+        } else if (state.mode == MODE_HIGH_G_TURN) {
+            /* Steep ~70 deg (~2.9G) level break turn with coordinated pitch pull & altitude hold */
+            float bank_mag = 70.0f;
+            if (s->ias_kt < 240.0f) {
+                bank_mag = clampf(45.0f + (s->ias_kt - 200.0f) * (25.0f / 40.0f), 45.0f, 70.0f);
+            }
+            float target_bank = state.maneuver_dir * bank_mag;
+            target_p = clampf(2.0f * (target_bank - s->roll_deg), -55.0f, 55.0f);
+
+            float tas_mps = clampf(s->ias_kt * 0.514444f, 60.0f, 350.0f);
+            float phi_rad = clampf(s->roll_deg, -74.0f, 74.0f) * (3.14159265f / 180.0f);
+            float abs_phi = fabsf_local(phi_rad);
+            float q_ff = (9.80665f * tanf(abs_phi) * sinf(abs_phi) / tas_mps) * (180.0f / 3.14159265f);
+
+            float alt_err = state.entry_alt_ft - s->alt_ft;
+            float target_vsi = clampf(2.0f * alt_err, -2500.0f, 2500.0f);
+            float q_alt = clampf(0.0025f * (target_vsi - s->vsi_fpm), -6.0f, 8.0f);
+            float pitch_guard = 0.0f;
+            if (s->pitch_deg > 14.0f) {
+                pitch_guard = -0.8f * (s->pitch_deg - 14.0f);
+            } else if (s->pitch_deg < -10.0f) {
+                pitch_guard = 1.0f * (-10.0f - s->pitch_deg);
+            }
+            target_q = clampf(q_ff + q_alt + pitch_guard, -8.0f, 18.0f);
+            target_r = clampf((9.80665f * sinf(phi_rad) / tas_mps) * (180.0f / 3.14159265f), -10.0f, 10.0f);
+
+            thr = (s->ias_kt > 430.0f) ? 0.55f : 0.96f;
+            float dpsi = wrap180(s->heading_deg - state.prev_heading_deg) * state.maneuver_dir;
+            state.prev_heading_deg = s->heading_deg;
+            if (dpsi > 0.0f) {
+                state.maneuver_accum += dpsi;
+            }
+            done_deg = 165.0f;
         } else {
-            /* MODE_LOOP: body-rate pull-up straight over the top with zero gimbal-lock issues */
+            /* MODE_LOOP: brisk body-rate pull-up over the top with zero gimbal-lock issues */
             target_p = 0.0f;
-            target_q = 22.0f;
-            thr = (state.maneuver_accum < 200.0f) ? 1.0f : 0.45f;
+            target_q = 28.0f;
+            thr = (state.maneuver_accum < 165.0f) ? 1.0f : 0.40f;
             state.maneuver_accum += s->pitch_rate_dps * dt;
             done_deg = 340.0f;
         }
@@ -557,7 +668,8 @@ static void fly_aerobatic(
         rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
         *out_thr = thr;
 
-        float max_time = (state.mode == MODE_LOOP) ? 28.0f : 12.0f;
+        float max_time = (state.mode == MODE_LOOP) ? 28.0f
+            : ((state.mode == MODE_HIGH_G_TURN) ? 26.0f : 12.0f);
         if (state.maneuver_accum >= done_deg || state.maneuver_timer > max_time) {
             state.phase = PHASE_RECOVER;
             state.maneuver_timer = 0.0f;
@@ -566,9 +678,10 @@ static void fly_aerobatic(
         return;
     }
 
-    /* PHASE_RECOVER: level wings & smoothly return to MODE_ORBIT */
-    fly_stabilized(s, dt, 0.0f, out_roll, out_pitch, out_yaw, out_thr);
-    if ((fabsf_local(s->roll_deg) < 10.0f && fabsf_local(s->pitch_deg) < 12.0f
+    /* PHASE_RECOVER: roll smoothly to wings-level (or gentle homing bank if outside 8 NM) */
+    float recover_bank = geofence_bank(s, 0.0f, 25.0f);
+    fly_stabilized(s, dt, recover_bank, out_roll, out_pitch, out_yaw, out_thr);
+    if ((fabsf_local(s->roll_deg - recover_bank) < 10.0f && fabsf_local(s->pitch_deg) < 12.0f
          && state.maneuver_timer > 1.5f)
         || state.maneuver_timer > 5.0f) {
         state.mode = MODE_ORBIT;
@@ -609,7 +722,8 @@ static void handle_sensor(const struct sensor_input *in) {
     float throttle = 0.75f;
 
     if (state.mode == MODE_ORBIT) {
-        fly_stabilized(&s, dt, state.orbit_bank_deg, &roll, &pitch, &yaw, &throttle);
+        float orbit_bank = geofence_bank(&s, state.orbit_bank_deg, 35.0f);
+        fly_stabilized(&s, dt, orbit_bank, &roll, &pitch, &yaw, &throttle);
     } else {
         fly_aerobatic(&s, dt, &roll, &pitch, &yaw, &throttle);
     }

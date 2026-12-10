@@ -67,13 +67,15 @@ fn sendImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, st: xplane.
         st.ias_kt,
         alt_ft,
         st.vsi_fpm,
+        st.lat_deg,
+        st.lon_deg,
     );
     if (corrupt_crc) crc ^= 0x0000_0001;
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":{d},\"roll_rate_dps\":{d},\"pitch_rate_dps\":{d},\"yaw_rate_dps\":{d},\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":{d},\"crc32\":{d}}}}}",
-        .{ tick, dt_s, roll, st.pitch_deg, st.heading_deg, roll_rate, st.pitch_rate_dps, st.yaw_rate_dps, st.ias_kt, alt_ft, st.vsi_fpm, crc },
+        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":{d},\"roll_rate_dps\":{d},\"pitch_rate_dps\":{d},\"yaw_rate_dps\":{d},\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":{d},\"lat_deg\":{d},\"lon_deg\":{d},\"crc32\":{d}}}}}",
+        .{ tick, dt_s, roll, st.pitch_deg, st.heading_deg, roll_rate, st.pitch_rate_dps, st.yaw_rate_dps, st.ias_kt, alt_ft, st.vsi_fpm, st.lat_deg, st.lon_deg, crc },
     );
 }
 
@@ -373,8 +375,8 @@ pub fn main(init: std.process.Init) !void {
         sendJson(
             xt_udp,
             cfg.director_addr,
-            "{{\"type\":\"sim_state\",\"paused\":{s},\"alt_ft\":{d:.2},\"ias_kt\":{d:.2},\"roll_deg\":{d:.2},\"pitch_deg\":{d:.2}}}",
-            .{ if (state.paused) "true" else "false", state.altFt(), state.ias_kt, state.roll_deg, state.pitch_deg },
+            "{{\"type\":\"sim_state\",\"paused\":{s},\"alt_ft\":{d:.2},\"ias_kt\":{d:.2},\"roll_deg\":{d:.2},\"pitch_deg\":{d:.2},\"heading_deg\":{d:.2},\"lat_deg\":{d:.5},\"lon_deg\":{d:.5}}}",
+            .{ if (state.paused) "true" else "false", state.altFt(), state.ias_kt, state.roll_deg, state.pitch_deg, state.heading_deg, state.lat_deg, state.lon_deg },
         );
 
         if (state.paused) {

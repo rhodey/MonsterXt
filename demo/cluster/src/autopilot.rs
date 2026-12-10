@@ -9,13 +9,14 @@ pub const MODE_ORBIT: u32 = 0;
 pub const MODE_AILERON_ROLL: u32 = 1;
 pub const MODE_BARREL_ROLL: u32 = 2;
 pub const MODE_LOOP: u32 = 3;
+pub const MODE_HIGH_G_TURN: u32 = 4;
 
 pub const PHASE_IDLE: u32 = 0;
 pub const PHASE_ENTRY: u32 = 1;
 pub const PHASE_EXEC: u32 = 2;
 pub const PHASE_RECOVER: u32 = 3;
 
-const SENSOR_INPUT_SIZE: usize = 136;
+const SENSOR_INPUT_SIZE: usize = 160;
 pub const COMMAND_INPUT_SIZE: usize = 32;
 pub const COMMAND_BATCH_SIZE: usize = 104;
 pub const CONTROL_OUTPUT_SIZE: usize = 40;
@@ -39,6 +40,7 @@ pub fn mode_name(mode: u32) -> &'static str {
         MODE_AILERON_ROLL => "ROLL",
         MODE_BARREL_ROLL => "BARREL",
         MODE_LOOP => "LOOP",
+        MODE_HIGH_G_TURN => "TURN",
         _ => "?",
     }
 }
@@ -65,11 +67,15 @@ pub struct ImuSample {
     pub alt_ft: f32,
     pub vsi_fpm: f32,
     #[serde(default)]
+    pub lat_deg: f32,
+    #[serde(default)]
+    pub lon_deg: f32,
+    #[serde(default)]
     pub crc32: u32,
 }
 
 pub fn imu_sample_crc32(s: &ImuSample) -> u32 {
-    let mut buf = [0u8; 36];
+    let mut buf = [0u8; 44];
     buf[0..4].copy_from_slice(&s.roll_deg.to_le_bytes());
     buf[4..8].copy_from_slice(&s.pitch_deg.to_le_bytes());
     buf[8..12].copy_from_slice(&s.heading_deg.to_le_bytes());
@@ -79,6 +85,8 @@ pub fn imu_sample_crc32(s: &ImuSample) -> u32 {
     buf[24..28].copy_from_slice(&s.ias_kt.to_le_bytes());
     buf[28..32].copy_from_slice(&s.alt_ft.to_le_bytes());
     buf[32..36].copy_from_slice(&s.vsi_fpm.to_le_bytes());
+    buf[36..40].copy_from_slice(&s.lat_deg.to_le_bytes());
+    buf[40..44].copy_from_slice(&s.lon_deg.to_le_bytes());
     crc32(&buf)
 }
 
@@ -103,7 +111,7 @@ pub fn encode_sensor_input(dt_s: f32, samples: &[ImuSample]) -> [u8; SENSOR_INPU
     buf[4..8].copy_from_slice(&dt_s.to_le_bytes());
     buf[8..12].copy_from_slice(&(samples.len() as u32).to_le_bytes());
     for (i, s) in samples.iter().enumerate() {
-        let base = 16 + i * 40;
+        let base = 16 + i * 48;
         buf[base..base + 4].copy_from_slice(&s.roll_deg.to_le_bytes());
         buf[base + 4..base + 8].copy_from_slice(&s.pitch_deg.to_le_bytes());
         buf[base + 8..base + 12].copy_from_slice(&s.heading_deg.to_le_bytes());
@@ -113,7 +121,9 @@ pub fn encode_sensor_input(dt_s: f32, samples: &[ImuSample]) -> [u8; SENSOR_INPU
         buf[base + 24..base + 28].copy_from_slice(&s.ias_kt.to_le_bytes());
         buf[base + 28..base + 32].copy_from_slice(&s.alt_ft.to_le_bytes());
         buf[base + 32..base + 36].copy_from_slice(&s.vsi_fpm.to_le_bytes());
-        buf[base + 36..base + 40].copy_from_slice(&s.crc32.to_le_bytes());
+        buf[base + 36..base + 40].copy_from_slice(&s.lat_deg.to_le_bytes());
+        buf[base + 40..base + 44].copy_from_slice(&s.lon_deg.to_le_bytes());
+        buf[base + 44..base + 48].copy_from_slice(&s.crc32.to_le_bytes());
     }
     buf
 }
@@ -512,5 +522,116 @@ mod tests {
         // Altitude abort would have aborted ROLL if bad_imu (alt=100ft) had not been dropped!
         assert_eq!(sensor_out.mode, MODE_AILERON_ROLL);
         assert!(verify_control_output_crc(&sensor_out));
+    }
+
+    #[test]
+    fn high_g_turn_completes_and_sf_bay_geofence_steers_home() {
+        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+
+        // 12 NM north of SF Bay heading East (090): bearing to home is South (180),
+        // so heading error is +90 deg -> geofence should bank right (> 15 deg normal orbit).
+        let north_eastbound = ImuSample {
+            roll_deg: 15.0,
+            pitch_deg: 2.0,
+            heading_deg: 90.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            lat_deg: 38.02,
+            lon_deg: -122.34,
+            ..Default::default()
+        };
+        let out_right = ap
+            .step_sensor(0.05, &[north_eastbound])
+            .expect("geofence right");
+        assert!(
+            out_right.roll > 0.02,
+            "expected right bank command toward SF Bay, got roll={}",
+            out_right.roll
+        );
+
+        // 12 NM south of SF Bay heading East (090): bearing to home is North (000),
+        // so heading error is -90 deg -> geofence should bank left (< 0).
+        let south_eastbound = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: 2.0,
+            heading_deg: 90.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            lat_deg: 37.62,
+            lon_deg: -122.34,
+            ..Default::default()
+        };
+        let mut out_left = out_right;
+        for _ in 0..10 {
+            out_left = ap
+                .step_sensor(0.05, &[south_eastbound])
+                .expect("geofence left");
+        }
+        assert!(
+            out_left.roll < -0.05,
+            "expected left bank command toward SF Bay, got roll={}",
+            out_left.roll
+        );
+
+        // Trigger a High-G Turn Left (-1.0) and feed wrapped heading progression through 180 deg.
+        ap.send_command(MODE_HIGH_G_TURN, 1, 0.0, 0.0, -1.0)
+            .expect("command high-g turn");
+        let turn_entry = ImuSample {
+            roll_deg: -15.0,
+            pitch_deg: 2.0,
+            heading_deg: 10.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            lat_deg: 37.82,
+            lon_deg: -122.34,
+            ..Default::default()
+        };
+        let out = ap
+            .step_sensor(0.05, &[turn_entry])
+            .expect("high-g turn entry -> exec");
+        assert_eq!(out.mode, MODE_HIGH_G_TURN);
+        assert_eq!(out.phase, PHASE_EXEC);
+
+        let mut turning = ImuSample {
+            roll_deg: -70.0,
+            ..turn_entry
+        };
+        let mut last = out;
+        for _ in 0..450 {
+            turning.heading_deg = (turning.heading_deg - 8.5 * 0.05).rem_euclid(360.0);
+            last = ap.step_sensor(0.05, &[turning]).expect("high-g turn exec");
+            if last.phase == PHASE_RECOVER {
+                break;
+            }
+        }
+        assert_eq!(last.phase, PHASE_RECOVER);
+        assert!(verify_control_output_crc(&last));
+
+        // High-altitude fast descent: at 18,000 ft pitched -16 deg, should keep pitching down
+        // toward -24 deg and idle throttle instead of fighting steep_dive at -12 deg.
+        let mut ap2 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let high_desc = ImuSample {
+            roll_deg: 15.0,
+            pitch_deg: -16.0,
+            heading_deg: 90.0,
+            ias_kt: 350.0,
+            alt_ft: 18000.0,
+            vsi_fpm: -5000.0,
+            ..Default::default()
+        };
+        let mut out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
+        for _ in 0..20 {
+            out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
+        }
+        assert!(
+            out_desc.pitch < -0.05,
+            "expected nose-down pitch during 18k ft descent, got pitch={}",
+            out_desc.pitch
+        );
+        assert!(
+            out_desc.throttle <= 0.05,
+            "expected idle throttle during 18k ft descent, got thr={}",
+            out_desc.throttle
+        );
     }
 }

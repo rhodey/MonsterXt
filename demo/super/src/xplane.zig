@@ -63,11 +63,13 @@ pub const SIM_DATAREFS = [_][]const u8{
     "sim/cockpit2/controls/yoke_heading_ratio", // 12: rudder (-1..1)
     "sim/cockpit2/engine/actuators/throttle_ratio_all", // 13: throttle (0..1)
     "sim/time/total_flight_time_sec", // 14: simulation flight time (seconds, slows with FPS)
+    "sim/flightmodel/position/latitude", // 15: latitude (deg, + North)
+    "sim/flightmodel/position/longitude", // 16: longitude (deg, + East)
 };
 
 /// Slow (1 Hz) fuel-tank datarefs used to snapshot initial fuel distribution and keep tanks topped up.
 pub const FUEL_TANK_COUNT: usize = 9;
-pub const FUEL_BASE_INDEX: i32 = 15;
+pub const FUEL_BASE_INDEX: i32 = 17;
 pub const FUEL_DATAREFS = [FUEL_TANK_COUNT][]const u8{
     "sim/flightmodel/weight/m_fuel[0]",
     "sim/flightmodel/weight/m_fuel[1]",
@@ -96,6 +98,8 @@ pub const FlightState = struct {
     yoke_yaw: f32 = 0,
     throttle: f32 = 0,
     flight_time_s: f32 = 0,
+    lat_deg: f32 = 0,
+    lon_deg: f32 = 0,
     fuel_kg: [FUEL_TANK_COUNT]f32 = @splat(0),
     seen_mask: u32 = 0,
 
@@ -132,6 +136,8 @@ pub const FlightState = struct {
             12 => self.yoke_yaw = value,
             13 => self.throttle = value,
             14 => self.flight_time_s = value,
+            15 => self.lat_deg = value,
+            16 => self.lon_deg = value,
             else => {},
         }
     }

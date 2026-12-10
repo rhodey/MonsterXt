@@ -37,7 +37,7 @@ pub const ActuatorCmd = struct {
     }
 };
 
-/// Compute IEEE 802.3 CRC32 over the canonical 36-byte little-endian `struct imu_sample`
+/// Compute IEEE 802.3 CRC32 over the canonical 44-byte little-endian `struct imu_sample`
 /// payload expected by `demo/autopilot/step.c`.
 pub fn imuSampleCrc32(
     roll_deg: f32,
@@ -49,8 +49,10 @@ pub fn imuSampleCrc32(
     ias_kt: f32,
     alt_ft: f32,
     vsi_fpm: f32,
+    lat_deg: f32,
+    lon_deg: f32,
 ) u32 {
-    var buf: [36]u8 = undefined;
+    var buf: [44]u8 = undefined;
     std.mem.writeInt(u32, buf[0..4], @bitCast(roll_deg), .little);
     std.mem.writeInt(u32, buf[4..8], @bitCast(pitch_deg), .little);
     std.mem.writeInt(u32, buf[8..12], @bitCast(heading_deg), .little);
@@ -60,6 +62,8 @@ pub fn imuSampleCrc32(
     std.mem.writeInt(u32, buf[24..28], @bitCast(ias_kt), .little);
     std.mem.writeInt(u32, buf[28..32], @bitCast(alt_ft), .little);
     std.mem.writeInt(u32, buf[32..36], @bitCast(vsi_fpm), .little);
+    std.mem.writeInt(u32, buf[36..40], @bitCast(lat_deg), .little);
+    std.mem.writeInt(u32, buf[40..44], @bitCast(lon_deg), .little);
     return std.hash.Crc32.hash(&buf);
 }
 
