@@ -646,18 +646,18 @@ static void fly_aerobatic(
             float q_ff = (9.80665f * tanf(abs_phi) * sinf(abs_phi) / tas_mps) * (180.0f / 3.14159265f);
 
             float alt_err = state.entry_alt_ft - s->alt_ft;
-            float target_vsi = clampf(2.0f * alt_err, -2500.0f, 2500.0f);
-            float q_alt = clampf(0.0025f * (target_vsi - s->vsi_fpm), -6.0f, 8.0f);
+            float target_vsi = clampf(2.5f * alt_err, -2500.0f, 2500.0f);
+            float q_alt = clampf(0.0045f * (target_vsi - s->vsi_fpm), -10.0f, 14.0f);
             float pitch_guard = 0.0f;
-            if (s->pitch_deg > 14.0f) {
-                pitch_guard = -0.8f * (s->pitch_deg - 14.0f);
-            } else if (s->pitch_deg < -10.0f) {
-                pitch_guard = 1.0f * (-10.0f - s->pitch_deg);
+            if (s->pitch_deg > 10.0f) {
+                pitch_guard = -1.0f * (s->pitch_deg - 10.0f);
+            } else if (s->pitch_deg < -3.0f) {
+                pitch_guard = 1.4f * (-3.0f - s->pitch_deg);
             }
-            target_q = clampf(q_ff + q_alt + pitch_guard, -8.0f, 18.0f);
+            target_q = clampf(q_ff + q_alt + pitch_guard, -8.0f, 26.0f);
             target_r = clampf((9.80665f * sinf(phi_rad) / tas_mps) * (180.0f / 3.14159265f), -10.0f, 10.0f);
 
-            thr = (s->ias_kt > 430.0f) ? 0.55f : 0.96f;
+            thr = speed_throttle(s, dt, 360.0f);
             float dpsi = wrap180(s->heading_deg - state.prev_heading_deg) * state.maneuver_dir;
             state.prev_heading_deg = s->heading_deg;
             if (dpsi > 0.0f) {
@@ -687,6 +687,13 @@ static void fly_aerobatic(
         }
 
         rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
+        if (state.mode == MODE_HIGH_G_TURN) {
+            /* Direct load-factor elevator feedforward (1/cos(phi)-1) overcomes high-speed
+               q_scale softening so the 70 deg break turn pulls a real ~3G level turn. */
+            float abs_phi = clampf(fabsf_local(s->roll_deg), 0.0f, 74.0f) * (3.14159265f / 180.0f);
+            float turn_pitch_ff = clampf(0.11f * (1.0f / cosf(abs_phi) - 1.0f), 0.0f, 0.28f);
+            *out_pitch = clampf(*out_pitch + turn_pitch_ff, -0.85f, 0.85f);
+        }
         *out_thr = thr;
 
         /* Seamless LOOP -> NOSE DIVE transition right on the vertical backside (~270+ deg,
