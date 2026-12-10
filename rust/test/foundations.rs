@@ -337,6 +337,8 @@ fn log_is_private_exclusive_and_tracks_entry_terms() -> Result<()> {
     assert_eq!(a.sizes(0, 3)?, [0, 1, 1]);
     a.db()?.execute("DELETE FROM raft_log WHERE seq=2", [])?;
     assert_eq!(a.range(1, 4, 4).unwrap_err().code, Some(Code::LogCorrupt));
+    assert_eq!(a.sizes(1, 4).unwrap_err().code, Some(Code::LogCorrupt));
+    assert_eq!(a.sizes(2, 4).unwrap_err().code, Some(Code::LogCorrupt));
     a.trim(1)?;
     assert_eq!(a.seq, 1);
     assert_eq!(a.term, 1);
@@ -375,5 +377,15 @@ fn log_overflow_and_missing_trailing_range_are_bounded() -> Result<()> {
     );
     log.db()?.execute("DELETE FROM raft_log", [])?;
     assert!(log.iter(0)?.next().is_none());
+
+    // open_image must reject an empty or missing-table SQLite image with LogCorrupt.
+    let mut empty_db = rusqlite::Connection::open_in_memory()?;
+    let empty_image = empty_db.serialize(rusqlite::MAIN_DB)?.to_vec();
+    let mut restored = SqliteLog::new(2)?;
+    assert_eq!(
+        restored.open_image(&empty_image).unwrap_err().code,
+        Some(Code::LogCorrupt)
+    );
+    assert!(!restored.is_open());
     Ok(())
 }

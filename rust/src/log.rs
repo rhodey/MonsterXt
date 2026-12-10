@@ -171,6 +171,15 @@ impl SqliteLog {
         let mut db = Connection::open_in_memory()?;
         db.deserialize_read_exact(rusqlite::MAIN_DB, image, image.len(), false)?;
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
+        let schema = crate::storage::schema(&db)?;
+        for name in ["raft_log", "raft_election"] {
+            if !schema.iter().any(|(n, t)| n == name && t == "table") {
+                return Err(Error::new(
+                    Code::LogCorrupt,
+                    format!("{name} table is missing"),
+                ));
+            }
+        }
         self.connection = Some(db);
         if let Err(error) = self.read_head() {
             self.connection.take();
@@ -231,17 +240,27 @@ impl SqliteLog {
             return Err(Error::new(Code::ArgumentIllegal, "limit must be int > 0"));
         }
         let mut statement = self.db()?.prepare_cached(
-            "SELECT length(entry) FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
+            "SELECT seq,length(entry) FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
         )?;
         let rows = statement.query_map(params![from, self.seq, limit as i64], |r| {
-            r.get::<_, i64>(0)
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.map(|row| {
-            let size = row?;
-            usize::try_from(size)
-                .map_err(|_| Error::new(Code::LogCorrupt, "stored log size is illegal"))
-        })
-        .collect()
+        rows.enumerate()
+            .map(|(offset, row)| {
+                let (seq, size) = row.map_err(|e| row_error(e, Code::LogCorrupt, "stored log size"))?;
+                let expected = from
+                    .checked_add(offset as i64)
+                    .ok_or_else(|| Error::new(Code::LogCorrupt, "stored log sequence overflow"))?;
+                if seq != expected {
+                    return Err(Error::new(
+                        Code::LogCorrupt,
+                        format!("seq {seq} !== {expected}"),
+                    ));
+                }
+                usize::try_from(size)
+                    .map_err(|_| Error::new(Code::LogCorrupt, "stored log size is illegal"))
+            })
+            .collect()
     }
 
     /// A bounded range, retaining the JS iterator's gap checks and trailing-range behavior.
@@ -391,8 +410,16 @@ impl SqliteLog {
         let Some(connection) = self.connection.take() else {
             return Ok(());
         };
-        self.clear_head();
-        connection.close().map_err(|(_, error)| error.into())
+        match connection.close() {
+            Ok(()) => {
+                self.clear_head();
+                Ok(())
+            }
+            Err((connection, error)) => {
+                self.connection = Some(connection);
+                Err(error.into())
+            }
+        }
     }
 }
 
