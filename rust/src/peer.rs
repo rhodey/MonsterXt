@@ -220,7 +220,7 @@ fn body(rpc: Rpc) -> Result<Body> {
             term_p,
             commit_seq,
             repair_required,
-            established,
+            run_active,
             data,
             repl_cancelled,
             ..
@@ -230,7 +230,7 @@ fn body(rpc: Rpc) -> Result<Body> {
             term_p: Some(term_p),
             commit_seq: Some(commit_seq),
             repair_required: Some(repair_required),
-            established: Some(established),
+            run_active: Some(run_active),
             repl_cancelled,
             data: data
                 .unwrap_or_default()
@@ -534,7 +534,7 @@ fn into_rpc(cid: Option<u64>, body: Body) -> Result<Rpc> {
             term_p: required(v.term_p, "termP")?,
             commit_seq: required(v.commit_seq, "commitSeq")?,
             repair_required: required(v.repair_required, "repairRequired")?,
-            established: required(v.established, "established")?,
+            run_active: required(v.run_active, "runActive")?,
             repl_cancelled: v.repl_cancelled,
             data: (!v.data.is_empty())
                 .then(|| {

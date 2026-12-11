@@ -56,7 +56,7 @@ message Append {
   optional sint64 seq_p = 2;
   optional sint64 commit_seq = 3;
   optional bool repair_required = 4;
-  optional bool established = 5;
+  optional bool run_active = 5;
   // Heartbeats carry repl_cancelled. Data appends carry encoded log entries.
   optional bool repl_cancelled = 6;
   repeated AppendEntry data = 7;

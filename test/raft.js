@@ -346,7 +346,7 @@ test('voteRequest sentinel pairing, voteReply deadline, append term guard, and n
     f.queue.length = 0
     f.input('a', engine => engine.receive(leader.proc.id, {
       from: leader.proc.id, type: 'append', cid: 555n, run, term,
-      seqP: 0n, termP: 0n, commitSeq: 0n, repairRequired: false, established: true,
+      seqP: 0n, termP: 0n, commitSeq: 0n, repairRequired: false, runActive: true,
       data: [{ term: term + 1n, entry: Buffer.alloc(0) }]
     }))
     const errReply = f.queue.find(item => item.from === 'a' && item.message.type === 'err' && item.message.cid === 555n)

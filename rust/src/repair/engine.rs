@@ -217,7 +217,7 @@ impl Engine {
         Ok(())
     }
     fn admit_repair(&mut self, ctx: &mut Context<'_>, from: &str, nonce: &str) -> Result<()> {
-        if self.state != State::Leader || !self.ready || !self.established {
+        if self.state != State::Leader || !self.ready || !self.run_active {
             return Err(Error::new(Code::NotLeader, "repair donor is unavailable"));
         }
         if self

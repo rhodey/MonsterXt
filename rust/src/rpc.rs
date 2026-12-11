@@ -81,7 +81,8 @@ pub enum Rpc {
         commit_seq: i64,
         #[serde(rename = "repairRequired")]
         repair_required: bool,
-        established: bool,
+        #[serde(rename = "runActive")]
+        run_active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<Vec<LogEntry>>,
         #[serde(

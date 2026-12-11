@@ -87,7 +87,7 @@ const raftSchemas = {
     commitSeq: schemas.seq,
     run: schemas.run,
     repairRequired: z.boolean(),
-    established: z.boolean(),
+    runActive: z.boolean(),
     data: z
       .array(z.looseObject({ term: schemas.term, entry: schemas.buffer }))
       .min(1)

@@ -98,7 +98,7 @@ test('data replication ACK loss delays execution and retry executes each item on
   t.end()
 })
 
-test('restarted follower enters repair when receiving an established run append', (t) => {
+test('restarted follower enters repair when receiving a runActive append', (t) => {
   const f = engines()
   try {
     f.until(() => f.leader()?.engine.admitted.size === 3)
@@ -107,11 +107,11 @@ test('restarted follower enters repair when receiving an established run append'
     f.until(() => [...f.nodes.values()].every((node) => node.engine.appliedSeq === 2n))
     const peer = [...f.nodes.keys()].find((id) => id !== leader.proc.id)
     const old = f.history.find(
-      (item) => item.to === peer && item.message.type === 'append' && item.message.established
+      (item) => item.to === peer && item.message.type === 'append' && item.message.runActive
     )
     const fresh = f.restart(peer)
     f.input(peer, (engine) => engine.receive(old.from, old.message))
-    t.equal(fresh.engine.run, leader.engine.run, 'established append records the active run for repair')
+    t.equal(fresh.engine.run, leader.engine.run, 'runActive append records the active run for repair')
     t.ok(fresh.engine.repairNeeded, 'restarted follower enters repair instead of genesis')
     t.equal(fresh.engine.log.seq, -1n, 'restarted follower does not install genesis')
   } finally {

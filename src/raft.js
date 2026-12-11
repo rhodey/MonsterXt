@@ -38,7 +38,7 @@ class RaftEngine {
     this.run = null
     this.ready = false
     this.repairNeeded = false
-    this.established = false
+    this.runActive = false
     this.admitted = new Set()
     this.voteCid = null
     this.store = proc.store
@@ -112,7 +112,7 @@ class RaftEngine {
 
   send(to, message) {
     if (message.type === 'append') {
-      message = { ...message, repairRequired: this.established && !this.admitted.has(to) }
+      message = { ...message, repairRequired: this.runActive && !this.admitted.has(to) }
     }
     const envelope = {
       ...message,
@@ -134,7 +134,7 @@ class RaftEngine {
     this.commitSeq = this.appliedSeq = 0n
     this.commitTerm = 0n
     this.ready = true
-    this.established = false
+    this.runActive = false
   }
   readyChanged() {}
   requireRepair() {}
@@ -370,7 +370,7 @@ class RaftEngine {
       this.commitTerm = this.term
       this.admitted = new Set([this.id])
     } else {
-      this.admitted = this.established ? new Set(this.nodes) : new Set([this.id])
+      this.admitted = this.runActive ? new Set(this.nodes) : new Set([this.id])
     }
     for (const to of this.nodes) {
       if (to !== this.id) {
@@ -499,8 +499,8 @@ class RaftEngine {
       termP: this.log.term,
       commitSeq: this.commitSeq,
       replCancelled: state.cancelled,
-      repairRequired: this.established && !this.admitted.has(state.to),
-      established: this.established
+      repairRequired: this.runActive && !this.admitted.has(state.to),
+      runActive: this.runActive
     }
     // Heartbeats continue while data replication waits, retries, or is cancelled.
     const onReply = (err, reply) => {
@@ -517,7 +517,7 @@ class RaftEngine {
       }
       this.pongs.set(state.to, this.now)
       if (
-        !this.established &&
+        !this.runActive &&
         !this.admitted.has(state.to) &&
         reply.ready === true
       ) {
@@ -621,7 +621,7 @@ class RaftEngine {
       commitSeq: this.commitSeq,
       data,
       repairRequired: false,
-      established: this.established
+      runActive: this.runActive
     }
     const matched = seqP + BigInt(data.length)
     const onReply = (err, reply) => {
@@ -716,7 +716,7 @@ class RaftEngine {
     if (this.state !== FOLLOWER || this.leader !== from) {
       this.follower(from)
     }
-    const needsRepair = msg.repairRequired || (this.run === null && msg.established)
+    const needsRepair = msg.repairRequired || (this.run === null && msg.runActive)
     if (this.run === null) {
       if (needsRepair) {
         this.run = msg.run
@@ -733,7 +733,7 @@ class RaftEngine {
       return
     }
     if (!this.ready) return
-    this.established ||= msg.established
+    this.runActive ||= msg.runActive
     if (msg.replCancelled) {
       this.replicationCancelled()
       return
@@ -780,7 +780,7 @@ class RaftEngine {
       cid,
       term: this.term,
       seq: seqP + 1n,
-      ready: !this.established
+      ready: !this.runActive
     })
   }
 

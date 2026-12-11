@@ -136,14 +136,14 @@ fn new_leader_announcement_fences_an_attached_run_without_ack() {
         data: None,
         repl_cancelled: Some(false),
         repair_required: false,
-        established: false,
+        run_active: false,
     };
     let out = p.peer("b", Some(run_id("b")), rpc);
     assert!(matching(&out, Code::NotLeader));
     assert!(out.iter().all(|o| o.to != "b"));
 }
 #[test]
-fn restarted_follower_enters_repair_on_established_append_even_when_repair_required_is_false() {
+fn restarted_follower_enters_repair_on_run_active_append_even_when_repair_required_is_false() {
     let mut p = Protocol::new(&["b", "a", "c"], Options::default());
     let run = run_id("a");
     let out = p.peer(
@@ -156,7 +156,7 @@ fn restarted_follower_enters_repair_on_established_append_even_when_repair_requi
             term_p: 2,
             commit_seq: 5,
             repair_required: false,
-            established: true,
+            run_active: true,
             data: None,
             repl_cancelled: Some(true),
         },
@@ -363,7 +363,7 @@ fn vote_request_enforces_same_run_log_freshness_and_repair_needed_null_run() {
             term_p: 0,
             commit_seq: 0,
             repair_required: false,
-            established: false,
+            run_active: false,
             data: None,
             repl_cancelled: Some(false),
         },
@@ -384,7 +384,7 @@ fn vote_request_enforces_same_run_log_freshness_and_repair_needed_null_run() {
             term_p: 0,
             commit_seq: 0,
             repair_required: false,
-            established: true,
+            run_active: true,
             data: Some(vec![LogEntry { term: 2, entry: cmd }]),
             repl_cancelled: None,
         },
@@ -457,7 +457,7 @@ fn vote_request_enforces_same_run_log_freshness_and_repair_needed_null_run() {
             term_p: 2,
             commit_seq: 3,
             repair_required: true,
-            established: true,
+            run_active: true,
             data: None,
             repl_cancelled: Some(false),
         },
@@ -513,7 +513,7 @@ fn orphaned_repair_begin_from_dead_leader_is_a_noop_for_new_leader() {
             term_p: 0,
             commit_seq: 0,
             repair_required: false,
-            established: false,
+            run_active: false,
             data: None,
             repl_cancelled: Some(false),
         },
@@ -535,7 +535,7 @@ fn orphaned_repair_begin_from_dead_leader_is_a_noop_for_new_leader() {
             term_p: 0,
             commit_seq: 0,
             repair_required: false,
-            established: true,
+            run_active: true,
             data: Some(vec![LogEntry {
                 term: 1,
                 entry: marker,
@@ -598,7 +598,7 @@ fn rpc_validates_vote_sentinels_and_future_append_entry_terms() {
         term_p: 0,
         commit_seq: 0,
         repair_required: false,
-        established: true,
+        run_active: true,
         data: Some(vec![LogEntry {
             term: 2,
             entry: vec![],

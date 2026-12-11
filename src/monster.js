@@ -298,7 +298,7 @@ class MonsterEngine extends RaftEngine {
       id === this.id ? previousSeq : (this.replication.get(id)?.matchIndex ?? -1n)
     )
     entries.push(pack({ type: 'cmd', items: request.items, matchIndex }))
-    this.established = true
+    this.runActive = true
     leaderCommand.cmdSeq = this.appendEntries(entries, (err) => {
       if (err) {
         this.protocolFailure(leaderCommand, err)
@@ -398,7 +398,7 @@ class MonsterEngine extends RaftEngine {
     if (this.stopped || this.fatalError || this.state !== LEADER || !this.ready || this.repairNeeded) {
       return
     }
-    if (!this.established && this.admitted.size < this.quorum) return
+    if (!this.runActive && this.admitted.size < this.quorum) return
     if (this.leaderCommand) {
       if (this.leaderCommand.term !== this.term) {
         return

@@ -100,7 +100,7 @@ pub struct Append {
     #[prost(bool, optional, tag="4")]
     pub repair_required: ::core::option::Option<bool>,
     #[prost(bool, optional, tag="5")]
-    pub established: ::core::option::Option<bool>,
+    pub run_active: ::core::option::Option<bool>,
     /// Heartbeats carry repl_cancelled. Data appends carry encoded log entries.
     #[prost(bool, optional, tag="6")]
     pub repl_cancelled: ::core::option::Option<bool>,

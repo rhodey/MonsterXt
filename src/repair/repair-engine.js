@@ -41,7 +41,7 @@ class RepairEngine extends MonsterEngine {
     this.pendingApply = this.pendingCommand = null
     this.repairState = Err.REPAIR_NONE
     this.ready = true
-    this.established = true
+    this.runActive = true
   }
 
   stop() {
@@ -212,7 +212,7 @@ class RepairEngine extends MonsterEngine {
   }
 
   admitRepair(from, msg) {
-    if (this.state !== LEADER || !this.ready || !this.established)
+    if (this.state !== LEADER || !this.ready || !this.runActive)
       throw failure('repair donor is unavailable', Err.NOT_LEADER)
     if (this.repairRetired.get(from)?.has(msg.repairNonce)) throw failure('repair startup is retired')
     if (this.repair) {

@@ -339,7 +339,7 @@ impl Engine {
             phase: Phase::Cmd,
             sync_seq: None,
         });
-        self.established = true;
+        self.run_active = true;
         let seq = self.append_entries(ctx, entries, AppendKind::Command { id })?;
         self.leader_command
             .as_mut()
@@ -518,7 +518,7 @@ impl Engine {
         if self.stopped || self.fatal_error.is_some() || self.state != State::Leader {
             return Ok(());
         }
-        if !self.established && self.admitted.len() < self.quorum {
+        if !self.run_active && self.admitted.len() < self.quorum {
             return Ok(());
         }
         if let Some(command) = self.leader_command.as_mut() {

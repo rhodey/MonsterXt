@@ -211,7 +211,7 @@ impl Engine {
             self.commit_term = self.term;
             self.admitted = BTreeSet::from([self.id.clone()]);
         } else {
-            self.admitted = if self.established {
+            self.admitted = if self.run_active {
                 self.nodes.iter().cloned().collect()
             } else {
                 BTreeSet::from([self.id.clone()])
@@ -254,7 +254,7 @@ impl Engine {
         self.commit_seq = 0;
         self.commit_term = 0;
         self.ready = true;
-        self.established = false;
+        self.run_active = false;
         Ok(())
     }
     pub(crate) fn ready_changed(&mut self, ctx: &mut Context<'_>) -> Result<()> {
@@ -489,7 +489,7 @@ impl Engine {
             seq_p: ctx.store.log.seq,
             term_p: ctx.store.log.term,
             repair_required: false,
-            established: self.established,
+            run_active: self.run_active,
             commit_seq: self.commit_seq,
             data: None,
             repl_cancelled: Some(self.replication[to].cancelled),
@@ -618,7 +618,7 @@ impl Engine {
             seq_p,
             term_p,
             repair_required: false,
-            established: self.established,
+            run_active: self.run_active,
             commit_seq: self.commit_seq,
             data: Some(data),
             repl_cancelled: None,
@@ -678,7 +678,7 @@ impl Engine {
                     return Ok(());
                 }
                 self.pongs.insert(to.clone(), ctx.executor.timems());
-                if !self.established
+                if !self.run_active
                     && let Some(Rpc::Ack { fields, .. }) = reply
                     && fields.ready == Some(true)
                     && self.admitted.insert(to.clone())
@@ -867,7 +867,7 @@ impl Engine {
         term: i64,
         run: String,
         repair_required: bool,
-        established: bool,
+        run_active: bool,
         seq_p: i64,
         term_p: i64,
         commit_seq: i64,
@@ -898,7 +898,7 @@ impl Engine {
         if self.state != State::Follower || self.leader.as_ref() != Some(&from) {
             self.follower(ctx, Some(from.clone()), true)?;
         }
-        let needs_repair = repair_required || (self.run.is_none() && established);
+        let needs_repair = repair_required || (self.run.is_none() && run_active);
         if self.run.is_none() {
             if needs_repair {
                 self.run = Some(run.clone());
@@ -914,7 +914,7 @@ impl Engine {
         if !self.ready {
             return Ok(());
         }
-        self.established |= established;
+        self.run_active |= run_active;
         if repl_cancelled == Some(true) {
             return self.replication_cancelled(ctx);
         }
@@ -997,7 +997,7 @@ impl Engine {
                 term: self.term,
                 fields: ReplyFields {
                     seq: Some(seq),
-                    ready: Some(!self.established),
+                    ready: Some(!self.run_active),
                     ..Default::default()
                 },
             },
@@ -1030,7 +1030,7 @@ impl Engine {
             repair_required, ..
         } = &mut rpc
         {
-            *repair_required = self.established && !self.admitted.contains(&to);
+            *repair_required = self.run_active && !self.admitted.contains(&to);
         }
         ctx.outputs.push(Output {
             to,
@@ -1145,7 +1145,7 @@ impl Engine {
                 term_p,
                 commit_seq,
                 repair_required,
-                established,
+                run_active,
                 data,
                 repl_cancelled,
             } => {
@@ -1157,7 +1157,7 @@ impl Engine {
                         term,
                         run,
                         repair_required,
-                        established,
+                        run_active,
                         seq_p,
                         term_p,
                         commit_seq,

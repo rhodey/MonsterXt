@@ -160,7 +160,7 @@ fn attached_follower_campaigns_on_same_run_after_election_timeout_and_forward_wa
         term_p: 0,
         commit_seq: 0,
         repair_required: false,
-        established: false,
+        run_active: false,
         data: None,
         repl_cancelled: Some(false),
     };

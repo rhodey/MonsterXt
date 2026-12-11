@@ -56,7 +56,7 @@ test('oneShot leaves unhandled rejection policy to its caller', (t) => {
 test('append schema enforces data/replCancelled exclusivity, tickCount caps at i64 max, and readMeta rejects missing table', (t) => {
   const base = {
     type: 'append', cid: 1n, term: 1n, seqP: -1n, termP: -1n, commitSeq: -1n,
-    run: '0000000000000001', repairRequired: false, established: true,
+    run: '0000000000000001', repairRequired: false, runActive: true,
   }
   t.doesNotThrow(() => validate(raftSchemas.append, { ...base, replCancelled: false }, 'append'))
   t.doesNotThrow(() => validate(raftSchemas.append, { ...base, data: [{ term: 1n, entry: Buffer.alloc(0) }] }, 'append'))

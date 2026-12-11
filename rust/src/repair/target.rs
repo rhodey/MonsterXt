@@ -430,7 +430,7 @@ impl Engine {
         self.pending_command = None;
         self.repair_state = 0;
         self.ready = true;
-        self.established = true;
+        self.run_active = true;
         Ok(())
     }
     pub(crate) fn on_installed(
