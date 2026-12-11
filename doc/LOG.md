@@ -9,7 +9,7 @@ Prepares a private in-memory log with bounded iteration.
 
 ### findings
 
-- **Deferred:** explicitly undefined iterStepSize overrides the default and fails validation.
+no findings
 
 ## `_assertOpen`
 

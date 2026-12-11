@@ -57,7 +57,7 @@ Validates a recorded quorum decision and its member lists.
 
 ### findings
 
-- **Open documentation gap:** different quorum settings can make a member reject a committed SYNC. The README does not yet state that members must use matching quorum settings.
+- **Accepted:** different quorum settings can make a member reject a committed SYNC. Cluster members are expected to run with matching quorum settings.
 
 ## `validateCommandResult`
 

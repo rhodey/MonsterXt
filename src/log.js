@@ -13,13 +13,13 @@ const defaults = {
 
 class SQLiteLog {
   constructor(opts={}) {
-    opts = { ...defaults, ...opts }
-    if (!Number.isSafeInteger(opts.iterStepSize) || opts.iterStepSize <= 0) {
+    const iterStepSize = opts?.iterStepSize === undefined ? defaults.iterStepSize : opts.iterStepSize
+    if (!Number.isSafeInteger(iterStepSize) || iterStepSize <= 0) {
       throw new Err.ErrorWithCode(
         'iterStepSize must be int > 0', Err.ARGUMENT_ILLEGAL)
     }
 
-    this.iterStepSize = opts.iterStepSize
+    this.iterStepSize = iterStepSize
     this.db = null
     this._statements = null
     this.term = null

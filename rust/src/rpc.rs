@@ -200,6 +200,7 @@ impl Rpc {
                     ..
                 } => {
                     *seq_p >= -1
+                        && *seq_p < i64::MAX
                         && *term_p >= -1
                         && *commit_seq >= -1
                         && match data {

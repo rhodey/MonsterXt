@@ -1,7 +1,8 @@
 import test from 'tape'
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { oneShot, raftSchemas, schemas, validate, CMD_CHK_BYTES } from '../src/util.js'
+import { oneShot, raftSchemas, schemas, validate, normalizeRaftOptions, CMD_CHK_BYTES } from '../src/util.js'
+import { SQLiteLog } from '../src/log.js'
 import { readMeta } from '../src/utils.js'
 import * as utilm from '../src/utilm.js'
 import * as utilr from '../src/repair/utilr.js'
@@ -103,5 +104,27 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   }, req), (err) => err.code === Err.MONSTER_ILLEGAL)
   t.throws(() => utilr.normalizeRepairOptions({ repairPages: 0xffff_ffff }),
     (err) => err.code === Err.ARGUMENT_ILLEGAL)
+
+  // append rejects MAX_INT seqP and undefined options fall back to defaults.
+  const max = 9_223_372_036_854_775_807n
+  t.throws(() => validate(raftSchemas.append, { ...base, seqP: max, replCancelled: false }, 'append'),
+    (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => validate(raftSchemas.append, {
+    ...base, seqP: max - 1n, data: [{ term: 1n, entry: Buffer.alloc(0) }, { term: 1n, entry: Buffer.alloc(0) }],
+  }, 'append'), (err) => err.code === Err.RPC_ILLEGAL)
+  t.doesNotThrow(() => validate(raftSchemas.append, { ...base, seqP: max - 1n, replCancelled: false }, 'append'))
+
+  const opts = normalizeRaftOptions({
+    electionTimeout: undefined, appendTimeout: undefined, rpcMax: undefined, rpcMaxBytes: undefined,
+  })
+  t.equal(opts.electionTimeout, 300)
+  t.equal(opts.appendTimeout, 500)
+  t.ok(opts.rpcMax > 0)
+  t.ok(opts.rpcMaxBytes > 0)
+  t.throws(() => normalizeRaftOptions({ electionTimeout: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
+
+  const log = new SQLiteLog({ iterStepSize: undefined })
+  t.equal(log.iterStepSize, 1024)
+  t.throws(() => new SQLiteLog({ iterStepSize: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
   t.end()
 })

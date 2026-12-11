@@ -17,7 +17,7 @@ Supplies defaults and validates Raft timing and replication limits.
 
 ### findings
 
-- **Deferred:** explicitly undefined timing or replication options override their defaults and fail validation.
+no findings
 
 ## `raftRetryMs / raftRpcTimeout`
 

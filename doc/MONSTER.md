@@ -250,4 +250,4 @@ Handles command forwarding, outcome reports, and trap reports.
 
 ### findings
 
-- **Deferred:** duplicate `fwd_cmd` deliveries can execute multiple times. Forwarded commands have no sender/CID deduplication; the caller still receives at most one result.
+- **Accepted:** duplicate `fwd_cmd` deliveries can execute multiple times. Forwarded commands have no sender/CID deduplication; the caller still receives at most one result.

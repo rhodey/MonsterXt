@@ -69,8 +69,6 @@ Submits a command batch and returns its run, sequence, and ordered output Buffer
 
 - **Accepted input-ownership policy:** submission transfers ownership of the
   array and its Buffers, including after an append timeout.
-- **Accepted: sparse arrays are unsupported.** Encoding or Proc validation may
-  reject holes that passed the public Buffer check.
 
 ## `now`, `sample`, `samples`
 
