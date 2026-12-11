@@ -206,9 +206,7 @@ impl Rpc {
                         && match data {
                             Some(data) => {
                                 !data.is_empty()
-                                    && data
-                                        .iter()
-                                        .all(|item| item.term >= 0 && item.term <= *term)
+                                    && data.iter().all(|item| item.term >= 0 && item.term <= *term)
                                     && repl_cancelled.is_none()
                                     && i64::try_from(data.len())
                                         .ok()

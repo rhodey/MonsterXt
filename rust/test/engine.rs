@@ -385,7 +385,10 @@ fn vote_request_enforces_same_run_log_freshness_and_repair_needed_null_run() {
             commit_seq: 0,
             repair_required: false,
             run_active: true,
-            data: Some(vec![LogEntry { term: 2, entry: cmd }]),
+            data: Some(vec![LogEntry {
+                term: 2,
+                entry: cmd,
+            }]),
             repl_cancelled: None,
         },
     );

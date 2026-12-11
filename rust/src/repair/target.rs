@@ -277,10 +277,7 @@ impl Engine {
                 }
                 let (seq, inventory) = Inventory::read(fields, self.opts.repair.pages)?;
                 if target.seq.is_some_and(|expected| expected != seq) {
-                    return Err(Error::new(
-                        Code::RpcIllegal,
-                        "repair inventory is illegal",
-                    ));
+                    return Err(Error::new(Code::RpcIllegal, "repair inventory is illegal"));
                 }
                 target.seq = Some(seq);
                 target.inventory = Some(inventory);

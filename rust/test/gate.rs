@@ -1041,145 +1041,148 @@ async fn installation_waits_for_both_db1_owners_then_validates_apply_before_orde
 
 #[tokio::test(flavor = "current_thread")]
 async fn pre_open_malformed_local_frame_is_ignored_before_startup() {
-    LocalSet::new().run_until(async {
-        let mut h = Harness::new();
-        let driver = h.start();
-        h.gate
-            .on_receive(Bytes::from_static(b"not a valid frame"), Some("procA"))
-            .unwrap();
-        tokio::task::yield_now().await;
-        assert!(!h.gate.is_stopped());
-        assert!(h.errors.try_recv().is_err());
-        h.open().await;
-        assert!(h.gate.is_open());
-        assert!(h.errors.try_recv().is_err());
-        h.close().await;
-        driver.abort();
-    })
-    .await;
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.gate
+                .on_receive(Bytes::from_static(b"not a valid frame"), Some("procA"))
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(!h.gate.is_stopped());
+            assert!(h.errors.try_recv().is_err());
+            h.open().await;
+            assert!(h.gate.is_open());
+            assert!(h.errors.try_recv().is_err());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn drain_cmd_rejects_when_ordered_queue_is_at_capacity_without_stopping_gate() {
-    LocalSet::new().run_until(async {
-        let mut h = Harness::with_options(GateOptions {
-            tick_interval: Duration::from_secs(3600),
-            mailbox_capacity: 4,
-            ..Default::default()
-        });
-        let driver = h.start();
-        h.open().await;
-        h.trigger();
-        let first = h.next_input().await;
-        for _ in 0..4 {
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::with_options(GateOptions {
+                tick_interval: Duration::from_secs(3600),
+                mailbox_capacity: 4,
+                ..Default::default()
+            });
+            let driver = h.start();
+            h.open().await;
             h.trigger();
-        }
-        tokio::task::yield_now().await;
-        let err = h.gate.drain_cmd().await.unwrap_err();
-        assert_eq!(err.code, Some(Code::SendError));
-        assert!(h.gate.is_open());
-        assert!(h.errors.try_recv().is_err());
-        for (to, input) in first {
-            h.complete(&to, &input, vec![]);
-        }
-        for _ in 0..4 {
-            for (to, input) in h.next_input().await {
+            let first = h.next_input().await;
+            for _ in 0..4 {
+                h.trigger();
+            }
+            tokio::task::yield_now().await;
+            let err = h.gate.drain_cmd().await.unwrap_err();
+            assert_eq!(err.code, Some(Code::SendError));
+            assert!(h.gate.is_open());
+            assert!(h.errors.try_recv().is_err());
+            for (to, input) in first {
                 h.complete(&to, &input, vec![]);
             }
-        }
-        let draining = h.gate.drain_cmd();
-        let drain_input = h.next_input().await;
-        let client_id = match &drain_input[0].1.input {
-            Input::Drain { client_id } => client_id.clone(),
-            other => panic!("expected drain input, got {other:?}"),
-        };
-        let ack: Bytes = wire::encode_payload(&monsterxt::protocol::Envelope {
-            to: "gate".to_string(),
-            message: Value::Map(vec![
-                ("type".into(), "ack".into()),
-                ("clientId".into(), client_id.into()),
-            ]),
+            for _ in 0..4 {
+                for (to, input) in h.next_input().await {
+                    h.complete(&to, &input, vec![]);
+                }
+            }
+            let draining = h.gate.drain_cmd();
+            let drain_input = h.next_input().await;
+            let client_id = match &drain_input[0].1.input {
+                Input::Drain { client_id } => client_id.clone(),
+                other => panic!("expected drain input, got {other:?}"),
+            };
+            let ack: Bytes = wire::encode_payload(&monsterxt::protocol::Envelope {
+                to: "gate".to_string(),
+                message: Value::Map(vec![
+                    ("type".into(), "ack".into()),
+                    ("clientId".into(), client_id.into()),
+                ]),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in drain_input {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&ack), &to));
+            }
+            for _ in 0..3 {
+                let (to, frame) = h.local.recv().await.unwrap();
+                let request: monsterxt::local::StartupRequest = wire::decode_frame(&frame).unwrap();
+                assert!(matches!(
+                    request,
+                    monsterxt::local::StartupRequest::Close { .. }
+                ));
+                h.gate
+                    .on_receive(
+                        wire::encode_frame(&LocalReply::ack(request.cid())).unwrap(),
+                        Some(&to),
+                    )
+                    .unwrap();
+            }
+            draining.await.unwrap();
+            h.gate.close().await.unwrap();
+            driver.abort();
         })
-        .unwrap()
-        .into();
-        for (to, input) in drain_input {
-            h.complete(&to, &input, outputs(std::slice::from_ref(&ack), &to));
-        }
-        for _ in 0..3 {
-            let (to, frame) = h.local.recv().await.unwrap();
-            let request: monsterxt::local::StartupRequest = wire::decode_frame(&frame).unwrap();
-            assert!(matches!(
-                request,
-                monsterxt::local::StartupRequest::Close { .. }
-            ));
-            h.gate
-                .on_receive(
-                    wire::encode_frame(&LocalReply::ack(request.cid())).unwrap(),
-                    Some(&to),
-                )
-                .unwrap();
-        }
-        draining.await.unwrap();
-        h.gate.close().await.unwrap();
-        driver.abort();
-    })
-    .await;
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
-    LocalSet::new().run_until(async {
-        let mut h = Harness::with_options(GateOptions {
-            tick_interval: Duration::from_secs(3600),
-            mailbox_capacity: 4,
-            ..Default::default()
-        });
-        let driver = h.start();
-        let opening = h.gate.open();
-        let mut apply_open_cid = None;
-        while apply_open_cid.is_none() {
-            let (to, frame) = h.local.recv().await.unwrap();
-            let value: Value = wire::decode_frame(&frame).unwrap();
-            let fields = value.as_map().unwrap();
-            let field = |name: &str| {
-                fields
-                    .iter()
-                    .find(|(key, _)| key.as_str() == Some(name))
-                    .map(|(_, value)| value)
-                    .unwrap()
-            };
-            let kind = field("type").as_str().unwrap();
-            let cid = field("cid").as_str().unwrap();
-            if kind == "open" && to == "apply" {
-                apply_open_cid = Some(cid.to_string());
-                break;
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::with_options(GateOptions {
+                tick_interval: Duration::from_secs(3600),
+                mailbox_capacity: 4,
+                ..Default::default()
+            });
+            let driver = h.start();
+            let opening = h.gate.open();
+            let mut apply_open_cid = None;
+            while apply_open_cid.is_none() {
+                let (to, frame) = h.local.recv().await.unwrap();
+                let value: Value = wire::decode_frame(&frame).unwrap();
+                let fields = value.as_map().unwrap();
+                let field = |name: &str| {
+                    fields
+                        .iter()
+                        .find(|(key, _)| key.as_str() == Some(name))
+                        .map(|(_, value)| value)
+                        .unwrap()
+                };
+                let kind = field("type").as_str().unwrap();
+                let cid = field("cid").as_str().unwrap();
+                if kind == "open" && to == "apply" {
+                    apply_open_cid = Some(cid.to_string());
+                    break;
+                }
+                let mut reply = startup_reply(kind, cid);
+                if kind == "hello"
+                    && let LocalReply::Ack { append_timeout, .. } = &mut reply
+                {
+                    *append_timeout = Some(h.append_timeout);
+                }
+                h.gate
+                    .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
+                    .unwrap();
             }
-            let mut reply = startup_reply(kind, cid);
-            if kind == "hello"
-                && let LocalReply::Ack { append_timeout, .. } = &mut reply
-            {
-                *append_timeout = Some(h.append_timeout);
+            for _ in 0..4 {
+                h.trigger();
             }
+            tokio::task::yield_now().await;
+            let reply = startup_reply("open", apply_open_cid.as_deref().unwrap());
             h.gate
-                .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
+                .on_receive(wire::encode_frame(&reply).unwrap(), Some("apply"))
                 .unwrap();
-        }
-        for _ in 0..4 {
-            h.trigger();
-        }
-        tokio::task::yield_now().await;
-        let reply = startup_reply("open", apply_open_cid.as_deref().unwrap());
-        h.gate
-            .on_receive(wire::encode_frame(&reply).unwrap(), Some("apply"))
-            .unwrap();
-        let err = opening.await.unwrap_err();
-        assert_eq!(err.code, Some(Code::SendError));
-        assert!(h.gate.is_stopped());
-        assert_eq!(h.errors.recv().await.unwrap().code, Some(Code::SendError));
-        h.close().await;
-        driver.abort();
-    })
-    .await;
+            let err = opening.await.unwrap_err();
+            assert_eq!(err.code, Some(Code::SendError));
+            assert!(h.gate.is_stopped());
+            assert_eq!(h.errors.recv().await.unwrap().code, Some(Code::SendError));
+            h.close().await;
+            driver.abort();
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1195,11 +1198,7 @@ async fn gate_rejects_oversized_append_with_argument_illegal_and_internal_codes_
                 Some(Code::ArgumentIllegal)
             );
             assert_eq!(
-                h.gate
-                    .append_batch(vec![oversized])
-                    .await
-                    .unwrap_err()
-                    .code,
+                h.gate.append_batch(vec![oversized]).await.unwrap_err().code,
                 Some(Code::ArgumentIllegal)
             );
             assert!(h.gate.is_open());

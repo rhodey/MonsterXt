@@ -888,7 +888,8 @@ fn terminal_cleanup_errors_observe_stopped_and_reentrant_close_keeps_failure() {
 }
 
 #[test]
-fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_handle_drains_cleanly() {
+fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_handle_drains_cleanly()
+ {
     run(async {
         // 1. close(false) stops Gate admission synchronously before yielding.
         {
@@ -905,7 +906,10 @@ fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_ha
             supervisor.open().await?;
             let gate = supervisor.gate().unwrap();
             let closing = supervisor.close(false);
-            assert!(!gate.is_open(), "close must stop Gate admission synchronously");
+            assert!(
+                !gate.is_open(),
+                "close must stop Gate admission synchronously"
+            );
             closing.await?;
             task.await.unwrap();
         }

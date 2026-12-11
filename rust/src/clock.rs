@@ -350,7 +350,8 @@ impl RunClock {
         }
         if self.role == Some(State::Leader) {
             let origin = self.run_origin.unwrap_or(0);
-            let elapsed = u64::try_from(((self.mono)() as i128 - origin).max(0)).unwrap_or(u64::MAX);
+            let elapsed =
+                u64::try_from(((self.mono)() as i128 - origin).max(0)).unwrap_or(u64::MAX);
             let value = elapsed.max(self.last_now);
             self.last_now = value;
             return Ok(Some(value));

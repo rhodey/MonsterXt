@@ -519,8 +519,8 @@ impl<G: Guest> Apply<G> {
                 continue;
             }
             let request = match parse_request(&incoming.frame) {
-                ( _, Ok(request) ) => request,
-                ( correlation, Err(error) ) => {
+                (_, Ok(request)) => request,
+                (correlation, Err(error)) => {
                     if let Some((cid, tick_count)) = correlation {
                         let _ = send_reply(&mut send, error_reply(cid, tick_count, error.clone()));
                     }

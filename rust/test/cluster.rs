@@ -206,12 +206,8 @@ async fn run_survives_leader_crash_preserves_state_and_repairs_restarted_leader(
             assert_eq!(run3, run1);
             assert_eq!(v3, 60);
 
-            let survivors: Vec<String> = c
-                .ids
-                .iter()
-                .filter(|id| **id != leader1)
-                .cloned()
-                .collect();
+            let survivors: Vec<String> =
+                c.ids.iter().filter(|id| **id != leader1).cloned().collect();
             for id in &survivors {
                 c.value(id, 60).await;
             }

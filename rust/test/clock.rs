@@ -817,13 +817,35 @@ fn run_clock_enforces_max_sample_bytes_alongside_max_samples() {
         .on_status(&status(State::Leader, Some("a"), Some(RUN1)))
         .unwrap();
     now.set(100);
-    assert!(clock.sample(Bytes::from(vec![1; 4]), true).unwrap().2.is_none());
+    assert!(
+        clock
+            .sample(Bytes::from(vec![1; 4]), true)
+            .unwrap()
+            .2
+            .is_none()
+    );
     now.set(200);
-    assert!(clock.sample(Bytes::from(vec![2; 4]), true).unwrap().2.is_none());
+    assert!(
+        clock
+            .sample(Bytes::from(vec![2; 4]), true)
+            .unwrap()
+            .2
+            .is_none()
+    );
     now.set(300);
-    assert!(clock.sample(Bytes::from(vec![3; 5]), true).unwrap().2.is_some());
+    assert!(
+        clock
+            .sample(Bytes::from(vec![3; 5]), true)
+            .unwrap()
+            .2
+            .is_some()
+    );
     now.set(400);
-    let warn = clock.sample(Bytes::from(vec![4; 11]), true).unwrap().2.unwrap();
+    let warn = clock
+        .sample(Bytes::from(vec![4; 11]), true)
+        .unwrap()
+        .2
+        .unwrap();
     assert!(warn.message.contains("maximum sample bytes"));
     let (_, drained) = clock.samples(true).unwrap().unwrap();
     let lengths: Vec<usize> = drained.into_iter().map(|(_, _, b)| b.len()).collect();

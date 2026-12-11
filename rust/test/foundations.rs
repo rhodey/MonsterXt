@@ -413,7 +413,10 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
             }),
         },
     };
-    assert_eq!(bad_apply.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    assert_eq!(
+        bad_apply.validate().unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
 
     assert_eq!(
         RepairOptions {
@@ -444,7 +447,10 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         disagree: vec!["b".into()],
         values: None,
     };
-    assert_eq!(overlap.validate(&nodes, "a").unwrap_err().code, Some(Code::RpcIllegal));
+    assert_eq!(
+        overlap.validate(&nodes, "a").unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
     let bogus_no_quorum = Event::Sync {
         status,
         cmd_seq: 1,

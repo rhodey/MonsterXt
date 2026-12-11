@@ -439,8 +439,15 @@ fn target_warns_and_retries_on_negative_and_mismatched_repair_seq() {
             },
         },
     );
-    assert!(p.procs.iter().all(|proc| proc.is_open() && proc.fatal_error().is_none()));
-    assert_eq!(warnings.borrow().last().copied(), Some(Some(Code::RpcIllegal)));
+    assert!(
+        p.procs
+            .iter()
+            .all(|proc| proc.is_open() && proc.fatal_error().is_none())
+    );
+    assert_eq!(
+        warnings.borrow().last().copied(),
+        Some(Some(Code::RpcIllegal))
+    );
     let retry_out = p.at(p.now + 200);
     assert!(
         rpc(&retry_out, "b", "repair_request").cid().is_some(),
@@ -502,8 +509,15 @@ fn target_warns_and_retries_on_negative_and_mismatched_repair_seq() {
             },
         },
     );
-    assert!(p2.procs.iter().all(|proc| proc.is_open() && proc.fatal_error().is_none()));
-    assert_eq!(warnings2.borrow().last().copied(), Some(Some(Code::RpcIllegal)));
+    assert!(
+        p2.procs
+            .iter()
+            .all(|proc| proc.is_open() && proc.fatal_error().is_none())
+    );
+    assert_eq!(
+        warnings2.borrow().last().copied(),
+        Some(Some(Code::RpcIllegal))
+    );
     let retry_status = p2.at(p2.now + 200);
     assert!(
         rpc(&retry_status, "b", "repair_status").cid().is_some(),
