@@ -10,5 +10,8 @@ example3/data/
 doc/
 .cargo/
 rust/
+demo/
 /target/
+log.txt
+AGENTS.md
 PLAN.md

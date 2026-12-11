@@ -70,6 +70,10 @@ pub mod peer {
 pub struct VoteRequest {
     #[prost(int64, optional, tag="1")]
     pub term: ::core::option::Option<i64>,
+    #[prost(sint64, optional, tag="2")]
+    pub term_p: ::core::option::Option<i64>,
+    #[prost(sint64, optional, tag="3")]
+    pub seq_p: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Vote {
@@ -77,6 +81,13 @@ pub struct Vote {
     pub term: ::core::option::Option<i64>,
     #[prost(bool, optional, tag="2")]
     pub vote_granted: ::core::option::Option<bool>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AppendEntry {
+    #[prost(int64, optional, tag="1")]
+    pub term: ::core::option::Option<i64>,
+    #[prost(bytes="bytes", tag="2")]
+    pub entry: ::prost::bytes::Bytes,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Append {
@@ -89,12 +100,14 @@ pub struct Append {
     #[prost(bool, optional, tag="4")]
     pub repair_required: ::core::option::Option<bool>,
     #[prost(bool, optional, tag="5")]
-    pub established: ::core::option::Option<bool>,
+    pub run_active: ::core::option::Option<bool>,
     /// Heartbeats carry repl_cancelled. Data appends carry encoded log entries.
     #[prost(bool, optional, tag="6")]
     pub repl_cancelled: ::core::option::Option<bool>,
-    #[prost(bytes="bytes", repeated, tag="7")]
-    pub data: ::prost::alloc::vec::Vec<::prost::bytes::Bytes>,
+    #[prost(message, repeated, tag="7")]
+    pub data: ::prost::alloc::vec::Vec<AppendEntry>,
+    #[prost(sint64, optional, tag="8")]
+    pub term_p: ::core::option::Option<i64>,
 }
 /// A one-way commit position for a follower already serving this run.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

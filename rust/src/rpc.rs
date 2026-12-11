@@ -55,6 +55,10 @@ pub enum Rpc {
     VoteRequest {
         cid: u64,
         term: i64,
+        #[serde(rename = "termP")]
+        term_p: i64,
+        #[serde(rename = "seqP")]
+        seq_p: i64,
     },
     Vote {
         cid: u64,
@@ -71,11 +75,14 @@ pub enum Rpc {
         term: i64,
         #[serde(rename = "seqP")]
         seq_p: i64,
+        #[serde(rename = "termP")]
+        term_p: i64,
         #[serde(rename = "commitSeq")]
         commit_seq: i64,
         #[serde(rename = "repairRequired")]
         repair_required: bool,
-        established: bool,
+        #[serde(rename = "runActive")]
+        run_active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<Vec<LogEntry>>,
         #[serde(
@@ -180,18 +187,26 @@ impl Rpc {
         let valid = self.cid().is_none_or(|cid| cid >= 1)
             && self.term().is_none_or(|term| term >= 0)
             && match self {
+                Self::VoteRequest { term_p, seq_p, .. } => {
+                    *term_p >= -1 && *seq_p >= -1 && (*seq_p == -1) == (*term_p == -1)
+                }
                 Self::Append {
+                    term,
                     seq_p,
+                    term_p,
                     commit_seq,
                     data,
                     repl_cancelled,
                     ..
                 } => {
                     *seq_p >= -1
+                        && *seq_p < i64::MAX
+                        && *term_p >= -1
                         && *commit_seq >= -1
                         && match data {
                             Some(data) => {
                                 !data.is_empty()
+                                    && data.iter().all(|item| item.term >= 0 && item.term <= *term)
                                     && repl_cancelled.is_none()
                                     && i64::try_from(data.len())
                                         .ok()

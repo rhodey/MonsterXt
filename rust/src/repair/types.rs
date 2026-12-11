@@ -31,7 +31,11 @@ impl Default for RepairOptions {
 }
 impl RepairOptions {
     pub fn validate(&self) -> Result<()> {
-        if self.pages == 0 || self.timeout == 0 || self.timeout > i64::MAX as u64 {
+        if self.pages == 0
+            || self.pages > 0xffff_fffe
+            || self.timeout == 0
+            || self.timeout > i64::MAX as u64
+        {
             Err(Error::new(
                 Code::ArgumentIllegal,
                 "repair options must be positive",
@@ -181,10 +185,8 @@ impl RepairInput {
             | Self::RepairRamReadResult { reply }
             | Self::RepairRamReleaseResult { reply }
             | Self::RepairRamStageResult { reply } => {
-                if !crate::rpc::field(reply, "cid")
-                    .and_then(crate::Value::as_str)
-                    .is_some_and(is_cid)
-                {
+                let decoded: crate::local::LocalReply = crate::local::decode_value(reply.clone())?;
+                if !is_cid(decoded.cid()) {
                     return Err(Error::new(Code::RpcIllegal, "repair reply cid is illegal"));
                 }
             }

@@ -1,4 +1,3 @@
-import { pack } from 'msgpackr'
 import { z } from 'zod'
 import * as Err from './error.js'
 import { schemas, validate, asBuffer, CMD_CHK_BYTES, cmdHash, hashParts } from './util.js'
@@ -38,7 +37,8 @@ const eventSchemas = {
   commit: eventSchema.extend({ seq: schemas.nonnegativeSeq }),
   cmd: eventSchema.extend({ cmdSeq: schemas.nonnegativeSeq, cmdCount: z.number().int().min(0) }),
   sync: eventSchema.extend({ cmdSeq: schemas.nonnegativeSeq, syncSeq: schemas.nonnegativeSeq,
-    quorum: z.boolean(), agree: z.array(schemas.id), disagree: z.array(schemas.id) }),
+    quorum: z.boolean(), agree: z.array(schemas.id), disagree: z.array(schemas.id),
+    values: z.array(schemas.bytes).nullable() }),
 }
 const executeSchema = requestSchema.extend({ type: z.literal('execute'), run: schemas.run,
   seq: schemas.nonnegativeSeq, tickCount: schemas.tickCount,
@@ -72,12 +72,12 @@ const monsterSchemas = {
   outcomeReport: z.looseObject({ cmdSeq: schemas.nonnegativeSeq, digest: schemas.digest })
 }
 
-const digestEntry = (run, seq, buffer) => hashParts(pack([run, seq]), buffer).subarray(0, CMD_CHK_BYTES)
+const digestEntry = (run, seq, buffer) => hashParts(wire.encodePayload([run, seq]), buffer).subarray(0, CMD_CHK_BYTES)
 // Use the same sequence encoding in msgpackr and rmp-serde, including above 2^53.
 const digestCmd = (run, seq, moduleHash, ramHash, outcomes) =>
-  cmdHash(pack([run, seq.toString(), moduleHash, ramHash, outcomes]))
+  cmdHash(wire.encodePayload([run, seq.toString(), moduleHash, ramHash, outcomes]))
 const digestCheckpoint = (run, seq, moduleHash, ramHash) =>
-  cmdHash(pack([run, seq.toString(), moduleHash, ramHash]))
+  cmdHash(wire.encodePayload([run, seq.toString(), moduleHash, ramHash]))
 function normalizeKeepOptions(opts = {}) {
   const { keepTarget = 10_000, keepTrigger = 12_000 } = opts
   if (keepTarget === 0) return null
@@ -122,10 +122,13 @@ function validateSyncEntry(node, entry) {
   }
   return { agree: entry.agree, disagree: entry.disagree }
 }
-function validateCommandResult(msg, count) {
+const commandBytes = (items, nodes) =>
+  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
+
+function validateCommandResult(msg, count, lengthCode = Err.MONSTER_ILLEGAL) {
   validate(monsterSchemas.commandResult, msg, 'command result')
   if (msg.results.length !== count)
-    throw new Err.ErrorWithCode('command result count is illegal', Err.MONSTER_ILLEGAL)
+    throw new Err.ErrorWithCode('command result count is illegal', lengthCode)
   return msg
 }
 const validateOutcomeRequestMsg = (msg) => validate(monsterSchemas.outcomeRequest, msg, 'outcome request')
@@ -171,7 +174,9 @@ function validateLocalAckErr(message, request, role) {
 }
 
 function validateEvent(message, nodes, id) {
-  const schema = eventSchemas[message?.type] ?? eventSchema
+  const type = message?.type
+  const schema = typeof type === 'string' && Object.hasOwn(eventSchemas, type)
+    ? eventSchemas[type] : eventSchema
   validate(schema, message, 'event')
   const { leader, followers } = message.status
   if (leader !== null && !nodes.includes(leader)) { fail('event leader is illegal') }
@@ -183,6 +188,13 @@ function validateEvent(message, nodes, id) {
       if (!message[name].every((peer, index) => nodes.includes(peer) && (index === 0 || message[name][index - 1] < peer))) {
         fail(`sync event ${name} is illegal`)
       }
+    }
+    if ((!message.quorum && message.agree.length > 0) ||
+        message.agree.some((peer) => message.disagree.includes(peer))) {
+      fail('sync event decision is illegal')
+    }
+    if (!message.quorum && message.values !== null) {
+      fail('sync event values require quorum')
     }
   }
   return message
@@ -206,7 +218,7 @@ function parseProcRequest(message, id, nodes) {
 export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
-  parseOutput, validateEvent, validateCommandResult, decodeEntry,
+  parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
   asBuffer, digestCheckpoint, digestCmd, digestEntry, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg, validateCmdEntry, validateSyncEntry,
   normalizeKeepOptions,

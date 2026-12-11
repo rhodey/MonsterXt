@@ -90,7 +90,8 @@ impl Engine {
         let Some(donor) = &mut self.repair.donor else {
             return Ok(false);
         };
-        if donor.phase == DonorPhase::Copy
+        if self.repair_state != crate::monster::REPAIR_NONE
+            || donor.phase == DonorPhase::Copy
             || self.leader_command.is_some()
             || self.pending_command.is_some()
             || self.pending_apply.is_some()
@@ -98,6 +99,7 @@ impl Engine {
             return Ok(false);
         }
         if donor.phase == DonorPhase::Queued
+            && self.commit_term == self.term
             && self.applied_seq == self.commit_seq
             && ctx.store.log.seq == self.commit_seq
         {
@@ -121,16 +123,27 @@ impl Engine {
         target: &str,
         nonce: &str,
     ) -> Result<()> {
+        if seq == 0 {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary precedes run",
+            ));
+        }
+        if self.pending_command.is_some() {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary while a CMD is pending",
+            ));
+        }
         self.advance_applied(ctx, seq, hash)?;
         let run = self.run.clone().expect("active run");
         if self.state == State::Leader {
             if !self.repair.donor.as_ref().is_some_and(|donor| {
                 donor.seq == Some(seq) && donor.target == target && donor.nonce == nonce
             }) {
-                return Err(Error::new(
-                    Code::MonsterIllegal,
-                    "repair marker has no active request",
-                ));
+                // Inherited repair_begin marker from a previous leader on this run; no-op.
+                ctx.executor.enqueue(Task::ApplyReady);
+                return Ok(());
             }
             self.repair.capture = Some((run.clone(), seq));
             let cid = self.random.cid();
@@ -204,7 +217,7 @@ impl Engine {
         Ok(())
     }
     fn admit_repair(&mut self, ctx: &mut Context<'_>, from: &str, nonce: &str) -> Result<()> {
-        if self.state != State::Leader || !self.ready || !self.established {
+        if self.state != State::Leader || !self.ready || !self.run_active {
             return Err(Error::new(Code::NotLeader, "repair donor is unavailable"));
         }
         if self
@@ -544,7 +557,7 @@ impl Engine {
         } = reply
         else {
             return Err(Error::new(
-                Code::MonsterIllegal,
+                Code::RpcIllegal,
                 "repair RAM pin result is illegal",
             ));
         };

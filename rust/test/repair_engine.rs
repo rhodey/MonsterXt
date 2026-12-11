@@ -227,9 +227,10 @@ fn reporting_follower() -> (Protocol, Rpc) {
             cid: 1,
             term: 1,
             seq_p: 0,
+            term_p: 0,
             commit_seq: 0,
             repair_required: false,
-            established: false,
+            run_active: false,
             repl_cancelled: Some(false),
             data: None,
         },
@@ -238,11 +239,13 @@ fn reporting_follower() -> (Protocol, Rpc) {
         cid: 2,
         term: 1,
         seq_p: 0,
+        term_p: 0,
         commit_seq: 1,
         repair_required: false,
-        established: true,
+        run_active: true,
         repl_cancelled: None,
         data: Some(vec![LogEntry {
+            term: 1,
             entry: Entry::RepairBegin {
                 target: "b".into(),
                 repair_nonce: run_id("b"),
@@ -288,6 +291,7 @@ fn next_applied_command_invalidates_pending_report_retry() {
     let (mut p, _) = reporting_follower();
     p.at(90);
     let data = LogEntry {
+        term: 1,
         entry: Entry::Cmd {
             items: vec![Bytes::new()],
             match_index: vec![1, 1, 1],
@@ -301,13 +305,222 @@ fn next_applied_command_invalidates_pending_report_retry() {
             cid: 3,
             term: 1,
             seq_p: 1,
+            term_p: 1,
             commit_seq: 2,
             repair_required: false,
-            established: true,
+            run_active: true,
             data: Some(vec![data]),
             repl_cancelled: None,
         },
     );
     assert!(named(&cmd, "execute").is_some());
     assert!(named(&p.at(120), "repair_report").is_none());
+}
+#[test]
+fn repair_input_validate_rejects_malformed_reply_shape() {
+    let bad = RepairInput::RepairRamPinResult {
+        reply: Value::Map(vec![
+            ("cid".into(), "0123456789abcdef0123456789abcdef".into()),
+            ("type".into(), "bogus".into()),
+        ]),
+    };
+    assert_eq!(bad.validate().unwrap_err().code, Some(Code::RpcIllegal));
+}
+#[test]
+fn repair_begin_while_cmd_is_pending_is_corrupt() {
+    use monsterxt::{Bytes, log::LogEntry, protocol::Entry};
+    let mut p = Protocol::new(&["a", "b", "c"], Options::default());
+    let run = run_id("b");
+    p.peer(
+        "b",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 1,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 0,
+            repair_required: false,
+            run_active: false,
+            repl_cancelled: Some(false),
+            data: None,
+        },
+    );
+    let cmd_out = p.send(
+        "b",
+        Rpc::Append {
+            cid: 2,
+            term: 1,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 1,
+            repair_required: false,
+            run_active: true,
+            repl_cancelled: None,
+            data: Some(vec![LogEntry {
+                term: 1,
+                entry: Entry::Cmd {
+                    items: vec![Bytes::from_static(b"x")],
+                    match_index: vec![0, 0, 0],
+                }
+                .encode()
+                .unwrap(),
+            }]),
+        },
+    );
+    p.execute(&cmd_out);
+    // Now pending_command is set (seq 1). Appending RepairBegin at seq 2 before SYNC must fail with MonsterCorrupt.
+    p.send(
+        "b",
+        Rpc::Append {
+            cid: 3,
+            term: 1,
+            seq_p: 1,
+            term_p: 1,
+            commit_seq: 2,
+            repair_required: false,
+            run_active: true,
+            repl_cancelled: None,
+            data: Some(vec![LogEntry {
+                term: 1,
+                entry: Entry::RepairBegin {
+                    target: "c".into(),
+                    repair_nonce: run_id("c"),
+                }
+                .encode()
+                .unwrap(),
+            }]),
+        },
+    );
+    assert_eq!(
+        p.procs[0].fatal_error().and_then(|e| e.code),
+        Some(Code::MonsterCorrupt)
+    );
+}
+#[test]
+fn target_warns_and_retries_on_negative_and_mismatched_repair_seq() {
+    use monsterxt::rpc::ReplyFields;
+    use std::{cell::RefCell, rc::Rc};
+
+    // Negative seq on repair_request ACK warns with RpcIllegal and retries without crashing Proc.
+    let mut p = Protocol::new(&["a", "b", "c"], Options::default());
+    let warnings = Rc::new(RefCell::new(Vec::new()));
+    let w = warnings.clone();
+    p.procs[0]
+        .diagnostics
+        .on_warn(move |err| w.borrow_mut().push(err.code));
+    let run = run_id("b");
+    let out = p.peer(
+        "b",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 1,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 0,
+            repair_required: true,
+            run_active: true,
+            repl_cancelled: Some(false),
+            data: None,
+        },
+    );
+    let req_cid = rpc(&out, "b", "repair_request").cid().unwrap();
+    p.peer(
+        "b",
+        Some(run.clone()),
+        Rpc::Ack {
+            cid: req_cid,
+            term: 1,
+            fields: ReplyFields {
+                seq: Some(-1),
+                ready: Some(false),
+                ..Default::default()
+            },
+        },
+    );
+    assert!(
+        p.procs
+            .iter()
+            .all(|proc| proc.is_open() && proc.fatal_error().is_none())
+    );
+    assert_eq!(
+        warnings.borrow().last().copied(),
+        Some(Some(Code::RpcIllegal))
+    );
+    let retry_out = p.at(p.now + 200);
+    assert!(
+        rpc(&retry_out, "b", "repair_request").cid().is_some(),
+        "negative seq schedules bounded retry"
+    );
+
+    // Mismatched seq between repair_request ACK and repair_status ACK warns and retries cleanly.
+    let mut p2 = Protocol::new(&["a", "b", "c"], Options::default());
+    let warnings2 = Rc::new(RefCell::new(Vec::new()));
+    let w2 = warnings2.clone();
+    p2.procs[0]
+        .diagnostics
+        .on_warn(move |err| w2.borrow_mut().push(err.code));
+    let out2 = p2.peer(
+        "b",
+        Some(run.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 1,
+            seq_p: 0,
+            term_p: 0,
+            commit_seq: 0,
+            repair_required: true,
+            run_active: true,
+            repl_cancelled: Some(false),
+            data: None,
+        },
+    );
+    let req_cid2 = rpc(&out2, "b", "repair_request").cid().unwrap();
+    let status_out = p2.peer(
+        "b",
+        Some(run.clone()),
+        Rpc::Ack {
+            cid: req_cid2,
+            term: 1,
+            fields: ReplyFields {
+                seq: Some(5),
+                ready: Some(false),
+                ..Default::default()
+            },
+        },
+    );
+    let status_cid = rpc(&status_out, "b", "repair_status").cid().unwrap();
+    p2.peer(
+        "b",
+        Some(run),
+        Rpc::Ack {
+            cid: status_cid,
+            term: 1,
+            fields: ReplyFields {
+                seq: Some(6),
+                ready: Some(true),
+                checkpoint_digest: Some([1; 16].into()),
+                db1_hash: Some([2; 16].into()),
+                db1_pages: Some(1),
+                ram_size: Some(0),
+                repair_pages: Some(1),
+                ..Default::default()
+            },
+        },
+    );
+    assert!(
+        p2.procs
+            .iter()
+            .all(|proc| proc.is_open() && proc.fatal_error().is_none())
+    );
+    assert_eq!(
+        warnings2.borrow().last().copied(),
+        Some(Some(Code::RpcIllegal))
+    );
+    let retry_status = p2.at(p2.now + 200);
+    assert!(
+        rpc(&retry_status, "b", "repair_status").cid().is_some(),
+        "mismatched seq schedules bounded status retry"
+    );
 }

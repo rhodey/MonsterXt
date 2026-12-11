@@ -5,7 +5,7 @@ Trivial helpers are omitted; nested callbacks are covered by their enclosing fun
 
 ## `start`
 
-Starts a target repair attempt or repeats an installed confirmation. Total deadline expiry is fatal with `REPAIR_TIMEOUT`.
+Starts a target repair attempt, switches donor cleanly if a new leader announces the same run before installation begins, or repeats an installed confirmation. Total deadline expiry is fatal with `REPAIR_TIMEOUT`.
 
 ### findings
 
@@ -33,7 +33,7 @@ Collects ordered DB1 page groups from the donor.
 
 ### findings
 
-- **Accepted memory cost:** the target collects a complete DB1 image before installation.
+- **Accepted memory cost:** the target collects a complete DB1 image before installation, and installation transiently holds up to 3×–4× DB1 in RAM (collected pages/concat buffer, deserialized target DB, and re-serialized verification image). Users should size retention and memory configs accordingly for their systems.
 
 ## `readRam`
 

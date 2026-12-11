@@ -191,6 +191,10 @@ impl Proc {
         }
     }
 
+    fn send_best_effort(&mut self, reply: LocalReply) {
+        let _ = wire::encode_frame(&reply).and_then(|frame| (self.local_send)("gate", frame));
+    }
+
     fn startup_request(&mut self, request: StartupRequest) -> Result<()> {
         if !is_cid(request.cid()) {
             return Err(Error::new(Code::RpcIllegal, "Proc request cid is illegal"));
@@ -417,12 +421,18 @@ impl Proc {
             .after_commit(&self.store, &mut self.repair1)?;
         if let Some(error) = fatal_error {
             if repair_code.is_none() {
+                self.send_best_effort(LocalReply::Err {
+                    cid: input.cid,
+                    tick_count: None,
+                    error: error.clone().without_stack(),
+                });
                 self.fatal(error);
                 return Ok(());
             }
             // Remain alive for Gate's two-Proc agreement and Supervisor cleanup.
             self.fenced = true;
             self.engine.as_mut().unwrap().stop();
+            self.repair1.close();
             self.executor.clear();
             diagnostics.push(Diagnostic::Error(error));
         }
@@ -498,18 +508,28 @@ impl Proc {
             Ok(Err(error)) => {
                 if !self.stopped {
                     if let Some(cid) = request_cid {
-                        let mut reported = error.clone();
-                        reported.stack = None;
-                        self.send_reply(LocalReply::Err {
+                        self.send_best_effort(LocalReply::Err {
                             cid,
                             tick_count: None,
-                            error: reported,
+                            error: error.clone().without_stack(),
                         });
                     }
                     self.fatal(error);
                 }
             }
-            Err(panic) => self.fatal(panic_error(panic)),
+            Err(panic) => {
+                let error = panic_error(panic);
+                if !self.stopped {
+                    if let Some(cid) = request_cid {
+                        self.send_best_effort(LocalReply::Err {
+                            cid,
+                            tick_count: None,
+                            error: error.clone().without_stack(),
+                        });
+                    }
+                    self.fatal(error);
+                }
+            }
         }
     }
 

@@ -144,7 +144,7 @@ fn pruning_happens_after_sync_and_preserves_two_applied_entries() {
 }
 
 #[test]
-fn attached_follower_times_out_without_campaigning_again_and_forward_wait_is_soft() {
+fn attached_follower_campaigns_on_same_run_after_election_timeout_and_forward_wait_is_soft() {
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
@@ -157,13 +157,14 @@ fn attached_follower_times_out_without_campaigning_again_and_forward_wait_is_sof
         cid: 1,
         term: 5,
         seq_p: 0,
+        term_p: 0,
         commit_seq: 0,
         repair_required: false,
-        established: false,
+        run_active: false,
         data: None,
         repl_cancelled: Some(false),
     };
-    p.peer("b", Some(leader), hb);
+    p.peer("b", Some(leader.clone()), hb);
     let forwarded = p.append("forward");
     assert!(named(&forwarded, "fwd_cmd").is_some());
     let timeout = p.at(52);
@@ -174,6 +175,18 @@ fn attached_follower_times_out_without_campaigning_again_and_forward_wait_is_sof
     );
     assert!(!matching(&timeout, Code::NotLeader));
     let lost = p.at(400);
-    assert!(matching(&lost, Code::NotLeader));
-    assert!(named(&lost, "vote_request").is_none());
+    assert!(!matching(&lost, Code::NotLeader));
+    assert!(matches!(
+        rpc(&lost, "b", "vote_request"),
+        Rpc::VoteRequest {
+            term: 6,
+            term_p: 0,
+            seq_p: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        p.status.as_ref().unwrap().run.as_deref(),
+        Some(leader.as_str())
+    );
 }

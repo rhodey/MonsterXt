@@ -1,0 +1,1218 @@
+use bytes::Bytes;
+use futures_util::FutureExt;
+use monsterxt::{
+    apply::{Apply, Guest, Program, WasmGuest},
+    error::{Code, Error, Result},
+    gate::{EventKind, Gate, GateEvent, GateOptions},
+    local::{COMPONENTS, Received, SendFrame},
+    net::{
+        ipc::{IpcEndpoint, IpcNamespace, IpcOptions, cleanup_namespace},
+        lifeline::{LifetimePipe, ParentLifetime},
+        tcpcluster::{TcpCluster, TcpOptions, TcpPeer},
+    },
+    proc::Proc,
+    protocol::{Hash, State},
+    storage::ProcRole,
+    supervisor::{ChildSpec, Setup, Supervisor, SupervisorOptions},
+};
+use monsterxt_demo_cluster::{
+    autopilot::{
+        COMMAND_INPUT_SIZE, command_mission_seq, decode_control_output, encode_command_batch,
+        encode_command_input_with_crc, encode_sensor_input, imu_sample_crc32, verify_command_crc,
+    },
+    protocol::{
+        NodeToSim, PollXtReply, SamplePayload, SimToNode, WorkerPids, decode_sample_wire,
+        encode_imu_sample, encode_rf_cmd_sample,
+    },
+    superlink::SuperLink,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    env,
+    ffi::OsString,
+    net::{SocketAddr, UdpSocket as StdUdpSocket},
+    os::fd::RawFd,
+    panic::AssertUnwindSafe,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::UdpSocket,
+    signal::unix::{SignalKind, signal},
+    sync::{mpsc, oneshot},
+    task::LocalSet,
+};
+
+const NODES: [&str; 3] = ["1", "2", "3"];
+
+// TDMA schedule on MonsterXt's synchronized RunClock (gate.now()):
+//   - All 3 nodes poll their IMU/RF peripherals together at phase 0 ms (mod 33 ms).
+//   - The leader drains Gate::samples() at phase +12 ms so followers' samples arrive first.
+const TDMA_PERIOD_NS: u64 = 33_000_000;
+const TDMA_POLL_PHASE_NS: u64 = 0;
+const TDMA_FLIGHT_PHASE_NS: u64 = 12_000_000;
+const IMU_FRESHNESS_WINDOW: Duration = Duration::from_millis(100);
+
+fn next_tdma_delay(gate: Option<&Gate>, period_ns: u64, phase_ns: u64) -> Duration {
+    if let Some(Ok(Some(now_ns))) = gate.map(Gate::now) {
+        let rem = now_ns % period_ns;
+        let mut wait_ns = if rem < phase_ns {
+            phase_ns - rem
+        } else {
+            period_ns - rem + phase_ns
+        };
+        if wait_ns < 2_000_000 {
+            wait_ns += period_ns;
+        }
+        return Duration::from_nanos(wait_ns);
+    }
+    Duration::from_nanos(period_ns)
+}
+
+static CORRUPT_NEXT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigusr1(_sig: libc::c_int) {
+    CORRUPT_NEXT.store(true, Ordering::SeqCst);
+}
+
+fn error(message: impl Into<String>) -> Error {
+    Error::new(Code::SupervisorError, message)
+}
+
+fn send_error(err: std::io::Error) -> Error {
+    Error::new(Code::SendError, err.to_string())
+}
+
+fn join_error(err: tokio::task::JoinError) -> Error {
+    Error::new(Code::SupervisorError, err.to_string())
+}
+
+fn endpoints(role: &str) -> (String, String) {
+    (format!("gate-{role}"), format!("{role}-gate"))
+}
+
+fn laptop_timeouts_enabled() -> bool {
+    env::var_os("MONSTERXT_LAPTOP_TIMEOUTS").is_some()
+}
+
+fn proc_options() -> monsterxt::proc::Options {
+    let mut opts = monsterxt::proc::Options::default();
+    if laptop_timeouts_enabled() {
+        opts.protocol.election_timeout = 450;
+        opts.protocol.append_timeout = 600;
+        opts.local_timeout = Duration::from_millis(800);
+    }
+    opts
+}
+
+fn gate_options() -> GateOptions {
+    let mut opts = GateOptions::default();
+    if laptop_timeouts_enabled() {
+        opts.local_timeout = Duration::from_millis(800);
+        opts.apply_timeout = Some(Duration::from_millis(800));
+    } else {
+        opts.apply_timeout = Some(Duration::from_millis(250));
+    }
+    opts
+}
+
+struct ChildArgs {
+    role: String,
+    id: String,
+    wasm_path: PathBuf,
+    namespace: IpcNamespace,
+    parent_fd: RawFd,
+}
+
+impl ChildArgs {
+    fn parse(args: &[String]) -> Result<Self> {
+        if args.len() != 6 || !NODES.contains(&args[1].as_str()) {
+            return Err(Error::new(
+                Code::ArgumentIllegal,
+                "expected <role> <id> <wasm> <ipc_dir> <ipc_prefix> <parent_fd>",
+            ));
+        }
+        Ok(Self {
+            role: args[0].clone(),
+            id: args[1].clone(),
+            wasm_path: PathBuf::from(&args[2]),
+            namespace: IpcNamespace {
+                directory: PathBuf::from(&args[3]),
+                prefix: args[4].clone(),
+            },
+            parent_fd: args[5]
+                .parse()
+                .map_err(|_| Error::new(Code::ArgumentIllegal, "invalid parent fd"))?,
+        })
+    }
+}
+
+fn child_endpoint(args: &ChildArgs, role: &str) -> Result<IpcEndpoint> {
+    let (to_child, to_gate) = endpoints(role);
+    // SAFETY: Parent maps inherited IPC descriptors starting at 4 (lifeline pipe is 3).
+    Ok(unsafe {
+        IpcEndpoint::from_inherited(
+            &to_child,
+            &to_gate,
+            IpcOptions {
+                namespace: Some(args.namespace.clone()),
+                ..IpcOptions::default()
+            },
+            4,
+        )
+    }?)
+}
+
+fn parent_lifetime(args: &ChildArgs) -> Result<ParentLifetime> {
+    // SAFETY: Parent maps lifeline pipe read end to args.parent_fd.
+    Ok(unsafe { ParentLifetime::from_inherited(args.parent_fd) }?)
+}
+
+fn read_worker_pids(dir: &Path) -> WorkerPids {
+    let mut workers = BTreeMap::new();
+    for role in COMPONENTS {
+        if let Ok(text) = std::fs::read_to_string(dir.join(format!("{role}.pid")))
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            workers.insert((*role).to_string(), pid);
+        }
+    }
+    WorkerPids {
+        node_pid: std::process::id(),
+        ipc_dir: dir.to_string_lossy().into_owned(),
+        workers,
+    }
+}
+
+/// Wraps WasmGuest so SIGUSR1 flips a real bit in WASM linear memory on the next step,
+/// forcing MonsterXt's RAM hash check to detect corruption and run live online repair.
+struct FaultableGuest {
+    inner: WasmGuest,
+    id: String,
+}
+
+impl Guest for FaultableGuest {
+    fn init(&mut self) -> Result<()> {
+        self.inner.init()
+    }
+
+    async fn step(&mut self, input: &[u8], seq: u64, idx: u32) -> Result<Bytes> {
+        let mut out = self.inner.step(input, seq, idx).await?;
+        if CORRUPT_NEXT.swap(false, Ordering::SeqCst) {
+            eprintln!(
+                "[{}/apply] COSMIC RAY HIT: flipping bit in WASM RAM & output!",
+                self.id
+            );
+            let mut img = self.inner.snapshot()?.to_vec();
+            if !img.is_empty() {
+                img[0] ^= 0x01;
+                self.inner.swap(&img)?;
+            }
+            if out.len() >= 4 {
+                let mut mutated = out.to_vec();
+                mutated[0..4].copy_from_slice(&(-1.0f32).to_le_bytes());
+                out = Bytes::from(mutated);
+            }
+        }
+        Ok(out)
+    }
+
+    fn snapshot(&self) -> Result<Bytes> {
+        self.inner.snapshot()
+    }
+
+    fn memory_hash(&self) -> Result<Hash> {
+        self.inner.memory_hash()
+    }
+
+    fn swap(&mut self, image: &[u8]) -> Result<()> {
+        self.inner.swap(image)
+    }
+}
+
+async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
+    let parent = parent_lifetime(&args)?;
+
+    // Publish worker PID and allow SIGUSR1 on procA to corrupt one outgoing frame (LOCAL_DISAGREE / FRAME_CORRUPT).
+    let _ = std::fs::write(
+        args.namespace.directory.join(format!("{}.pid", args.role)),
+        std::process::id().to_string(),
+    );
+    if role == ProcRole::A {
+        unsafe {
+            libc::signal(libc::SIGUSR1, on_sigusr1 as *const () as libc::sighandler_t);
+        }
+    }
+
+    let mut ipc = child_endpoint(&args, &args.role)?;
+    let sender = ipc.sender();
+    let corrupt_id = args.id.clone();
+    let corrupt_role = args.role.clone();
+    let local_send: SendFrame = Box::new(move |_, mut frame| {
+        if role == ProcRole::A && CORRUPT_NEXT.swap(false, Ordering::SeqCst) && !frame.is_empty() {
+            eprintln!(
+                "[{corrupt_id}/{corrupt_role}] LOCAL FAULT: flipping bit in reply frame to Gate!"
+            );
+            let mut mutated = frame.to_vec();
+            let idx = mutated.len() - 1;
+            mutated[idx] ^= 0x01;
+            frame = Bytes::from(mutated);
+        }
+        sender.send(frame).map_err(send_error)
+    });
+    let nodes = NODES.iter().map(|id| (*id).to_owned()).collect();
+    let mut proc = Proc::new(role, &args.id, nodes, local_send, proc_options())?;
+
+    let id = args.id.clone();
+    let role_name = args.role.clone();
+    let mut repair_exit_scheduled = false;
+    proc.diagnostics.on_error(move |err| {
+        eprintln!("[{id}/{role_name}] {err}");
+        if matches!(
+            err.code,
+            Some(
+                Code::RepairNoQuorum
+                    | Code::RepairOutside
+                    | Code::RepairNoRepl
+                    | Code::RepairOutcomeTimeout
+            )
+        ) {
+            if !repair_exit_scheduled {
+                repair_exit_scheduled = true;
+                tokio::task::spawn_local(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    std::process::exit(1);
+                });
+            }
+        } else {
+            std::process::exit(1);
+        }
+    });
+
+    ipc.ready().await?;
+    let (incoming, receiver) = mpsc::channel(128);
+    let owner = async {
+        proc.run(receiver).await?;
+        std::future::pending::<Result<()>>().await
+    };
+    let network = async {
+        loop {
+            let frame = ipc.recv().await?;
+            incoming
+                .try_send(Received {
+                    from: "gate".into(),
+                    frame,
+                })
+                .map_err(|e| Error::new(Code::SendError, e.to_string()))?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Error>(())
+    };
+    tokio::select! {
+        res = owner => res,
+        res = network => res,
+        res = parent.closed() => {
+            res?;
+            Err(Error::new(Code::NodeNotOpen, "supervisor parent exited"))
+        }
+    }
+}
+
+async fn run_apply_child(args: ChildArgs) -> Result<()> {
+    let parent = parent_lifetime(&args)?;
+
+    unsafe {
+        libc::signal(libc::SIGUSR1, on_sigusr1 as *const () as libc::sighandler_t);
+    }
+    let _ = std::fs::write(
+        args.namespace.directory.join("apply.pid"),
+        std::process::id().to_string(),
+    );
+
+    let mut ipc = child_endpoint(&args, "apply")?;
+    let sender = ipc.sender();
+    let local_send: SendFrame = Box::new(move |_, frame| sender.send(frame).map_err(send_error));
+
+    let wasm = std::fs::read(&args.wasm_path)?;
+    let program = Program::compile(&wasm)
+        .map_err(|e| Error::new(Code::ApplyError, e.to_string()))?;
+    let module_hash = program.module_hash();
+    let guest = FaultableGuest {
+        inner: WasmGuest::new(program),
+        id: args.id.clone(),
+    };
+    let mut apply = Apply::new(&args.id, module_hash, guest)?;
+
+    let id = args.id.clone();
+    apply.diagnostics().on_error(move |err| {
+        eprintln!("[{id}/apply] {err}");
+        std::process::exit(1);
+    });
+
+    ipc.ready().await?;
+    let (incoming, receiver) = mpsc::channel(128);
+    let owner = async {
+        apply.run(receiver, local_send).await?;
+        std::future::pending::<Result<()>>().await
+    };
+    let network = async {
+        loop {
+            let frame = ipc.recv().await?;
+            incoming
+                .try_send(Received {
+                    from: "gate".into(),
+                    frame,
+                })
+                .map_err(|e| Error::new(Code::SendError, e.to_string()))?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Error>(())
+    };
+    tokio::select! {
+        res = owner => res,
+        res = network => res,
+        res = parent.closed() => {
+            res?;
+            Err(Error::new(Code::NodeNotOpen, "supervisor parent exited"))
+        }
+    }
+}
+
+fn parse_peers(spec: &str) -> Result<BTreeMap<String, TcpPeer>> {
+    let mut map = BTreeMap::new();
+    for entry in spec.split(',') {
+        let Some((id, addr)) = entry.split_once('=') else {
+            return Err(error(format!("invalid peer entry: {entry}")));
+        };
+        let sock: SocketAddr = addr
+            .parse()
+            .map_err(|e| error(format!("invalid peer address {addr}: {e}")))?;
+        map.insert(
+            id.to_owned(),
+            TcpPeer {
+                host: sock.ip().to_string(),
+                port: sock.port(),
+            },
+        );
+    }
+    if map.len() != 3 {
+        return Err(error("expected 3 peers in --peers"));
+    }
+    Ok(map)
+}
+
+#[derive(Clone)]
+enum ClusterMode {
+    DirectTcp(BTreeMap<String, TcpPeer>),
+    SuperProxy(SuperLink),
+}
+
+async fn setup_attempt(
+    id: String,
+    wasm_path: PathBuf,
+    cluster: ClusterMode,
+    active_ipc_dir: Rc<RefCell<Option<PathBuf>>>,
+) -> Result<Setup> {
+    if let Some(prev) = active_ipc_dir.borrow_mut().take() {
+        let _ = std::fs::remove_dir_all(&prev);
+    }
+    let prefix = format!("mxt-demo-{id}-");
+    let directory = tempfile::Builder::new().prefix(&prefix).tempdir_in("/tmp")?;
+    *active_ipc_dir.borrow_mut() = Some(directory.path().to_path_buf());
+
+    let mut entropy = [0u8; 8];
+    getrandom::fill(&mut entropy).map_err(|e| error(e.to_string()))?;
+    let suffix: String = entropy.iter().map(|b| format!("{b:02x}")).collect();
+    let namespace = IpcNamespace {
+        directory: directory.path().to_owned(),
+        prefix: format!("mxtd{suffix}_"),
+    };
+
+    let mut tcp = match &cluster {
+        ClusterMode::DirectTcp(peers) => {
+            let t = TcpCluster::open(&id, peers.clone(), TcpOptions::default()).await?;
+            let diag_id = id.clone();
+            t.on_error(move |err| eprintln!("[{diag_id}/tcp] {err}"));
+            Some(t)
+        }
+        ClusterMode::SuperProxy(_) => None,
+    };
+    let tcp_sender = tcp.as_ref().map(|t| t.sender());
+
+    let construction = (|| -> Result<_> {
+        let mut endpoints_list = Vec::new();
+        let mut senders = BTreeMap::new();
+        let mut child_descriptors = BTreeMap::new();
+
+        for role in COMPONENTS {
+            let (outgoing, incoming) = endpoints(role);
+            let (endpoint, descriptors) = IpcEndpoint::parent(
+                &outgoing,
+                &incoming,
+                IpcOptions {
+                    namespace: Some(namespace.clone()),
+                    ..IpcOptions::default()
+                },
+            )?;
+            child_descriptors.insert(role, descriptors);
+            senders.insert(role.to_owned(), endpoint.sender());
+            endpoints_list.push((role, endpoint));
+        }
+
+        let lifetime = LifetimePipe::new()?;
+        let self_exe = env::current_exe()?;
+        let mut children = Vec::new();
+        for role in COMPONENTS {
+            let child_args = vec![
+                OsString::from(&id),
+                wasm_path.as_os_str().to_owned(),
+                namespace.directory.as_os_str().to_owned(),
+                OsString::from(&namespace.prefix),
+                OsString::from("3"),
+            ];
+            let mut child = ChildSpec::new(&self_exe)
+                .args(child_args)
+                .fd_mapping(lifetime.child_reader()?, 3);
+            for (index, fd) in child_descriptors.remove(role).unwrap().into_iter().enumerate() {
+                child = child.fd_mapping(fd, 4 + index as i32);
+            }
+            children.push(child);
+        }
+        let children: [ChildSpec; 3] = children
+            .try_into()
+            .map_err(|_| error("expected 3 child specs"))?;
+
+        let send: SendFrame = match (&cluster, &tcp_sender) {
+            (ClusterMode::SuperProxy(link), _) => {
+                let link = link.clone();
+                Box::new(move |to, frame| link.send_peer(to, frame).map_err(send_error))
+            }
+            (_, Some(remote)) => {
+                let remote = remote.clone();
+                Box::new(move |to, frame| remote.send(to, frame).map(|_| ()).map_err(send_error))
+            }
+            _ => unreachable!(),
+        };
+
+        let local = senders.clone();
+        let local_send: SendFrame = Box::new(move |to, frame| {
+            let s = local
+                .get(to)
+                .ok_or_else(|| Error::new(Code::SendError, "unknown local destination"))?;
+            s.send(frame).map_err(send_error)
+        });
+        let nodes = NODES.iter().map(|n| (*n).to_owned()).collect();
+        let (gate, mut driver) = Gate::new(&id, nodes, send, local_send, gate_options())?;
+        let diag_id = id.clone();
+        driver
+            .diagnostics()
+            .on_error(move |err| eprintln!("[{diag_id}/gate] {err}"));
+
+        Ok((endpoints_list, senders, lifetime, children, gate, driver))
+    })();
+
+    let (endpoints_list, senders, lifetime, children, gate, driver) = match construction {
+        Ok(res) => res,
+        Err(failure) => {
+            if let Some(mut t) = tcp {
+                let _ = t.close().await;
+            }
+            let _ = cleanup_namespace(&namespace);
+            let _ = directory.close();
+            return Err(failure);
+        }
+    };
+
+    let stopping = Rc::new(Cell::new(false));
+    let (failed, mut failure) = mpsc::unbounded_channel::<Error>();
+    let mut readiness = Vec::new();
+    let mut pumps = Vec::new();
+
+    for (role, mut endpoint) in endpoints_list {
+        let (ready, wait) = oneshot::channel();
+        readiness.push(wait);
+        let gate = gate.clone();
+        let id = id.clone();
+        let failed = failed.clone();
+        let stopping = stopping.clone();
+        pumps.push(tokio::task::spawn_local(async move {
+            if let Err(err) = endpoint.ready().await {
+                let err = send_error(err);
+                let _ = ready.send(Err(err.clone()));
+                if !stopping.get() {
+                    eprintln!("[{id}/{role}/ipc] {err}");
+                    let _ = failed.send(err);
+                }
+                return;
+            }
+            let _ = ready.send(Ok(()));
+            loop {
+                match endpoint.recv().await {
+                    Ok(frame) => {
+                        if let Err(err) = gate.on_receive(frame, Some(role)) {
+                            if !stopping.get() {
+                                let _ = failed.send(err);
+                            }
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if !stopping.get() {
+                            let _ = failed.send(send_error(err));
+                        }
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    // Wire incoming cluster frames from either direct TcpCluster or Zig super-node proxy.
+    let proxy_link = match &cluster {
+        ClusterMode::SuperProxy(link) => {
+            let net_gate = gate.clone();
+            let net_stopping = stopping.clone();
+            link.set_peer_handler(move |frame| {
+                if !net_stopping.get() {
+                    let _ = net_gate.on_receive(frame, None);
+                }
+            });
+            Some(link.clone())
+        }
+        ClusterMode::DirectTcp(_) => None,
+    };
+
+    let network = tcp.take().map(|mut tcp| {
+        let net_gate = gate.clone();
+        let net_failed = failed.clone();
+        let net_stopping = stopping.clone();
+        tokio::task::spawn_local(async move {
+            loop {
+                match tcp.recv().await {
+                    Ok(Some(frame)) => {
+                        if let Err(err) = net_gate.on_receive(frame, None) {
+                            if !net_stopping.get() {
+                                let _ = net_failed.send(err);
+                            }
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        if !net_stopping.get() {
+                            let _ = net_failed.send(send_error(err));
+                        }
+                        break;
+                    }
+                }
+            }
+            tcp
+        })
+    });
+
+    let driver_failed = failed.clone();
+    let driver_id = id.clone();
+    let driver_task = tokio::task::spawn_local(async move {
+        if let Err(panic) = AssertUnwindSafe(driver.run()).catch_unwind().await {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("Gate driver panicked");
+            let err = error(format!("Gate owner panicked: {msg}"));
+            eprintln!("[{driver_id}/gate] {err}");
+            let _ = driver_failed.send(err);
+        }
+    });
+
+    drop(failed);
+
+    let stop_proxy = proxy_link.clone();
+    let setup = Setup::new(gate, children)
+        .ready(move |_| async move {
+            for wait in readiness {
+                wait.await
+                    .map_err(|_| error("ipc readiness channel closed"))??;
+            }
+            Ok(())
+        })
+        .failed(async move {
+            let err = failure
+                .recv()
+                .await
+                .unwrap_or_else(|| error("transport tasks ended"));
+            Err(err)
+        })
+        .stop(move || {
+            stopping.set(true);
+            if let Some(ref link) = stop_proxy {
+                link.clear_peer_handler();
+            }
+            if let Some(ref ts) = tcp_sender {
+                ts.stop();
+            }
+            for sender in senders.values() {
+                sender.stop();
+            }
+            Ok(())
+        })
+        .cleanup(move || async move {
+            let mut fail = None;
+            for p in pumps {
+                if let Err(err) = p.await {
+                    fail.get_or_insert_with(|| join_error(err));
+                }
+            }
+            if let Some(net) = network {
+                match net.await {
+                    Ok(mut tcp) => {
+                        if let Err(err) = tcp.close().await {
+                            fail.get_or_insert_with(|| Error::from(err));
+                        }
+                    }
+                    Err(err) => {
+                        fail.get_or_insert_with(|| join_error(err));
+                    }
+                }
+            }
+            driver_task.abort();
+            if let Err(err) = driver_task.await
+                && !err.is_cancelled()
+            {
+                fail.get_or_insert_with(|| join_error(err));
+            }
+            drop(lifetime);
+            if let Err(err) = cleanup_namespace(&namespace) {
+                fail.get_or_insert_with(|| Error::from(err));
+                let _ = directory.keep();
+            } else if let Err(err) = directory.close() {
+                fail.get_or_insert_with(|| Error::from(err));
+            }
+            fail.map_or(Ok(()), Err)
+        });
+
+    Ok(setup)
+}
+
+#[derive(Clone)]
+enum EventSink {
+    Udp(Rc<StdUdpSocket>, SocketAddr),
+    Super(SuperLink),
+}
+
+impl EventSink {
+    fn emit(&self, msg: &NodeToSim) {
+        match self {
+            EventSink::Udp(sock, addr) => {
+                if let Ok(bytes) = serde_json::to_vec(msg) {
+                    let _ = sock.send_to(&bytes, addr);
+                }
+            }
+            EventSink::Super(link) => link.send_out(msg),
+        }
+    }
+}
+
+fn state_str(s: &State) -> &'static str {
+    match s {
+        State::Follower => "follower",
+        State::Candidate => "candidate",
+        State::Leader => "leader",
+    }
+}
+
+async fn run_parent(args: &[String]) -> Result<()> {
+    let mut id = String::new();
+    let mut wasm_path = PathBuf::new();
+    let mut super_addr: Option<String> = None;
+    let mut peers_spec = String::new();
+    let mut sim_bind = String::new();
+    let mut sim_addr_str = String::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--id" => {
+                i += 1;
+                id = args.get(i).cloned().unwrap_or_default();
+            }
+            "--wasm" => {
+                i += 1;
+                wasm_path = PathBuf::from(args.get(i).cloned().unwrap_or_default());
+            }
+            "--super-addr" => {
+                i += 1;
+                super_addr = Some(args.get(i).cloned().unwrap_or_default());
+            }
+            "--peers" => {
+                i += 1;
+                peers_spec = args.get(i).cloned().unwrap_or_default();
+            }
+            "--sim-bind" => {
+                i += 1;
+                sim_bind = args.get(i).cloned().unwrap_or_default();
+            }
+            "--sim-addr" => {
+                i += 1;
+                sim_addr_str = args.get(i).cloned().unwrap_or_default();
+            }
+            other => return Err(error(format!("unknown argument: {other}"))),
+        }
+        i += 1;
+    }
+
+    if !NODES.contains(&id.as_str()) || !wasm_path.is_file() {
+        return Err(error("valid --id (1|2|3) and --wasm <path> are required"));
+    }
+
+    let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
+        if let Some(ref addr) = super_addr {
+            let (link, tasks) = SuperLink::connect(addr).await?;
+            (
+                ClusterMode::SuperProxy(link.clone()),
+                EventSink::Super(link.clone()),
+                Some(link),
+                Some(tasks),
+                None,
+            )
+        } else {
+            let peers = parse_peers(&peers_spec)?;
+            let sim_addr: SocketAddr = sim_addr_str
+                .parse()
+                .map_err(|e| error(format!("invalid --sim-addr: {e}")))?;
+            let tx_sock = Rc::new(StdUdpSocket::bind("0.0.0.0:0")?);
+            tx_sock.set_nonblocking(true)?;
+            let rx_sock = UdpSocket::bind(&sim_bind).await?;
+            (
+                ClusterMode::DirectTcp(peers),
+                EventSink::Udp(tx_sock, sim_addr),
+                None,
+                None,
+                Some(rx_sock),
+            )
+        };
+
+    let active_ipc_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let active_gate: Rc<RefCell<Option<Gate>>> = Rc::new(RefCell::new(None));
+    let last_append_meta: Rc<Cell<(i64, u64, u32)>> = Rc::new(Cell::new((-1, 0, 0)));
+
+    let factory_id = id.clone();
+    let factory_wasm = wasm_path.clone();
+    let factory_cluster = cluster_mode.clone();
+    let factory_ipc = active_ipc_dir.clone();
+
+    let (supervisor, mut driver) = Supervisor::new(
+        move || {
+            setup_attempt(
+                factory_id.clone(),
+                factory_wasm.clone(),
+                factory_cluster.clone(),
+                factory_ipc.clone(),
+            )
+        },
+        SupervisorOptions::default(),
+    )?;
+
+    let diag_id = id.clone();
+    let diag_sink = sink.clone();
+    driver.diagnostics().on_error(move |err| {
+        eprintln!("[{diag_id}/supervisor] {err}");
+        diag_sink.emit(&NodeToSim::Fault {
+            from: diag_id.clone(),
+            kind: "supervisor_error".into(),
+            detail: err.to_string(),
+        });
+    });
+
+    let open_gate_slot = active_gate.clone();
+    let open_id = id.clone();
+    let open_sink = sink.clone();
+    let open_ipc = active_ipc_dir.clone();
+    let open_super = super_link_opt.clone();
+    let open_tick_meta = last_append_meta.clone();
+    supervisor.on_open(move |gate| {
+        *open_gate_slot.borrow_mut() = Some(gate.clone());
+
+        if let (Some(link), Some(dir)) = (&open_super, open_ipc.borrow().as_ref()) {
+            link.publish_worker_pids(&read_worker_pids(dir));
+        }
+
+        let s = open_sink.clone();
+        let node = open_id.clone();
+        let g = gate.clone();
+        let _ = gate.on(EventKind::Change, move |event| {
+            if let GateEvent::Change(status) = event {
+                let clock_ready = g.now().ok().flatten().is_some();
+                s.emit(&NodeToSim::Status {
+                    from: node.clone(),
+                    state: state_str(&status.state).into(),
+                    leader: status.leader.clone(),
+                    run: status.run.clone(),
+                    seq: status.seq,
+                    followers: status.followers.clone(),
+                    clock_ready,
+                });
+            }
+        });
+
+        let s = open_sink.clone();
+        let node = open_id.clone();
+        let g = gate.clone();
+        let _ = gate.on(EventKind::Clock, move |_| {
+            let status = g.status();
+            s.emit(&NodeToSim::Status {
+                from: node.clone(),
+                state: state_str(&status.state).into(),
+                leader: status.leader.clone(),
+                run: status.run.clone(),
+                seq: status.seq,
+                followers: status.followers.clone(),
+                clock_ready: true,
+            });
+        });
+
+        let s = open_sink.clone();
+        let node = open_id.clone();
+        let g = gate.clone();
+        let meta = open_tick_meta.clone();
+        let _ = gate.on(EventKind::Sync, move |event| {
+            if let GateEvent::Sync {
+                cmd_seq,
+                quorum,
+                agree,
+                disagree,
+                values,
+                ..
+            } = event
+            {
+                if !quorum || !disagree.is_empty() {
+                    s.emit(&NodeToSim::Sync {
+                        from: node.clone(),
+                        cmd_seq: *cmd_seq,
+                        quorum: *quorum,
+                        agree: agree.clone(),
+                        disagree: disagree.clone(),
+                    });
+                }
+                if let Some(vals) = values {
+                    let run = g.status().run.unwrap_or_default();
+                    let (meta_seq, meta_lat, meta_samples) = meta.get();
+                    let (latency_us, sample_count) = if meta_seq == *cmd_seq {
+                        (meta_lat, meta_samples)
+                    } else {
+                        (0, 0)
+                    };
+                    for out_bytes in vals {
+                        if let Ok(output) = decode_control_output(out_bytes) {
+                            s.emit(&NodeToSim::Control {
+                                from: node.clone(),
+                                run: run.clone(),
+                                seq: *cmd_seq,
+                                latency_us,
+                                sample_count,
+                                output,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    })?;
+
+    let driver_task = tokio::task::spawn_local(driver.run());
+    supervisor.open().await?;
+
+    // Mode A (Direct UDP): receive IMU/RF/fault commands directly over UDP.
+    let udp_rx_task = udp_rx_opt.map(|rx_sock| {
+        let rx_gate = active_gate.clone();
+        let rx_ipc = active_ipc_dir.clone();
+        let rx_sink = sink.clone();
+        let rx_id = id.clone();
+        tokio::task::spawn_local(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, _)) = rx_sock.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let Ok(msg) = serde_json::from_slice::<SimToNode>(&buf[..n]) else {
+                    continue;
+                };
+                match msg {
+                    SimToNode::Imu {
+                        tick,
+                        dt_s,
+                        sample,
+                    } => {
+                        if let Some(gate) = rx_gate.borrow().as_ref() {
+                            let wire = encode_imu_sample(tick, dt_s, &sample);
+                            let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                        }
+                    }
+                    SimToNode::Command {
+                        mode,
+                        mission_seq,
+                        target_alt_ft,
+                        target_ias_kt,
+                        param_deg,
+                        crc32,
+                    } => {
+                        if let Some(gate) = rx_gate.borrow().as_ref() {
+                            let cmd = encode_command_input_with_crc(
+                                mode,
+                                mission_seq,
+                                target_alt_ft,
+                                target_ias_kt,
+                                param_deg,
+                                crc32,
+                            );
+                            let wire = encode_rf_cmd_sample(&cmd);
+                            let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                        }
+                    }
+                    SimToNode::InjectBitflip => {
+                        if let Some(dir) = rx_ipc.borrow().as_ref()
+                            && let Ok(text) = std::fs::read_to_string(dir.join("apply.pid"))
+                            && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                        {
+                            unsafe {
+                                libc::kill(pid, libc::SIGUSR1);
+                            }
+                            rx_sink.emit(&NodeToSim::Fault {
+                                from: rx_id.clone(),
+                                kind: "cosmic_ray_injected".into(),
+                                detail: format!("SIGUSR1 -> apply pid {pid}"),
+                            });
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    // Mode B (Super-node polling): TDMA phase-aligned peripheral polling via Gate::now().
+    // All 3 nodes wake together at phase 0 ms (mod 33 ms) so their IMU samples land in the
+    // same leader drain window. Every node also forwards RF commands via gate.sample().
+    let poll_task = super_link_opt.map(|link| {
+        let p_gate = active_gate.clone();
+        tokio::task::spawn_local(async move {
+            let mut last_tick: u64 = 0;
+            loop {
+                let delay = {
+                    let g = p_gate.borrow();
+                    next_tdma_delay(g.as_ref(), TDMA_PERIOD_NS, TDMA_POLL_PHASE_NS)
+                };
+                tokio::time::sleep(delay).await;
+                let Ok(reply) = link.poll::<PollXtReply>().await else {
+                    break;
+                };
+                if let Some(rf) = reply.rf_cmd
+                    && let Some(gate) = p_gate.borrow().as_ref()
+                {
+                    let cmd = encode_command_input_with_crc(
+                        rf.mode,
+                        rf.mission_seq,
+                        rf.target_alt_ft,
+                        rf.target_ias_kt,
+                        rf.param_deg,
+                        rf.crc32,
+                    );
+                    let wire = encode_rf_cmd_sample(&cmd);
+                    let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                }
+                if let Some(imu) = reply.imu
+                    && imu.tick != last_tick
+                {
+                    last_tick = imu.tick;
+                    if let Some(gate) = p_gate.borrow().as_ref() {
+                        let wire = encode_imu_sample(imu.tick, imu.dt_s, &imu.sample);
+                        let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                    }
+                }
+            }
+        })
+    });
+
+    // Leader flight loop: wakes at phase +12 ms (mod 33 ms) on Gate::now() so followers'
+    // phase-0 IMU samples have arrived, drains Gate::samples(), and submits batches to step.c.
+    // Verified Control outputs are emitted by EVERY node (leader + followers) in EventKind::Sync.
+    let loop_gate = active_gate.clone();
+    let loop_tick_meta = last_append_meta.clone();
+    let loop_sink = sink.clone();
+    let loop_id = id.clone();
+    let flight_task = tokio::task::spawn_local(async move {
+        let mut last_append_run: Option<String> = None;
+        let mut last_append_seq: u64 = 0;
+        let mut last_stepped_tick: u64 = 0;
+        let mut fresh_imu: BTreeMap<
+            String,
+            (Instant, u64, f32, monsterxt_demo_cluster::autopilot::ImuSample),
+        > = BTreeMap::new();
+
+        loop {
+            let delay = {
+                let g = loop_gate.borrow();
+                next_tdma_delay(g.as_ref(), TDMA_PERIOD_NS, TDMA_FLIGHT_PHASE_NS)
+            };
+            tokio::time::sleep(delay).await;
+            let Some(gate) = loop_gate.borrow().clone() else {
+                continue;
+            };
+            let status = gate.status();
+            if status.state != State::Leader || !gate.is_open() {
+                continue;
+            }
+            let Some(active_run) = status.run.clone() else {
+                continue;
+            };
+
+            if last_append_run.as_deref() != Some(active_run.as_str()) {
+                last_append_run = Some(active_run.clone());
+                last_append_seq = 0;
+                last_stepped_tick = 0;
+                fresh_imu.clear();
+            }
+
+            let Ok(Some((_sample_run, entries))) = gate.samples() else {
+                continue;
+            };
+            if entries.is_empty() {
+                continue;
+            }
+
+            let now = Instant::now();
+            let mut rf_batches: BTreeMap<u64, BTreeMap<String, [u8; COMMAND_INPUT_SIZE]>> =
+                BTreeMap::new();
+            let mut newest_tick: u64 = 0;
+            let mut dt_s = 0.033f32;
+            for (from, _ts_ns, data) in entries {
+                match decode_sample_wire(&data) {
+                    Some(SamplePayload::Imu(tick, dt, sample)) => {
+                        if sample.crc32 != imu_sample_crc32(&sample) {
+                            loop_sink.emit(&NodeToSim::Fault {
+                                from: loop_id.clone(),
+                                kind: "imu_crc_bad".into(),
+                                detail: format!("dropped corrupt IMU sample from xt-{from}"),
+                            });
+                            continue;
+                        }
+                        if tick >= newest_tick {
+                            newest_tick = tick;
+                            dt_s = dt;
+                        }
+                        fresh_imu.insert(from, (now, tick, dt, sample));
+                    }
+                    Some(SamplePayload::RfCmd(cmd)) => {
+                        if !verify_command_crc(&cmd) {
+                            loop_sink.emit(&NodeToSim::Fault {
+                                from: loop_id.clone(),
+                                kind: "rf_crc_bad".into(),
+                                detail: format!("dropped corrupt RF command relayed by xt-{from}"),
+                            });
+                            continue;
+                        }
+                        let mseq = command_mission_seq(&cmd);
+                        rf_batches.entry(mseq).or_default().insert(from, cmd);
+                    }
+                    None => {}
+                }
+            }
+
+            // Submit up to 3 CRC-verified RF command copies per mission_seq into step.c
+            // so final command selection/voting runs deterministically under MonsterXt SYNC.
+            for (mseq, per_node) in rf_batches {
+                if mseq <= last_append_seq {
+                    continue;
+                }
+                let copies: Vec<[u8; COMMAND_INPUT_SIZE]> = per_node.into_values().take(3).collect();
+                if copies.is_empty() {
+                    continue;
+                }
+                let batch = encode_command_batch(&copies);
+                if gate.append(Bytes::copy_from_slice(&batch)).await.is_ok() {
+                    last_append_seq = mseq;
+                }
+            }
+
+            fresh_imu.retain(|_, (at, _, _, _)| now.duration_since(*at) <= IMU_FRESHNESS_WINDOW);
+            if newest_tick == 0 || fresh_imu.is_empty() {
+                continue;
+            }
+            if newest_tick < last_stepped_tick {
+                last_stepped_tick = 0;
+            }
+            if newest_tick <= last_stepped_tick {
+                continue;
+            }
+            last_stepped_tick = newest_tick;
+
+            let samples: Vec<_> = fresh_imu
+                .values()
+                .take(3)
+                .map(|(_, _, _, s)| *s)
+                .collect();
+            let sample_count = samples.len() as u32;
+            let input = encode_sensor_input(dt_s, &samples);
+
+            let t0 = Instant::now();
+            if let Ok((_run, seq, _)) = gate.append(Bytes::copy_from_slice(&input)).await {
+                loop_tick_meta.set((seq, t0.elapsed().as_micros() as u64, sample_count));
+            }
+        }
+    });
+
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let super_closed = async {
+        if let Some(tasks) = super_tasks.as_mut() {
+            tasks.wait_disconnected().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+        _ = super_closed => {
+            eprintln!("[{id}] SuperLink disconnected — shutting down cleanly");
+        }
+    }
+
+    if let Some(t) = udp_rx_task {
+        t.abort();
+    }
+    if let Some(t) = poll_task {
+        t.abort();
+    }
+    flight_task.abort();
+    let closed = supervisor.close(true).await;
+    driver_task.await.map_err(join_error)?;
+    if let Some(tasks) = super_tasks {
+        tasks.abort();
+    }
+    closed
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("procA" | "procB" | "apply")
+    ) {
+        let child = ChildArgs::parse(&args)?;
+        return LocalSet::new()
+            .run_until(async move {
+                match child.role.as_str() {
+                    "procA" => run_proc_child(child, ProcRole::A).await,
+                    "procB" => run_proc_child(child, ProcRole::B).await,
+                    "apply" => run_apply_child(child).await,
+                    other => Err(error(format!("unknown child role: {other}"))),
+                }
+            })
+            .await;
+    }
+
+    LocalSet::new().run_until(run_parent(&args)).await
+}

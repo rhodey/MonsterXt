@@ -74,6 +74,7 @@ Removes completed log history according to retention settings.
 ### findings
 
 - **Accepted:** retention does not reserve a repair suffix. Transfer and catch-up must fit the configured window or the target restarts for another repair.
+- **Deferred:** full manual `VACUUM` is deferred (`PRAGMA auto_vacuum = FULL` reclaims freed pages on commit).
 
 ## `start`
 
@@ -93,7 +94,7 @@ no findings
 
 ## `protocolFailure`
 
-Reports a failed leader append and ends the affected run.
+Reports a failed leader append and steps down to follower so a quorum can elect a new leader on the same run.
 
 ### findings
 
@@ -157,7 +158,7 @@ no findings
 
 ## `applySync`
 
-Applies command agreement and stops a node that must restart.
+Applies command agreement, emits the `sync` event (including verified output `values` when quorum matches this node, or `null` otherwise), and stops a node that must restart.
 
 ### findings
 
@@ -213,7 +214,7 @@ no findings
 
 ## `pumpLeader`
 
-Advances leader command execution and agreement in order.
+Advances leader command execution and agreement in order once the current term has committed (`commitTerm === term`).
 
 ### findings
 
@@ -249,4 +250,4 @@ Handles command forwarding, outcome reports, and trap reports.
 
 ### findings
 
-- **Deferred:** duplicate `fwd_cmd` deliveries can execute multiple times. Forwarded commands have no sender/CID deduplication; the caller still receives at most one result.
+- **Accepted:** duplicate `fwd_cmd` deliveries can execute multiple times. Forwarded commands have no sender/CID deduplication; the caller still receives at most one result.

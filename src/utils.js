@@ -51,6 +51,10 @@ function createMeta(db) {
 }
 
 function readMeta(db) {
+  const table = db.prepare("SELECT type FROM sqlite_schema WHERE name = 'monsterft_meta'").get()
+  if (table?.type !== 'table') {
+    throw new Err.ErrorWithCode('meta table is missing', Err.MONSTER_CORRUPT)
+  }
   const rows = db.prepare('SELECT * FROM monsterft_meta').all()
   if (rows.length !== 1 || rows[0].id !== 1n) {
     throw new Err.ErrorWithCode('meta row is missing or not singleton', Err.MONSTER_CORRUPT)
@@ -65,7 +69,7 @@ function readMeta(db) {
 }
 
 function verifyEntry(db, run, seq, hash, name = 'applied') {
-  const row = db.prepare('SELECT entry FROM raft_log WHERE seq = ?').get(seq)
+  const row = db.prepare('SELECT term, entry FROM raft_log WHERE seq = ?').get(seq)
   if (row === undefined) {
     throw new Err.ErrorWithCode(`${name} log entry not found`, Err.MONSTER_CORRUPT)
   }

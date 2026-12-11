@@ -28,6 +28,10 @@ pub trait Guest {
     /// The CMD sequence is shared by the batch. Its first input has idx zero.
     fn step(&mut self, input: &[u8], seq: u64, idx: u32) -> impl Future<Output = Result<Bytes>>;
     fn snapshot(&self) -> Result<Bytes>;
+    /// Byte length of guest linear memory without copying it.
+    fn memory_size(&self) -> Result<usize> {
+        Ok(self.snapshot()?.len())
+    }
     /// Hash the same bytes returned by snapshot. A live guest can hash them in place.
     fn memory_hash(&self) -> Result<Hash> {
         Ok(wire::hash(&self.snapshot()?))
@@ -67,6 +71,9 @@ impl Guest for WasmGuest {
     }
     fn snapshot(&self) -> Result<Bytes> {
         Ok(self.reactor()?.snapshot().memory.into())
+    }
+    fn memory_size(&self) -> Result<usize> {
+        Ok(self.reactor()?.memory_size())
     }
     fn memory_hash(&self) -> Result<Hash> {
         Ok(self.reactor()?.memory_hash())
@@ -323,9 +330,10 @@ impl<G: Guest> Apply<G> {
         let mut reply = LocalReply::ack(request.cid());
         match request {
             RepairApplyRequest::RepairRamPin { run, seq, .. } => {
-                if self.run.as_ref() != Some(&run) {
+                if self.run.as_ref().is_some_and(|r| r != &run) {
                     return Err(illegal("RAM checkpoint run differs"));
                 }
+                self.run = Some(run.clone());
                 let mut snapshot = self.snapshot.borrow_mut();
                 if !snapshot
                     .as_ref()
@@ -369,6 +377,17 @@ impl<G: Guest> Apply<G> {
                 data,
                 ..
             } => {
+                let guest_size = self
+                    .guest
+                    .as_ref()
+                    .ok_or_else(|| illegal("guest is not initialized"))?
+                    .memory_size()?;
+                if size != guest_size {
+                    return Err(illegal("RAM transfer size differs from guest memory size"));
+                }
+                if offset == 0 {
+                    self.staging = None;
+                }
                 let staging = self.staging.get_or_insert_with(|| Staging {
                     run: run.clone(),
                     seq,
@@ -378,6 +397,7 @@ impl<G: Guest> Apply<G> {
                 });
                 if staging.run != run
                     || staging.seq != seq
+                    || staging.checkpoint_digest != checkpoint_digest
                     || staging.image.len() != size
                     || staging.offset != offset
                     || data.len() > size - staging.offset
@@ -427,7 +447,7 @@ impl<G: Guest> Apply<G> {
                 if digest_checkpoint(&run, seq, &self.module_hash, &installed)? != checkpoint_digest
                 {
                     return Err(Error::new(
-                        Code::MonsterCorrupt,
+                        Code::RepairFailed,
                         "installed checkpoint digest differs",
                     ));
                 }
@@ -472,24 +492,38 @@ impl<G: Guest> Apply<G> {
     ) -> Result<()> {
         let owner_stop = self.stop.clone();
         loop {
-            let incoming =
-                tokio::select! { message=received.recv()=>message,_=owner_stop.stopped()=>None };
+            if self.is_stopped() {
+                break;
+            }
+            let incoming = tokio::select! {
+                biased;
+                _ = owner_stop.stopped() => None,
+                message = received.recv() => message,
+            };
             let Some(incoming) = incoming else { break };
             if incoming.from != "gate" {
                 let warning = Error::new(
                     Code::RpcIllegal,
                     format!("Apply sender {} is illegal, expected gate", incoming.from),
                 );
-                let mut failure = None;
-                emit_warning(&self.stop, &self.diagnostics, &mut failure, &warning);
-                if let Some(error) = failure {
-                    let _ = self.fail::<()>(error);
+                emit_warning(
+                    &self.stop,
+                    &self.diagnostics,
+                    &mut self.fatal_error,
+                    &warning,
+                );
+                if self.is_stopped() {
+                    let _ = self.close();
+                    break;
                 }
                 continue;
             }
             let request = match parse_request(&incoming.frame) {
-                Ok(request) => request,
-                Err(error) => {
+                (_, Ok(request)) => request,
+                (correlation, Err(error)) => {
+                    if let Some((cid, tick_count)) = correlation {
+                        let _ = send_reply(&mut send, error_reply(cid, tick_count, error.clone()));
+                    }
                     let _ = self.fail::<()>(error);
                     break;
                 }
@@ -570,7 +604,7 @@ impl<G: Guest> Apply<G> {
                                     if incoming.from!="gate" {
                                         if !stop.is_stopped(){emit_warning(&stop,&diagnostics,&mut control_failure,&Error::new(Code::RpcIllegal,"Apply sender must be gate"));}continue;
                                     }
-                                    let parsed=parse_request(&incoming.frame);
+                                    let (correlation, parsed) = parse_request(&incoming.frame);
                                     let result=match parsed {
                                         Ok(Request::Startup(StartupRequest::Close{cid}))=>{stop.stop();closes.push(cid);Ok(())},
                                         Ok(_) if stop.is_stopped()=>Ok(()),
@@ -585,7 +619,12 @@ impl<G: Guest> Apply<G> {
                                             let (cid,tick)=request.correlation();let error=illegal("Apply is already executing");
                                             let _=send_reply(&mut send,error_reply(cid,tick,error.clone()));Err(error)
                                         },
-                                        Err(error)=>Err(error),
+                                        Err(error)=>{
+                                            if let Some((cid,tick))=correlation {
+                                                let _=send_reply(&mut send,error_reply(cid,tick,error.clone()));
+                                            }
+                                            Err(error)
+                                        },
                                     };
                                     if let Err(error)=result {control_fatal(&stop,&diagnostics,&mut control_failure,error);}
                                 },
@@ -593,7 +632,7 @@ impl<G: Guest> Apply<G> {
                         }
                     };
                     if let Some(error) = control_failure {
-                        self.fatal_error = Some(error);
+                        self.fatal_error.get_or_insert(error);
                     }
                     match result {
                         Ok(completion) if !self.is_stopped() => {
@@ -603,7 +642,7 @@ impl<G: Guest> Apply<G> {
                                 let _ = self.fail::<()>(error);
                             }
                         }
-                        Err(error) if closes.is_empty() => {
+                        Err(error) if !self.is_stopped() => {
                             let _ = send_reply(
                                 &mut send,
                                 error_reply(cid, Some(tick_count), error.clone()),
@@ -691,33 +730,52 @@ impl Request {
         }
     }
 }
-fn parse_request(frame: &[u8]) -> Result<Request> {
-    let mut value: Value = wire::decode_frame(frame)?;
+fn parse_request(frame: &[u8]) -> (Option<(String, Option<i64>)>, Result<Request>) {
+    let mut value: Value = match wire::decode_frame(frame) {
+        Ok(value) => value,
+        Err(error) => return (None, Err(error)),
+    };
     if local::field(&value, "to").and_then(Value::as_str) == Some("apply") {
-        value = local::field(&value, "message")
-            .cloned()
-            .ok_or_else(|| Error::new(Code::RpcIllegal, "Apply envelope is illegal"))?;
+        value = match local::field(&value, "message").cloned() {
+            Some(message) => message,
+            None => {
+                return (
+                    None,
+                    Err(Error::new(Code::RpcIllegal, "Apply envelope is illegal")),
+                );
+            }
+        };
     }
-    let kind = local::kind(&value)?;
-    if kind == "execute" {
-        let execute: Execute = local::decode_value(value)?;
-        execute.validate()?;
-        return Ok(Request::Execute(execute));
-    }
-    if kind.starts_with("repair_") {
-        let request: RepairApplyRequest = local::decode_value(value)?;
+    let correlation = local::field(&value, "cid")
+        .and_then(Value::as_str)
+        .filter(|cid| crate::repair::types::is_cid(cid))
+        .map(|cid| {
+            let tick = local::field(&value, "tickCount").and_then(Value::as_i64);
+            (cid.to_owned(), tick)
+        });
+    let parsed = (|| -> Result<Request> {
+        let kind = local::kind(&value)?;
+        if kind == "execute" {
+            let execute: Execute = local::decode_value(value)?;
+            execute.validate()?;
+            return Ok(Request::Execute(execute));
+        }
+        if kind.starts_with("repair_") {
+            let request: RepairApplyRequest = local::decode_value(value)?;
+            request.validate()?;
+            return Ok(Request::Repair(request));
+        }
+        let request: StartupRequest = local::decode_value(value)?;
         request.validate()?;
-        return Ok(Request::Repair(request));
-    }
-    let request: StartupRequest = local::decode_value(value)?;
-    request.validate()?;
-    Ok(Request::Startup(request))
+        Ok(Request::Startup(request))
+    })();
+    (correlation, parsed)
 }
 fn error_reply(cid: String, tick_count: Option<i64>, error: Error) -> LocalReply {
     LocalReply::Err {
         cid,
         tick_count,
-        error,
+        error: error.without_stack(),
     }
 }
 fn send_reply(send: &mut SendFrame, reply: impl serde::Serialize) -> Result<()> {
@@ -867,6 +925,10 @@ impl Reactor {
     /// Hash the entire current linear memory directly, without copying it.
     pub fn memory_hash(&self) -> [u8; 16] {
         xxh3_128(self.memory.data(&self.store)).to_be_bytes()
+    }
+
+    pub fn memory_size(&self) -> usize {
+        self.memory.data_size(&self.store)
     }
 
     pub fn snapshot(&self) -> Snapshot {

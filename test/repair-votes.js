@@ -159,7 +159,7 @@ test('a sequence-zero readiness ACK arriving after command one cannot bypass rep
     await until(() => heldAck, 'sequence-zero readiness ACK captured')
     await leader.append(Buffer.from([4]))
     const engine = c.nodes.get(leader.id).procA.engine
-    t.ok(engine.established)
+    t.ok(engine.runActive)
     t.ok(engine.requests.has(heldAck.cid), 'readiness reply still matches a live heartbeat request')
     const tick = c.nodes.get(leader.id).procA.tickCount
     heldAck.deliver()

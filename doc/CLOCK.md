@@ -10,9 +10,7 @@ Validates `maxSamples` and `clockSyncInterval` defaults and zero-pair disabling.
 
 ### findings
 
-- **Accepted policy:** setting both `maxSamples` and `clockSyncInterval` to `0`
-  disables clock sync and sampling; setting only one to `0` throws
-  `ARGUMENT_ILLEGAL`.
+no findings
 
 ## `RunClock.constructor`
 
@@ -33,9 +31,11 @@ no findings
 
 ## `RunClock.onStatus`
 
-Anchors `t = 0` on leader run adoption (returning `readyRun`), prepares
+Anchors `t = 0` on fresh leader run adoption (returning `readyRun`), prepares
 burst-then-steady probing on follower run adoption (returning `shouldProbe`),
-and resets on leadership loss or run exit.
+preserves monotonic run time across role and leader transitions within the same
+run without emitting duplicate `clock` events, and resets on run exit or run
+replacement.
 
 ### findings
 
@@ -135,9 +135,6 @@ to the leader on a follower.
 
 - **Accepted input-ownership policy:** leader queuing retains the caller's
   Buffer without copying.
-- **Accepted policy:** returns `null` when closed, outside a run, or before a
-  follower completes initial sync; throws `ARGUMENT_ILLEGAL` when disabled or
-  passed a non-Buffer.
 
 ## `RunClock.samples`
 
@@ -146,5 +143,4 @@ timestamp, or returns `null` when not leader.
 
 ### findings
 
-- **Accepted policy:** throws `ARGUMENT_ILLEGAL` when clock sampling is
-  disabled.
+no findings

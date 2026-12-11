@@ -3,24 +3,17 @@ use crate::wire::Digest;
 use crate::{
     engine::*,
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
+    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State, command_bytes},
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage, wire,
 };
 use bytes::Bytes;
 use rusqlite::{Params, params};
 
-const REPAIR_NONE: i64 = 0;
+pub(crate) const REPAIR_NONE: i64 = 0;
 const REPAIR_NO_REPL: i64 = Code::RepairNoRepl.number();
 const REPAIR_NO_QUORUM: i64 = Code::RepairNoQuorum.number();
 const REPAIR_OUTSIDE: i64 = Code::RepairOutside.number();
-const MAX_SQLITE_BYTES: usize = 999_999_000;
-fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
-    items.iter().fold(
-        64usize.saturating_add(9usize.saturating_mul(nodes)),
-        |total, item| total.saturating_add(item.len()).saturating_add(5),
-    )
-}
 
 impl Engine {
     fn repair_error(&self, state: Option<i64>) -> Error {
@@ -242,6 +235,11 @@ impl Engine {
         } else {
             REPAIR_OUTSIDE
         };
+        let values = if repair == REPAIR_NONE {
+            command.values.clone()
+        } else {
+            None
+        };
         self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL,applied_seq=?,applied_entry_hash=?,repair_state=? WHERE id=1 AND pending_cmd_seq=?",params![seq,hash.as_slice(),repair,command.seq],"write CMD decision")?;
         self.pending_command = None;
         self.applied_seq = seq;
@@ -257,6 +255,7 @@ impl Engine {
                 quorum,
                 agree: agree.clone(),
                 disagree: disagree.clone(),
+                values,
             },
         );
         if repair != REPAIR_NONE {
@@ -334,7 +333,7 @@ impl Engine {
             phase: Phase::Cmd,
             sync_seq: None,
         });
-        self.established = true;
+        self.run_active = true;
         let seq = self.append_entries(ctx, entries, AppendKind::Command { id })?;
         self.leader_command
             .as_mut()
@@ -474,7 +473,10 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|c| c.term != self.term)
         {
-            if let Some(timer) = self.report_timer.take() {
+            for timer in [self.report_timer.take(), self.decision_timer.take()]
+                .into_iter()
+                .flatten()
+            {
                 ctx.executor.cancel(timer);
             }
             let error = Error::new(Code::NotLeader, "node not leader");
@@ -492,10 +494,12 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn pump_leader(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        if self.state != State::Leader
+        if self.stopped
+            || self.state != State::Leader
             || !self.ready
             || self.repair_needed
             || self.fatal_error.is_some()
+            || self.commit_term != self.term
         {
             return Ok(());
         }
@@ -508,7 +512,7 @@ impl Engine {
         if self.stopped || self.fatal_error.is_some() || self.state != State::Leader {
             return Ok(());
         }
-        if !self.established && self.admitted.len() < self.quorum {
+        if !self.run_active && self.admitted.len() < self.quorum {
             return Ok(());
         }
         if let Some(command) = self.leader_command.as_mut() {
@@ -612,7 +616,7 @@ impl Engine {
                     entry.validate(&self.nodes, self.quorum, seq)?;
                     if self.pending_command.is_some() {
                         return Err(Error::new(
-                            Code::MonsterIllegal,
+                            Code::MonsterCorrupt,
                             "CMD entry while another CMD is pending",
                         ));
                     }
@@ -697,9 +701,11 @@ impl Engine {
         self.pending_apply = None;
         if reply.receipt.seq > 0 {
             let digest = reply.receipt.local_digest;
+            let values: Vec<Bytes> = reply.outcomes.iter().map(|o| o.value().clone()).collect();
             self.pending_command = Some(PendingCommand {
                 seq: reply.receipt.seq,
                 digest,
+                values: Some(values),
             });
             if let Some(command) = self
                 .leader_command
@@ -732,12 +738,10 @@ impl Engine {
             items,
             replied: false,
         };
+        let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
-            if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
-                Err(Error::new(
-                    Code::ArgumentIllegal,
-                    "command items are illegal",
-                ))
+            if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+                Err(Error::new(Code::RpcIllegal, "command items are illegal"))
             } else if self.state != State::Leader && self.leader.is_none() {
                 Err(Error::new(Code::NoLeader, "forward no leader"))
             } else {
@@ -749,9 +753,37 @@ impl Engine {
             return Ok(());
         }
         if self.state == State::Leader {
+            if self.commands.len() >= self.max_commands {
+                self.reply(
+                    ctx,
+                    &mut request,
+                    Some(Error::new(Code::SendError, "leader command queue is full")),
+                    -1,
+                    None,
+                );
+                return Ok(());
+            }
             self.commands.push_back(request);
             self.pump_leader(ctx)?;
         } else {
+            let forwarded = self
+                .requests
+                .values()
+                .filter(|r| matches!(r.kind, RequestKind::Forward { .. }))
+                .count();
+            if forwarded >= self.max_requests {
+                self.reply(
+                    ctx,
+                    &mut request,
+                    Some(Error::new(
+                        Code::SendError,
+                        "forwarded command request queue is full",
+                    )),
+                    -1,
+                    None,
+                );
+                return Ok(());
+            }
             let to = self.leader.clone().expect("leader checked");
             let cid = self.next_rpc_cid();
             let message = Rpc::FwdCmd {
@@ -783,16 +815,22 @@ impl Engine {
                     items,
                     replied: false,
                 };
-                let validation =
-                    if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
-                        Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
-                    } else if self.state != State::Leader {
-                        Err(Error::new(Code::NotLeader, "node not leader"))
-                    } else if term != self.term {
-                        Err(Error::new(Code::TermDiff, "node term different"))
-                    } else {
-                        self.available()
-                    };
+                let max_bytes = wire::max_frame_bytes()?;
+                let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+                    Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
+                } else if self.state != State::Leader {
+                    Err(Error::new(Code::NotLeader, "node not leader"))
+                } else if term != self.term {
+                    Err(Error::new(Code::TermDiff, "node term different"))
+                } else {
+                    self.available().and_then(|()| {
+                        if self.commands.len() >= self.max_commands {
+                            Err(Error::new(Code::SendError, "leader command queue is full"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                };
                 if let Err(error) = validation {
                     self.reply(ctx, &mut request, Some(error.clone()), -1, None);
                     self.warn(ctx, error);

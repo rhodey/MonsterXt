@@ -1,6 +1,6 @@
 # MonsterXt
 
-[MonsterXt](https://github.com/rhodey/MonsterXt) for Rust lives here.
+MonsterXt lives [here](https://github.com/rhodey/MonsterXt).
 
 MonsterXt is architected around 4 processes: Gate, Proc A/B, Apply and `send` and `localSend` for IPC.
 
@@ -26,10 +26,10 @@ python3 test/supervised_fault_smoke.py --no-build
 
 | Batch size | Latency (p95 ms) | Throughput (CMD/s) |
 | ---: | ---: | ---: |
-| 1 | 0.356 | 3,784 |
-| 256 | 0.918 | 303,143 |
-| 512 | 1.467 | 347,394 |
-| 1024 | 2.542 | 390,727 |
+| 1 | 0.364 | 3,651 |
+| 256 | 1.031 | 268,137 |
+| 512 | 1.658 | 313,291 |
+| 1024 | 2.930 | 342,420 |
 
 ## License
 

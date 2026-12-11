@@ -2,7 +2,8 @@
 use crate::{
     Value,
     clock::{
-        DEFAULT_CLOCK_SYNC_INTERVAL, DEFAULT_MAX_SAMPLES, RunClock, SampleEntry, StatusAction,
+        DEFAULT_CLOCK_SYNC_INTERVAL, DEFAULT_MAX_SAMPLE_BYTES, DEFAULT_MAX_SAMPLES, RunClock,
+        SampleEntry, StatusAction,
     },
     diagnostics::{Diagnostics, panic_error},
     error::{Code, Error, Result},
@@ -38,6 +39,7 @@ pub struct GateOptions {
     pub apply_timeout: Option<Duration>,
     pub mailbox_capacity: usize,
     pub max_samples: usize,
+    pub max_sample_bytes: usize,
     pub clock_sync_interval: Duration,
 }
 impl Default for GateOptions {
@@ -46,8 +48,10 @@ impl Default for GateOptions {
             tick_interval: Duration::from_millis(5),
             local_timeout: Duration::from_millis(250),
             apply_timeout: None,
-            mailbox_capacity: 1024,
+            mailbox_capacity: protocol::env_positive_usize("XT_MAILBOX_CAPACITY", 1024)
+                .unwrap_or(0),
             max_samples: DEFAULT_MAX_SAMPLES,
+            max_sample_bytes: DEFAULT_MAX_SAMPLE_BYTES,
             clock_sync_interval: DEFAULT_CLOCK_SYNC_INTERVAL,
         }
     }
@@ -67,6 +71,7 @@ pub enum GateEvent {
         quorum: bool,
         agree: Vec<String>,
         disagree: Vec<String>,
+        values: Option<Vec<Bytes>>,
     },
     Clock(String),
     Close,
@@ -171,12 +176,15 @@ impl Gate {
                 "Gate timeouts and mailbox capacity must be positive",
             ));
         }
-        let clock = Rc::new(RefCell::new(RunClock::new(
+        let clock = Rc::new(RefCell::new(RunClock::with_limits(
             id.clone(),
             nodes.clone(),
             options.max_samples,
+            options.max_sample_bytes,
             options.clock_sync_interval,
+            crate::clock::default_mono_clock(),
         )?));
+        let max_waiters = protocol::env_positive_usize("XT_MAX_WAITERS", 1024)?;
         let send = Rc::new(RefCell::new(send));
         let (commands, command_rx) = mpsc::channel(options.mailbox_capacity);
         let (incoming, incoming_rx) = mpsc::channel(options.mailbox_capacity);
@@ -249,6 +257,7 @@ impl Gate {
             listeners,
             waiters,
             leader_waiters: Vec::new(),
+            max_waiters,
         };
         Ok((gate, runner))
     }
@@ -375,6 +384,16 @@ impl Gate {
             return Operation::failed(Error::new(
                 Code::ArgumentIllegal,
                 "data must be non-empty array of buffers",
+            ));
+        }
+        let max_bytes = match wire::max_frame_bytes() {
+            Ok(limit) => limit,
+            Err(error) => return Operation::failed(error),
+        };
+        if protocol::command_bytes(&items, self.nodes.len()) > max_bytes {
+            return Operation::failed(Error::new(
+                Code::ArgumentIllegal,
+                "command items are illegal",
             ));
         }
         let admitted = Instant::now();
@@ -540,6 +559,7 @@ pub struct GateRunner {
     listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
     leader_waiters: Vec<Reply<()>>,
+    max_waiters: usize,
 }
 impl GateRunner {
     pub fn diagnostics(&mut self) -> &mut Diagnostics {
@@ -660,6 +680,14 @@ impl GateRunner {
                     let _ = reply.send(Ok(()));
                     return Ok(());
                 }
+                self.open_waiters.retain(|waiter| !waiter.is_closed());
+                if self.open_waiters.len() >= self.max_waiters {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate waiter capacity is exhausted",
+                    )));
+                    return Ok(());
+                }
                 self.open_waiters.push(reply);
                 if self.stage != Stage::Idle {
                     return Ok(());
@@ -678,6 +706,14 @@ impl GateRunner {
             }
             Command::Stop => self.stop_with(closed()),
             Command::Close(reply) => {
+                self.close_waiters.retain(|waiter| !waiter.is_closed());
+                if self.close_waiters.len() >= self.max_waiters {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate waiter capacity is exhausted",
+                    )));
+                    return Ok(());
+                }
                 self.close_waiters.push(reply);
                 self.begin_close()?;
             }
@@ -686,12 +722,29 @@ impl GateRunner {
                     if let Some(result) = self.drain_result.clone() {
                         let _ = reply.send(result);
                     } else {
+                        self.drain_waiters.retain(|waiter| !waiter.is_closed());
+                        if self.drain_waiters.len() >= self.max_waiters {
+                            let _ = reply.send(Err(Error::new(
+                                Code::SendError,
+                                "Gate waiter capacity is exhausted",
+                            )));
+                            return Ok(());
+                        }
                         self.drain_waiters.push(reply);
                     }
                     return Ok(());
                 }
                 if !self.view.borrow().open {
                     let _ = reply.send(Err(self.error()));
+                    return Ok(());
+                }
+                if self.queue.len() >= self.options.mailbox_capacity
+                    || self.clients.len() >= self.options.mailbox_capacity
+                {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate command capacity is exhausted",
+                    )));
                     return Ok(());
                 }
                 self.draining = true;
@@ -751,6 +804,13 @@ impl GateRunner {
                 self.waiters
                     .borrow_mut()
                     .retain(|wait| !wait.reply.is_closed());
+                if self.waiters.borrow().len() >= self.max_waiters {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate waiter capacity is exhausted",
+                    )));
+                    return Ok(());
+                }
                 let wait = EventWait {
                     kind,
                     condition,
@@ -785,6 +845,14 @@ impl GateRunner {
                 } else if leader_ready(&self.view.borrow().status) {
                     let _ = reply.send(Ok(()));
                 } else {
+                    self.leader_waiters.retain(|waiter| !waiter.is_closed());
+                    if self.leader_waiters.len() >= self.max_waiters {
+                        let _ = reply.send(Err(Error::new(
+                            Code::SendError,
+                            "Gate waiter capacity is exhausted",
+                        )));
+                        return Ok(());
+                    }
                     self.leader_waiters.push(reply);
                 }
             }
@@ -867,6 +935,12 @@ impl GateRunner {
                 let wasm_id = wasm_id.ok_or_else(|| {
                     Error::new(Code::RpcIllegal, "Apply open WASM identity missing")
                 })?;
+                if self.queue.len() >= self.options.mailbox_capacity {
+                    return Err(Error::new(
+                        Code::SendError,
+                        "Gate ordered input capacity is exhausted",
+                    ));
+                }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
                 self.queue.push_front(Input::Start { wasm_id });
@@ -1086,7 +1160,9 @@ impl GateRunner {
                 "local reply has invalid sender",
             ));
         }
-        if self.stopped() && self.requests.is_empty() {
+        if (self.stage == Stage::Idle && !self.stopped())
+            || (self.stopped() && self.requests.is_empty())
+        {
             return Ok(());
         }
         let value: Value = wire::decode_frame(&frame)?;
@@ -1437,6 +1513,7 @@ impl GateRunner {
                         quorum,
                         agree,
                         disagree,
+                        values,
                         ..
                     } => GateEvent::Sync {
                         cmd_seq,
@@ -1444,6 +1521,7 @@ impl GateRunner {
                         quorum,
                         agree,
                         disagree,
+                        values,
                     },
                 };
                 let is_change = matches!(event, GateEvent::Change(_));

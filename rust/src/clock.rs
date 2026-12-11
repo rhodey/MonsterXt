@@ -13,6 +13,7 @@ use std::{
 };
 
 pub const DEFAULT_MAX_SAMPLES: usize = 1_024;
+pub const DEFAULT_MAX_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_CLOCK_SYNC_INTERVAL: Duration = Duration::from_millis(100);
 
 const BURST_COUNT: usize = 5;
@@ -60,13 +61,31 @@ struct SamplePoint {
 }
 
 pub fn validate_clock_options(max_samples: usize, clock_sync_interval: Duration) -> Result<bool> {
+    validate_clock_options_with_bytes(max_samples, DEFAULT_MAX_SAMPLE_BYTES, clock_sync_interval)
+}
+
+pub fn validate_clock_options_with_bytes(
+    max_samples: usize,
+    max_sample_bytes: usize,
+    clock_sync_interval: Duration,
+) -> Result<bool> {
     if (max_samples == 0) != clock_sync_interval.is_zero() {
         return Err(Error::new(
             Code::ArgumentIllegal,
             "max_samples and clock_sync_interval must both be zero to disable clock sampling",
         ));
     }
+    if max_samples > 0 && max_sample_bytes == 0 {
+        return Err(Error::new(
+            Code::ArgumentIllegal,
+            "max_sample_bytes must be positive when clock sampling is enabled",
+        ));
+    }
     Ok(max_samples > 0)
+}
+
+pub(crate) fn default_mono_clock() -> MonoClock {
+    default_mono()
 }
 
 fn default_mono() -> MonoClock {
@@ -78,6 +97,7 @@ pub struct RunClock {
     id: String,
     nodes: Vec<String>,
     max_samples: usize,
+    max_sample_bytes: usize,
     clock_sync_interval: Duration,
     enabled: bool,
     mono: MonoClock,
@@ -85,7 +105,7 @@ pub struct RunClock {
     role: Option<State>,
     run: Option<String>,
     leader: Option<String>,
-    run_origin: Option<u64>,
+    run_origin: Option<i128>,
     last_now: u64,
 
     synced: bool,
@@ -102,6 +122,7 @@ pub struct RunClock {
     burst_remaining: usize,
 
     samples: VecDeque<SampleEntry>,
+    sample_bytes: usize,
 }
 
 impl RunClock {
@@ -111,7 +132,14 @@ impl RunClock {
         max_samples: usize,
         clock_sync_interval: Duration,
     ) -> Result<Self> {
-        Self::with_mono(id, nodes, max_samples, clock_sync_interval, default_mono())
+        Self::with_limits(
+            id,
+            nodes,
+            max_samples,
+            DEFAULT_MAX_SAMPLE_BYTES,
+            clock_sync_interval,
+            default_mono(),
+        )
     }
 
     pub fn with_mono(
@@ -121,11 +149,31 @@ impl RunClock {
         clock_sync_interval: Duration,
         mono: MonoClock,
     ) -> Result<Self> {
-        let enabled = validate_clock_options(max_samples, clock_sync_interval)?;
+        Self::with_limits(
+            id,
+            nodes,
+            max_samples,
+            DEFAULT_MAX_SAMPLE_BYTES,
+            clock_sync_interval,
+            mono,
+        )
+    }
+
+    pub fn with_limits(
+        id: String,
+        nodes: Vec<String>,
+        max_samples: usize,
+        max_sample_bytes: usize,
+        clock_sync_interval: Duration,
+        mono: MonoClock,
+    ) -> Result<Self> {
+        let enabled =
+            validate_clock_options_with_bytes(max_samples, max_sample_bytes, clock_sync_interval)?;
         Ok(Self {
             id,
             nodes,
             max_samples,
+            max_sample_bytes: if enabled { max_sample_bytes } else { 0 },
             clock_sync_interval,
             enabled,
             mono,
@@ -147,6 +195,7 @@ impl RunClock {
             probe_delay: clock_sync_interval,
             burst_remaining: 0,
             samples: VecDeque::new(),
+            sample_bytes: 0,
         })
     }
 
@@ -183,6 +232,7 @@ impl RunClock {
         self.probe_delay = self.clock_sync_interval;
         self.burst_remaining = 0;
         self.samples.clear();
+        self.sample_bytes = 0;
     }
 
     pub fn on_status(&mut self, status: &Status) -> Result<StatusAction> {
@@ -202,13 +252,24 @@ impl RunClock {
             if self.role == Some(State::Leader) && self.run.as_deref() == Some(run) {
                 return Ok(StatusAction::Unchanged);
             }
+            let same_run = self.run.as_deref() == Some(run);
+            let was_ready = same_run && (self.role == Some(State::Leader) || self.synced);
+            let carry = if was_ready {
+                self.now(true)?.unwrap_or(self.last_now)
+            } else {
+                0
+            };
             self.reset();
             self.role = Some(State::Leader);
             self.run = Some(run.to_owned());
             self.leader = Some(self.id.clone());
-            self.run_origin = Some((self.mono)());
-            self.last_now = 0;
-            return Ok(StatusAction::LeaderReady(run.to_owned()));
+            self.run_origin = Some((self.mono)() as i128 - carry as i128);
+            self.last_now = carry;
+            return Ok(if was_ready {
+                StatusAction::Cleared
+            } else {
+                StatusAction::LeaderReady(run.to_owned())
+            });
         }
         if status.state == State::Follower
             && let Some(leader) = status.leader.as_deref()
@@ -219,6 +280,29 @@ impl RunClock {
             {
                 return Ok(StatusAction::Unchanged);
             }
+            if self.run.as_deref() == Some(run) && (self.role == Some(State::Leader) || self.synced)
+            {
+                let carry = self.now(true)?.unwrap_or(self.last_now);
+                self.role = Some(State::Follower);
+                self.leader = Some(leader.to_owned());
+                self.base_mono = (self.mono)() as i128;
+                self.base_run = carry as i128;
+                self.last_now = carry;
+                self.rate_ppb = self.skew_ppb;
+                self.synced = true;
+                self.window.clear();
+                self.pending.clear();
+                self.skew_ref = None;
+                self.last_skew_update_t = None;
+                self.probe_delay = self.clock_sync_interval;
+                self.burst_remaining = BURST_COUNT;
+                self.samples.clear();
+                self.sample_bytes = 0;
+                return match self.probe()? {
+                    Some((outbound, delay)) => Ok(StatusAction::Probe { outbound, delay }),
+                    None => Ok(StatusAction::Cleared),
+                };
+            }
             self.reset();
             self.role = Some(State::Follower);
             self.run = Some(run.to_owned());
@@ -228,6 +312,21 @@ impl RunClock {
                 Some((outbound, delay)) => Ok(StatusAction::Probe { outbound, delay }),
                 None => Ok(StatusAction::Cleared),
             };
+        }
+        if self.run.as_deref() == Some(run) && (self.role == Some(State::Leader) || self.synced) {
+            let carry = self.now(true)?.unwrap_or(self.last_now);
+            self.role = Some(State::Follower);
+            self.leader = None;
+            self.base_mono = (self.mono)() as i128;
+            self.base_run = carry as i128;
+            self.last_now = carry;
+            self.rate_ppb = self.skew_ppb;
+            self.synced = true;
+            self.window.clear();
+            self.pending.clear();
+            self.samples.clear();
+            self.sample_bytes = 0;
+            return Ok(StatusAction::Cleared);
         }
         let had_state = self.role.is_some() || self.run.is_some();
         self.reset();
@@ -251,7 +350,8 @@ impl RunClock {
         }
         if self.role == Some(State::Leader) {
             let origin = self.run_origin.unwrap_or(0);
-            let elapsed = (self.mono)().saturating_sub(origin);
+            let elapsed =
+                u64::try_from(((self.mono)() as i128 - origin).max(0)).unwrap_or(u64::MAX);
             let value = elapsed.max(self.last_now);
             self.last_now = value;
             return Ok(Some(value));
@@ -436,16 +536,30 @@ impl RunClock {
     }
 
     fn push_sample(&mut self, from: String, timestamp: u64, data: Bytes) -> Option<Error> {
-        let warning = if self.samples.len() >= self.max_samples {
-            self.samples.pop_front();
+        if data.len() > self.max_sample_bytes {
+            return Some(Error::application(
+                "sample exceeds maximum sample bytes; dropped sample",
+            ));
+        }
+        let mut dropped = false;
+        while self.samples.len() >= self.max_samples
+            || (!self.samples.is_empty()
+                && self.sample_bytes.saturating_add(data.len()) > self.max_sample_bytes)
+        {
+            if let Some((_, _, oldest)) = self.samples.pop_front() {
+                self.sample_bytes = self.sample_bytes.saturating_sub(oldest.len());
+                dropped = true;
+            }
+        }
+        self.sample_bytes = self.sample_bytes.saturating_add(data.len());
+        self.samples.push_back((from, timestamp, data));
+        if dropped {
             Some(Error::application(
                 "sample queue full; dropped oldest sample",
             ))
         } else {
             None
-        };
-        self.samples.push_back((from, timestamp, data));
-        warning
+        }
     }
 
     pub fn on_receive(&mut self, payload: &[u8]) -> ReceiveAction {
@@ -525,6 +639,7 @@ impl RunClock {
             return Ok(None);
         };
         let mut entries: Vec<SampleEntry> = self.samples.drain(..).collect();
+        self.sample_bytes = 0;
         entries.sort_by_key(|entry| entry.1);
         Ok(Some((run, entries)))
     }

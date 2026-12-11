@@ -4,7 +4,7 @@ import * as Err from './error.js'
 import * as util from './util.js'
 import * as utilm from './utilm.js'
 import * as sql from './utils.js'
-import { errorFromWire, errorToWire } from './wire.js'
+import { errorFromWire, errorToWire, maxFrameBytes } from './wire.js'
 
 const MONSTER_OUTCOME = 'monster_outcome'
 const MONSTER_OUTCOME_REQUEST = 'monster_outcome_request'
@@ -14,9 +14,6 @@ const PHASE_DECISION = 'decision'
 const PHASE_SYNC = 'sync'
 
 const failure = (message, code) => new Err.ErrorWithCode(message, code)
-const MAX_SQLITE_BYTES = 999_999_000
-const commandBytes = (items, nodes) =>
-  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
 
 // Monster's pending operations are resumed only by later executor inputs.
 class MonsterEngine extends RaftEngine {
@@ -29,7 +26,8 @@ class MonsterEngine extends RaftEngine {
         ? null
         : {
             cmdSeq: meta.pending_cmd_seq,
-            localDigest: utilm.asBuffer(meta.applied_local_digest)
+            localDigest: utilm.asBuffer(meta.applied_local_digest),
+            values: null
           }
     this.keep = utilm.normalizeKeepOptions(this.opts)
     this.failedReports = new Set()
@@ -43,6 +41,14 @@ class MonsterEngine extends RaftEngine {
     this.drainRequests = []
     this.fatalError = null
     this.tickCount = 0n
+    this.maxCommands = util.envPositiveInt('XT_MAX_COMMANDS', 1_024)
+    this.maxRequests = util.envPositiveInt('XT_MAX_REQUESTS', 1_024)
+    this._forwarded = 0
+  }
+
+  stop() {
+    this._forwarded = 0
+    super.stop()
   }
 
   readyChanged() {
@@ -253,7 +259,8 @@ class MonsterEngine extends RaftEngine {
     this.repairState = repair
     this.reports.clear()
     this.failedReports.clear()
-    this.event('sync', { cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree })
+    const values = repair === Err.REPAIR_NONE ? (command.values ?? null) : null
+    this.event('sync', { cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree, values })
     if (repair !== Err.REPAIR_NONE) {
       this.fatal(this.repairError())
     }
@@ -289,7 +296,7 @@ class MonsterEngine extends RaftEngine {
       id === this.id ? previousSeq : (this.replication.get(id)?.matchIndex ?? -1n)
     )
     entries.push(pack({ type: 'cmd', items: request.items, matchIndex }))
-    this.established = true
+    this.runActive = true
     leaderCommand.cmdSeq = this.appendEntries(entries, (err) => {
       if (err) {
         this.protocolFailure(leaderCommand, err)
@@ -372,7 +379,9 @@ class MonsterEngine extends RaftEngine {
     if (this.state !== LEADER || (this.leaderCommand && this.leaderCommand.term !== this.term)) {
       const err = failure('node not leader', Err.NOT_LEADER)
       this.executor.cancel(this.reportTimer)
+      this.executor.cancel(this.decisionTimer)
       this.reportTimer = null
+      this.decisionTimer = null
       this.reply(this.leaderCommand?.request, err)
       this.leaderCommand = null
       for (const request of this.commands.splice(0)) {
@@ -387,7 +396,7 @@ class MonsterEngine extends RaftEngine {
     if (this.stopped || this.fatalError || this.state !== LEADER || !this.ready || this.repairNeeded) {
       return
     }
-    if (!this.established && this.admitted.size < this.quorum) return
+    if (!this.runActive && this.admitted.size < this.quorum) return
     if (this.leaderCommand) {
       if (this.leaderCommand.term !== this.term) {
         return
@@ -408,7 +417,7 @@ class MonsterEngine extends RaftEngine {
       }
       return
     }
-    if (this.appliedSeq < this.commitSeq || this.pendingApply) {
+    if (this.commitTerm !== this.term || this.appliedSeq < this.commitSeq || this.pendingApply) {
       return
     }
     if (this.repairState !== Err.REPAIR_NONE) {
@@ -480,7 +489,7 @@ class MonsterEngine extends RaftEngine {
           }
           utilm.validateCmdEntry(this, entry, seq)
           if (this.pendingCommand !== null) {
-            throw failure('CMD entry while another CMD is pending', Err.MONSTER_ILLEGAL)
+            throw failure('CMD entry while another CMD is pending', Err.MONSTER_CORRUPT)
           }
           this.execute(seq, hash, entry)
           return
@@ -534,7 +543,8 @@ class MonsterEngine extends RaftEngine {
     this.pendingApply = null
     this.pendingCommand = {
       cmdSeq: receipt.seq,
-      localDigest: utilm.asBuffer(receipt.local_digest)
+      localDigest: utilm.asBuffer(receipt.local_digest),
+      values: reply.outcomes.map(([, value]) => utilm.asBuffer(value))
     }
     if (this.leaderCommand?.cmdSeq === receipt.seq) {
       this.leaderCommand.outcomes = reply.outcomes
@@ -549,8 +559,8 @@ class MonsterEngine extends RaftEngine {
     const request = { to: 'gate', clientId, items, replied: false }
     try {
       this.available()
-      if (commandBytes(items, this.nodes.length) > MAX_SQLITE_BYTES) {
-        throw failure('command items are illegal', Err.ARGUMENT_ILLEGAL)
+      if (utilm.commandBytes(items, this.nodes.length) > maxFrameBytes()) {
+        throw failure('command items are illegal', Err.RPC_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
         throw failure('forward no leader', Err.NO_LEADER)
@@ -560,10 +570,21 @@ class MonsterEngine extends RaftEngine {
       return
     }
     if (this.state === LEADER) {
+      if (this.commands.length >= this.maxCommands) {
+        this.reply(request, failure('leader command queue is full', Err.SEND_ERROR))
+        return
+      }
       this.commands.push(request)
       this.pumpLeader()
     } else {
+      if (this._forwarded >= this.maxRequests) {
+        this.reply(request, failure('forwarded command request queue is full', Err.SEND_ERROR))
+        return
+      }
+      this._forwarded++
+      let settled = false
       const onReply = (err, reply) => {
+        if (!settled) { settled = true; this._forwarded = Math.max(0, this._forwarded - 1) }
         if (err) {
           // This stack came from another node.
           if (!request.replied) {
@@ -582,7 +603,7 @@ class MonsterEngine extends RaftEngine {
         if (reply.type === 'err') {
           return true
         }
-        utilm.validateCommandResult(reply, items.length)
+        utilm.validateCommandResult(reply, items.length, Err.RPC_ILLEGAL)
         return true
       }
       this.request(
@@ -613,7 +634,7 @@ class MonsterEngine extends RaftEngine {
       const request = { to: from, cid: msg.cid, items: msg.items, replied: false }
       try {
         util.validate(utilm.monsterSchemas.forwarded, msg, 'forward CMD')
-        if (commandBytes(msg.items, this.nodes.length) > MAX_SQLITE_BYTES) {
+        if (utilm.commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
           throw failure('forward CMD illegal', Err.RPC_ILLEGAL)
         }
         if (this.state !== LEADER) {
@@ -623,6 +644,9 @@ class MonsterEngine extends RaftEngine {
           throw failure('node term different', Err.TERM_DIFF)
         }
         this.available()
+        if (this.commands.length >= this.maxCommands) {
+          throw failure('leader command queue is full', Err.SEND_ERROR)
+        }
       } catch (err) {
         this.reply(request, err)
         this.warn(err)

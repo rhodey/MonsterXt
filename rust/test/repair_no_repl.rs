@@ -10,9 +10,10 @@ fn current_run_cancelled_heartbeat_fences_both_procs_until_fresh_start() {
         cid,
         term: 2,
         seq_p: 0,
+        term_p: 0,
         commit_seq: 0,
         repair_required: false,
-        established: false,
+        run_active: false,
         data: None,
         repl_cancelled: Some(cancelled),
     };

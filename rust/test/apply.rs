@@ -242,8 +242,8 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
 #[test]
 fn installation_checks_final_memory_and_module_identity() {
     for (bad_swap, module_hash, expected) in [
-        (true, [7; 16], Code::MonsterCorrupt),
-        (false, [8; 16], Code::MonsterCorrupt),
+        (true, [7; 16], Code::RepairFailed),
+        (false, [8; 16], Code::RepairFailed),
     ] {
         let mut target = owner(Counter {
             bad_swap,
@@ -529,5 +529,142 @@ fn execution_error_reply_is_attempted_before_fatal_listeners() {
             Some(Code::ApplyError)
         );
         assert_eq!(&*events.borrow(), &["reply", "fatal"]);
+    });
+}
+
+#[test]
+fn repair_ram_stage_rejects_mismatched_size_before_allocating() {
+    let mut apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    let err = apply
+        .repair(Repair::RepairRamStage {
+            cid: CID.into(),
+            run: RUN.into(),
+            seq: 1,
+            checkpoint_digest: [1; 16].into(),
+            size: 1024 * 1024 * 1024,
+            offset: 0,
+            data: Bytes::from_static(b"x"),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterIllegal));
+}
+
+#[test]
+fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
+    // Fresh pin before any execute binds run, and rejects a different run afterward.
+    let mut donor = Apply::new("A", [7; 16], Counter::default()).unwrap();
+    donor.hello([1; 16]).unwrap();
+    donor.open().unwrap();
+    let pin = donor
+        .repair(Repair::RepairRamPin {
+            cid: CID.into(),
+            run: RUN.into(),
+            seq: 2,
+        })
+        .unwrap();
+    assert!(matches!(pin, LocalReply::Ack { .. }));
+    let wrong_run = donor
+        .repair(Repair::RepairRamPin {
+            cid: CID.into(),
+            run: "bbbbbbbbbbbbbbbb".into(),
+            seq: 3,
+        })
+        .unwrap_err();
+    assert_eq!(wrong_run.code, Some(Code::MonsterIllegal));
+
+    // Stage retry from offset 0 resets cleanly; mismatched continuation digest is rejected.
+    let mut target = Apply::new("B", [7; 16], Counter::default()).unwrap();
+    target.hello([1; 16]).unwrap();
+    target.open().unwrap();
+    let digest_a = [0x11; 16].into();
+    let digest_b = [0x22; 16].into();
+    target
+        .repair(Repair::RepairRamStage {
+            cid: CID.into(),
+            run: RUN.into(),
+            seq: 3,
+            checkpoint_digest: digest_a,
+            size: 8,
+            offset: 0,
+            data: Bytes::from_static(&[1, 2, 3, 4]),
+        })
+        .unwrap();
+    target
+        .repair(Repair::RepairRamStage {
+            cid: CID.into(),
+            run: RUN.into(),
+            seq: 3,
+            checkpoint_digest: digest_a,
+            size: 8,
+            offset: 0,
+            data: Bytes::from_static(&[5, 6, 7, 8]),
+        })
+        .unwrap();
+    let bad_cont = target
+        .repair(Repair::RepairRamStage {
+            cid: CID.into(),
+            run: RUN.into(),
+            seq: 3,
+            checkpoint_digest: digest_b,
+            size: 8,
+            offset: 4,
+            data: Bytes::from_static(&[9, 10, 11, 12]),
+        })
+        .unwrap_err();
+    assert_eq!(bad_cont.code, Some(Code::MonsterIllegal));
+
+    // Warning listener panic on bad sender in run() must return Err (not Ok(())) and exit.
+    run(async {
+        use monsterxt::local::SendFrame;
+        let mut apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
+        apply
+            .diagnostics()
+            .on_warn(|_| panic!("bad sender warn boom"));
+        let send: SendFrame = Box::new(|_, _| Ok(()));
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Received {
+            from: "procA".into(),
+            frame: Bytes::new(),
+        })
+        .await
+        .unwrap();
+        let err = apply.run(rx, send).await.unwrap_err();
+        assert!(err.message.contains("bad sender warn boom"));
+    });
+
+    // Malformed request with a valid cid sends best-effort LocalReply::Err before failing.
+    run(async {
+        use monsterxt::{local::SendFrame, wire};
+        let apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
+        let replies = Rc::new(RefCell::new(Vec::<LocalReply>::new()));
+        let seen = replies.clone();
+        let send: SendFrame = Box::new(move |_, frame| {
+            seen.borrow_mut().push(wire::decode_frame(&frame)?);
+            Ok(())
+        });
+        let (tx, rx) = mpsc::channel(2);
+        let bad_cid = "0123456789abcdef0123456789abcdef";
+        let malformed = monsterxt::Value::Map(vec![
+            ("type".into(), "bogus_op".into()),
+            ("cid".into(), bad_cid.into()),
+        ]);
+        tx.send(Received {
+            from: "gate".into(),
+            frame: wire::encode_frame(&malformed).unwrap(),
+        })
+        .await
+        .unwrap();
+        let err = apply.run(rx, send).await.unwrap_err();
+        assert_eq!(err.code, Some(Code::RpcIllegal));
+        assert!(matches!(
+            replies.borrow().as_slice(),
+            [LocalReply::Err {
+                cid,
+                error,
+                ..
+            }] if cid == bad_cid && error.code == Some(Code::RpcIllegal) && error.stack.is_none()
+        ));
     });
 }

@@ -4,6 +4,7 @@ import * as wirePeer from './wire-peer.js'
 import { FOLLOWER, LEADER } from './raft.js'
 
 const DEFAULT_MAX_SAMPLES = 1_024
+const DEFAULT_MAX_SAMPLE_BYTES = 16 * 1024 * 1024
 const DEFAULT_CLOCK_SYNC_INTERVAL = 500
 const BURST_COUNT = 5
 const BURST_INTERVAL_MS = 25
@@ -25,7 +26,13 @@ const clamp = (value, min, max) => (value < min ? min : value > max ? max : valu
 function normalizeClockOptions(opts = {}) {
   const maxSamples = opts.maxSamples ?? DEFAULT_MAX_SAMPLES
   const clockSyncInterval = opts.clockSyncInterval ?? DEFAULT_CLOCK_SYNC_INTERVAL
-  for (const [name, value] of [['maxSamples', maxSamples], ['clockSyncInterval', clockSyncInterval]]) {
+  const hasMaxSampleBytes = opts.maxSampleBytes !== undefined
+  const maxSampleBytes = opts.maxSampleBytes ?? (maxSamples === 0 && clockSyncInterval === 0 ? 0 : DEFAULT_MAX_SAMPLE_BYTES)
+  for (const [name, value] of [
+    ['maxSamples', maxSamples],
+    ['maxSampleBytes', maxSampleBytes],
+    ['clockSyncInterval', clockSyncInterval],
+  ]) {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw illegal(`${name} must be a non-negative safe integer`)
     }
@@ -33,12 +40,18 @@ function normalizeClockOptions(opts = {}) {
   if ((maxSamples === 0) !== (clockSyncInterval === 0)) {
     throw illegal('maxSamples and clockSyncInterval must both be zero to disable clock sampling')
   }
-  return { maxSamples, clockSyncInterval, enabled: maxSamples > 0 }
+  if (maxSamples > 0 && maxSampleBytes === 0) {
+    throw illegal('maxSampleBytes must be a positive safe integer when clock sampling is enabled')
+  }
+  if (maxSamples === 0 && hasMaxSampleBytes && maxSampleBytes !== 0) {
+    throw illegal('maxSampleBytes must be zero when clock sampling is disabled')
+  }
+  return { maxSamples, maxSampleBytes, clockSyncInterval, enabled: maxSamples > 0 }
 }
 
 class RunClock {
   constructor({
-    id, nodes, maxSamples, clockSyncInterval, send, warn,
+    id, nodes, maxSamples, maxSampleBytes = DEFAULT_MAX_SAMPLE_BYTES, clockSyncInterval, send, warn,
     mono = () => process.hrtime.bigint(),
     schedule = (fn, ms) => setTimeout(fn, ms),
     cancel = (timer) => clearTimeout(timer),
@@ -46,6 +59,7 @@ class RunClock {
     this.id = id
     this.nodes = nodes
     this.maxSamples = maxSamples
+    this.maxSampleBytes = maxSamples > 0 ? maxSampleBytes : 0
     this.clockSyncInterval = clockSyncInterval
     this.enabled = maxSamples > 0
     this._send = send
@@ -73,6 +87,7 @@ class RunClock {
     this._probeDelayMs = clockSyncInterval
     this._burstRemaining = 0
     this._samples = []
+    this._sampleBytes = 0
   }
 
   _requireEnabled() {
@@ -104,6 +119,7 @@ class RunClock {
     this._probeDelayMs = this.clockSyncInterval
     this._burstRemaining = 0
     this._samples = []
+    this._sampleBytes = 0
   }
 
   onStatus(status) {
@@ -116,17 +132,43 @@ class RunClock {
       if (this.role === LEADER && this.run === status.run) {
         return { readyRun: null, shouldProbe: false }
       }
+      const sameRun = this.run === status.run
+      const wasReady = sameRun && (this.role === LEADER || this._synced)
+      const carry = wasReady ? (this.now(true) ?? this._lastNow) : 0n
       this.reset()
       this.role = LEADER
       this.run = status.run
       this.leader = this.id
-      this._runOrigin = this._mono()
-      this._lastNow = 0n
-      return { readyRun: status.run, shouldProbe: false }
+      this._runOrigin = this._mono() - carry
+      this._lastNow = carry
+      return { readyRun: wasReady ? null : status.run, shouldProbe: false }
     }
     if (status.state === FOLLOWER && status.leader !== null) {
       if (this.role === FOLLOWER && this.run === status.run && this.leader === status.leader) {
         return { readyRun: null, shouldProbe: false }
+      }
+      if (this.run === status.run && (this.role === LEADER || this._synced)) {
+        const carry = this.now(true) ?? this._lastNow
+        if (this._probeTimer !== null) {
+          this._cancel(this._probeTimer)
+          this._probeTimer = null
+        }
+        this.role = FOLLOWER
+        this.leader = status.leader
+        this._baseMono = this._mono()
+        this._baseRun = carry
+        this._lastNow = carry
+        this._ratePpb = this._skewPpb
+        this._synced = true
+        this._window = []
+        this._pending.clear()
+        this._skewRef = null
+        this._lastSkewUpdateT = null
+        this._probeDelayMs = this.clockSyncInterval
+        this._burstRemaining = BURST_COUNT
+        this._samples = []
+        this._sampleBytes = 0
+        return { readyRun: null, shouldProbe: true }
       }
       this.reset()
       this.role = FOLLOWER
@@ -134,6 +176,25 @@ class RunClock {
       this.leader = status.leader
       this._burstRemaining = BURST_COUNT
       return { readyRun: null, shouldProbe: true }
+    }
+    if (this.run === status.run && (this.role === LEADER || this._synced)) {
+      const carry = this.now(true) ?? this._lastNow
+      if (this._probeTimer !== null) {
+        this._cancel(this._probeTimer)
+        this._probeTimer = null
+      }
+      this.role = FOLLOWER
+      this.leader = null
+      this._baseMono = this._mono()
+      this._baseRun = carry
+      this._lastNow = carry
+      this._ratePpb = this._skewPpb
+      this._synced = true
+      this._window = []
+      this._pending.clear()
+      this._samples = []
+      this._sampleBytes = 0
+      return { readyRun: null, shouldProbe: false }
     }
     this.reset()
     return { readyRun: null, shouldProbe: false }
@@ -298,11 +359,22 @@ class RunClock {
   }
 
   _pushSample(from, timestamp, data) {
-    if (this._samples.length >= this.maxSamples) {
-      this._samples.shift()
+    if (data.length > this.maxSampleBytes) {
+      this._warn(new Err.ErrorWithCode('sample exceeds maximum sample bytes; dropped sample'))
+      return
+    }
+    let dropped = false
+    while (this._samples.length >= this.maxSamples ||
+      (this._samples.length > 0 && this._sampleBytes + data.length > this.maxSampleBytes)) {
+      const oldest = this._samples.shift()
+      this._sampleBytes -= oldest[2].length
+      dropped = true
+    }
+    if (dropped) {
       this._warn(new Err.ErrorWithCode('sample queue full; dropped oldest sample'))
     }
     this._samples.push([from, timestamp, data])
+    this._sampleBytes += data.length
   }
 
   _onSample(msg) {
@@ -358,6 +430,7 @@ class RunClock {
     if (!isOpen || this.role !== LEADER || this.run === null) { return null }
     const entries = this._samples
     this._samples = []
+    this._sampleBytes = 0
     entries.sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0))
     return [this.run, entries]
   }
@@ -367,5 +440,6 @@ export {
   RunClock,
   normalizeClockOptions,
   DEFAULT_MAX_SAMPLES,
+  DEFAULT_MAX_SAMPLE_BYTES,
   DEFAULT_CLOCK_SYNC_INTERVAL,
 }

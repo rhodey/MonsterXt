@@ -98,8 +98,23 @@ impl Engine {
         leader: String,
         run: String,
     ) -> Result<()> {
-        if self.repair.target.is_some() {
-            return Ok(());
+        if let Some(existing) = &self.repair.target {
+            if existing.leader == leader && existing.run == run {
+                return Ok(());
+            }
+            if existing.phase != TargetPhase::Transfer {
+                return Ok(());
+            }
+            let old = self.repair.target.take().unwrap();
+            ctx.executor.cancel(old.timer);
+            if let Some(retry) = old.retry {
+                ctx.executor.cancel(retry);
+            }
+            if let Some(cid) = old.request
+                && let Some(w) = self.requests.remove(&cid)
+            {
+                ctx.executor.cancel(w.timer);
+            }
         }
         if let Some((seq, repair_nonce)) = self
             .repair
@@ -218,6 +233,23 @@ impl Engine {
         error: Option<Error>,
         reply: Option<Rpc>,
     ) -> Result<()> {
+        match self.target_response_inner(ctx, id, op, error, reply) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == Some(Code::RpcIllegal) => {
+                self.warn(ctx, err);
+                self.retry_target(ctx, id, op)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    fn target_response_inner(
+        &mut self,
+        ctx: &mut Context<'_>,
+        id: u64,
+        op: TargetOp,
+        error: Option<Error>,
+        reply: Option<Rpc>,
+    ) -> Result<()> {
         let Some(target) = self.repair.target.as_mut().filter(|target| target.id == id) else {
             return Ok(());
         };
@@ -230,6 +262,12 @@ impl Engine {
         };
         match op {
             TargetOp::Request => {
+                if fields.seq.is_some_and(|s| s < 0) {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "repair request reply is illegal",
+                    ));
+                }
                 target.seq = fields.seq;
                 self.target_request(ctx, id, TargetOp::Status)
             }
@@ -238,6 +276,9 @@ impl Engine {
                     return self.retry_target(ctx, id, op);
                 }
                 let (seq, inventory) = Inventory::read(fields, self.opts.repair.pages)?;
+                if target.seq.is_some_and(|expected| expected != seq) {
+                    return Err(Error::new(Code::RpcIllegal, "repair inventory is illegal"));
+                }
                 target.seq = Some(seq);
                 target.inventory = Some(inventory);
                 self.target_request(ctx, id, TargetOp::Db1)
@@ -393,11 +434,12 @@ impl Engine {
         self.voted_for = store.log.election.voted_for.clone();
         self.applied_seq = seq;
         self.commit_seq = seq;
+        self.commit_term = store.log.term_at(seq)?.unwrap_or(0);
         self.pending_apply = None;
         self.pending_command = None;
         self.repair_state = 0;
         self.ready = true;
-        self.established = true;
+        self.run_active = true;
         Ok(())
     }
     pub(crate) fn on_installed(

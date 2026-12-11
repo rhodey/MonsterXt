@@ -106,11 +106,11 @@ test('TCP and Unix workers execute real WASM batches, repair a restart, and star
     const lostLeader = runs.get(leader.id)
     lostLeader.children.get('procB').kill('SIGKILL')
     const elected = await until(() => [...supervisors.values()].map(supervisor => supervisor.gate)
-      .find(gate => gate?.isOpen && gate.state === 'leader' && gate.run !== firstRun),
-    'replacement leader and fresh run', 20_000)
-    const [freshRun, , freshValue] = await elected.append(encode(4))
-    t.deepEqual(freshValue, encode(4), 'first application command observes fresh WASM RAM')
-    t.notEqual(freshRun, firstRun)
+      .find(gate => gate?.isOpen && gate.state === 'leader' && gate.id !== leader.id),
+    'replacement leader on surviving run', 20_000)
+    const [continuedRun, , continuedValue] = await elected.append(encode(4))
+    t.deepEqual(continuedValue, encode(large + 14n), 'command after leader crash preserves WASM RAM')
+    t.equal(continuedRun, firstRun, 'run survives leader crash')
     t.ok(messages.some(item => item.message.type === 'monster_outcome'), 'real peers exchange execution outcomes')
   } catch (err) {
     const recent = errors.slice(-8).map(({ id, error }) => `${id}: ${error.message}`).join('\n')

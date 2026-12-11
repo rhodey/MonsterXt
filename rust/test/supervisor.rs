@@ -886,3 +886,83 @@ fn terminal_cleanup_errors_observe_stopped_and_reentrant_close_keeps_failure() {
         Ok(())
     })
 }
+
+#[test]
+fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_handle_drains_cleanly()
+ {
+    run(async {
+        // 1. close(false) stops Gate admission synchronously before yielding.
+        {
+            let record = Rc::new(Run::default());
+            let copy = record.clone();
+            let (supervisor, runner) = Supervisor::new(
+                move || {
+                    let copy = copy.clone();
+                    async move { setup(copy, false, false, false) }
+                },
+                options(),
+            )?;
+            let task = tokio::task::spawn_local(runner.run());
+            supervisor.open().await?;
+            let gate = supervisor.gate().unwrap();
+            let closing = supervisor.close(false);
+            assert!(
+                !gate.is_open(),
+                "close must stop Gate admission synchronously"
+            );
+            closing.await?;
+            task.await.unwrap();
+        }
+
+        // 2. close(true) waits for pending drain, while close(false) preempts it.
+        for forced in [false, true] {
+            let record = Rc::new(Run::default());
+            record.close_delay.set(Duration::from_millis(25));
+            let copy = record.clone();
+            let (supervisor, runner) = Supervisor::new(
+                move || {
+                    let copy = copy.clone();
+                    async move { setup(copy, false, false, false) }
+                },
+                options(),
+            )?;
+            let task = tokio::task::spawn_local(runner.run());
+            supervisor.open().await?;
+            let gate = supervisor.gate().unwrap();
+            let drain = supervisor.drain_cmd();
+            until(|| gate.is_stopped()).await;
+            let close = supervisor.close(!forced);
+            if forced {
+                close.await?;
+                assert_eq!(drain.await.unwrap_err().code, Some(Code::NodeNotOpen));
+            } else {
+                drain.await?;
+                close.await?;
+            }
+            assert_eq!(record.cleanups.get(), 1);
+            task.await.unwrap();
+        }
+
+        // 3. Dropping Supervisor handle while draining finishes without spinning.
+        {
+            let record = Rc::new(Run::default());
+            record.close_delay.set(Duration::from_millis(20));
+            let copy = record.clone();
+            let (supervisor, runner) = Supervisor::new(
+                move || {
+                    let copy = copy.clone();
+                    async move { setup(copy, false, false, false) }
+                },
+                options(),
+            )?;
+            let task = tokio::task::spawn_local(runner.run());
+            supervisor.open().await?;
+            let drain = supervisor.drain_cmd();
+            drop(supervisor);
+            drain.await?;
+            task.await.unwrap();
+            assert_eq!(record.cleanups.get(), 1);
+        }
+        Ok(())
+    });
+}

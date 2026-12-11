@@ -1,0 +1,1784 @@
+const std = @import("std");
+const posix = std.posix;
+const sys = @import("sys.zig");
+const voter_mod = @import("voter.zig");
+const xplane = @import("xplane.zig");
+const hud_mod = @import("hud.zig");
+
+// Must match demo/autopilot/step.c & demo/cluster/src/autopilot.rs!
+const MODE_ORBIT: u32 = 0;
+const MODE_AILERON_ROLL: u32 = 1;
+const MODE_BARREL_ROLL: u32 = 2;
+const MODE_LOOP: u32 = 3;
+const MODE_HIGH_G_TURN: u32 = 4;
+const MODE_DIVE: u32 = 5;
+
+const PHASE_IDLE: u32 = 0;
+
+const NODE_IDS = [_][]const u8{ "1", "2", "3" };
+const SHOW_SEQUENCE = [_]u32{ MODE_AILERON_ROLL, MODE_BARREL_ROLL, MODE_LOOP, MODE_HIGH_G_TURN };
+
+// SF Bay soft geofence center (Treasure Island / Berkeley — matches step.c).
+const SF_HOME_LAT_DEG: f32 = 37.82;
+const SF_HOME_LON_DEG: f32 = -122.34;
+const SF_HOME_COS_LAT: f32 = 0.7899;
+const SF_RIM_NM: f32 = 10.5;
+const SF_WEST_RIM_LON: f32 = -122.54;
+const SF_MAX_VALID_NM: f32 = 100.0;
+
+const ChaosFault = enum {
+    xt_corrupt_imu,
+    ft_worker_damage,
+    xt_bitflip,
+    xt_imu_crc_bad,
+    ft_worker_crash,
+    xt_worker_damage,
+    xt_actuator_crc_bad,
+    ft_net_partition,
+    xt_worker_crash,
+    xt_leader_rf_fail,
+    ft_worker_freeze,
+    xt_net_partition,
+    xt_actuator_disagree,
+    ft_power_off_follower,
+    xt_worker_freeze,
+    rf_crc_bad,
+    ft_packet_loss,
+    xt_power_off_follower,
+    ft_sqlite_gone,
+    xt_packet_loss,
+    ft_power_off_leader,
+    xt_power_off_leader,
+    ft_sqlite_damage,
+    rf_blackout,
+};
+
+const ALL_CHAOS_FAULTS = [_]ChaosFault{
+    .xt_corrupt_imu,
+    .ft_worker_damage,
+    .xt_bitflip,
+    .xt_imu_crc_bad,
+    .ft_worker_crash,
+    .xt_worker_damage,
+    .xt_actuator_crc_bad,
+    .ft_net_partition,
+    .xt_worker_crash,
+    .xt_leader_rf_fail,
+    .ft_worker_freeze,
+    .xt_net_partition,
+    .xt_actuator_disagree,
+    .ft_power_off_follower,
+    .xt_worker_freeze,
+    .rf_crc_bad,
+    .ft_packet_loss,
+    .xt_power_off_follower,
+    .ft_sqlite_gone,
+    .xt_packet_loss,
+    .ft_power_off_leader,
+    .xt_power_off_leader,
+    .ft_sqlite_damage,
+    .rf_blackout,
+};
+
+const XT_ONLY_CHAOS_FAULTS = [_]ChaosFault{
+    .xt_corrupt_imu,
+    .xt_bitflip,
+    .xt_imu_crc_bad,
+    .xt_worker_damage,
+    .xt_actuator_crc_bad,
+    .xt_worker_crash,
+    .xt_leader_rf_fail,
+    .xt_net_partition,
+    .xt_actuator_disagree,
+    .xt_worker_freeze,
+    .rf_crc_bad,
+    .xt_power_off_follower,
+    .xt_packet_loss,
+    .xt_power_off_leader,
+};
+
+const BRIDGE_XT_PORT: u16 = 49100;
+const BRIDGE_FT_PORT: u16 = 49200;
+const DIRECTOR_UDP_PORT: u16 = 49300;
+const BRIDGE_CTRL_PORT: u16 = 49301;
+
+fn modeName(mode: u32) []const u8 {
+    return switch (mode) {
+        MODE_ORBIT => "ORBIT",
+        MODE_AILERON_ROLL => "ROLL",
+        MODE_BARREL_ROLL => "BARREL",
+        MODE_LOOP => "LOOP",
+        MODE_HIGH_G_TURN => "TURN",
+        MODE_DIVE => "DIVE",
+        else => "UNKNOWN",
+    };
+}
+
+fn dirSuffix(mode: u32, dir: f32) []const u8 {
+    return switch (mode) {
+        MODE_AILERON_ROLL, MODE_BARREL_ROLL => if (dir < 0.0) " LEFT" else " RIGHT",
+        MODE_HIGH_G_TURN => if (dir < 0.0) " LEFT HARD" else " RIGHT HARD",
+        else => "",
+    };
+}
+
+fn phaseName(phase: u32) []const u8 {
+    return switch (phase) {
+        0 => "IDLE",
+        1 => "ENTRY",
+        2 => "EXEC",
+        3 => "RECOVER",
+        else => "?",
+    };
+}
+
+fn insideStartBox(alt_ft: f32) bool {
+    return alt_ft >= 7000.0 and alt_ft <= 12000.0;
+}
+
+fn nodeIndex(id: []const u8) usize {
+    if (std.mem.eql(u8, id, "1")) return 0;
+    if (std.mem.eql(u8, id, "2")) return 1;
+    return 2;
+}
+
+fn pickFollower(leader: ?[]const u8, turn: usize) []const u8 {
+    var followers: [3][]const u8 = undefined;
+    var count: usize = 0;
+    for (NODE_IDS) |id| {
+        if (leader) |l| {
+            if (std.mem.eql(u8, l, id)) continue;
+        }
+        followers[count] = id;
+        count += 1;
+    }
+    if (count == 0) return "2";
+    return followers[turn % count];
+}
+
+const Config = struct {
+    xplane_addr: []const u8 = "127.0.0.1:49000",
+    hz: i32 = 30,
+    seconds: u64 = 0,
+    chaos: bool = false,
+    use_gcs: bool = true,
+    laptop_timeouts: bool = true,
+    teleport: bool = true,
+    time_spec: []const u8 = "daylight",
+    weather_spec: []const u8 = "fair",
+    physics_visual: ?u32 = null,
+    hud_port: u16 = hud_mod.DEFAULT_PORT,
+    no_xplane: bool = false,
+    wasm_path: ?[]const u8 = null,
+    cluster_bin_dir: ?[]const u8 = null,
+    external_xt_spec: ?[]const u8 = null,
+    xt_addrs: [3]sys.SockAddrV4 = .{
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49102 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49103 },
+    },
+    ft_addrs: [3]sys.SockAddrV4 = .{
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49201 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49202 },
+        .{ .ip = .{ 127, 0, 0, 1 }, .port = 49203 },
+    },
+};
+
+const ControlOutput = struct {
+    roll: f32 = 0,
+    pitch: f32 = 0,
+    yaw: f32 = 0,
+    throttle: f32 = 0.6,
+    mode: u32 = 0,
+    phase: u32 = 0,
+    abort_reason: u32 = 0,
+    mission_seq: u64 = 0,
+    crc32: u32 = 0,
+};
+
+const PendingRfCmd = struct {
+    mode: u32,
+    mission_seq: u64,
+    target_alt_ft: f32,
+    target_ias_kt: f32,
+    param_deg: f32,
+};
+
+const SimState = struct {
+    paused: bool = true,
+    alt_ft: f32 = 0,
+    ias_kt: f32 = 0,
+    roll_deg: f32 = 0,
+    pitch_deg: f32 = 0,
+    heading_deg: f32 = 0,
+    lat_deg: f32 = 0,
+    lon_deg: f32 = 0,
+};
+
+const BayNav = struct {
+    dist_nm: f32,
+    hdg_err_deg: f32,
+    home_dir: f32,
+    rim_turn_needed: bool,
+};
+
+fn wrap180(deg: f32) f32 {
+    var d = deg;
+    while (d > 180.0) d -= 360.0;
+    while (d < -180.0) d += 360.0;
+    return d;
+}
+
+fn sfBayNav(sim: SimState) ?BayNav {
+    if (@abs(sim.lat_deg) < 0.01 and @abs(sim.lon_deg) < 0.01) return null;
+    const north_nm = (sim.lat_deg - SF_HOME_LAT_DEG) * 60.0;
+    const east_nm = (sim.lon_deg - SF_HOME_LON_DEG) * 60.0 * SF_HOME_COS_LAT;
+    const dist_nm = @sqrt(north_nm * north_nm + east_nm * east_nm);
+    if (dist_nm > SF_MAX_VALID_NM) return null;
+
+    const bearing_deg = std.math.atan2(-east_nm, -north_nm) * (180.0 / std.math.pi);
+    const hdg_err = wrap180(bearing_deg - sim.heading_deg);
+    const home_dir: f32 = if (@abs(hdg_err) > 155.0)
+        (if (sim.roll_deg < -5.0) -1.0 else 1.0)
+    else
+        (if (hdg_err < 0.0) -1.0 else 1.0);
+    const rim_turn_needed = (dist_nm >= SF_RIM_NM and @abs(hdg_err) > 55.0) or
+        (sim.lon_deg <= SF_WEST_RIM_LON and @abs(hdg_err) > 45.0);
+    return .{
+        .dist_nm = dist_nm,
+        .hdg_err_deg = hdg_err,
+        .home_dir = home_dir,
+        .rim_turn_needed = rim_turn_needed,
+    };
+}
+
+const SmallStr = struct {
+    buf: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *SmallStr, s: []const u8) void {
+        const n = @min(s.len, self.buf.len);
+        @memcpy(self.buf[0..n], s[0..n]);
+        self.len = n;
+    }
+
+    fn clear(self: *SmallStr) void {
+        self.len = 0;
+    }
+
+    fn slice(self: *const SmallStr) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn isEmpty(self: *const SmallStr) bool {
+        return self.len == 0;
+    }
+
+    fn eql(self: *const SmallStr, other: []const u8) bool {
+        return std.mem.eql(u8, self.slice(), other);
+    }
+};
+
+fn formatFollowers(out: *SmallStr, list: []const []const u8) void {
+    var tmp: [64]u8 = undefined;
+    var fbs: std.Io.Writer = .fixed(&tmp);
+    fbs.writeByte('[') catch {};
+    for (list, 0..) |item, i| {
+        if (i > 0) fbs.writeAll(", ") catch {};
+        fbs.writeAll(item) catch {};
+    }
+    fbs.writeByte(']') catch {};
+    out.set(fbs.buffered());
+}
+
+fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |entry| {
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidAddrMap;
+        const id = entry[0..eq];
+        const addr = try sys.SockAddrV4.parse(entry[eq + 1 ..]);
+        out[nodeIndex(id)] = addr;
+    }
+}
+
+var hud_logs: hud_mod.LogRing = .{};
+
+fn setFollowerMask(mask: *[3]bool, list: []const []const u8) void {
+    mask.* = .{ false, false, false };
+    for (list) |item| {
+        if (std.mem.eql(u8, item, "1")) mask[0] = true else if (std.mem.eql(u8, item, "2")) mask[1] = true else if (std.mem.eql(u8, item, "3")) mask[2] = true;
+    }
+}
+
+fn logLine(comptime fmt: []const u8, args: anytype) void {
+    var ts: [11]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s} " ++ fmt, .{sys.formatUtcTime(&ts)} ++ args) catch return;
+    hud_logs.push(line);
+    std.debug.print("{s}\n", .{line});
+}
+
+fn logCallout(comptime fmt: []const u8, args: anytype) void {
+    var ts: [11]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s} " ++ fmt, .{sys.formatUtcTime(&ts)} ++ args) catch return;
+    hud_logs.push(line);
+    std.debug.print("\n{s}\n\n", .{line});
+}
+
+const HudSnapshotArgs = struct {
+    now_ms: u64,
+    use_gcs: bool,
+    rf_up: bool,
+    rf_queued: bool,
+    sim: SimState,
+    last_control: ?ControlOutput,
+    active_dir: f32,
+    ft_leader: []const u8,
+    ft_followers: [3]bool,
+    ft_seq: i64,
+    ft_missions: i64,
+    ft_notes: *const [3]hud_mod.NodeNote,
+    xt_leader: []const u8,
+    xt_followers: [3]bool,
+    xt_seq: i64,
+    xt_lat_us: u64,
+    xt_imu: u32,
+    xt_out: u8,
+    xt_notes: *const [3]hud_mod.NodeNote,
+    toast: *const hud_mod.Toast,
+};
+
+fn writeClusterNodesJson(
+    w: *std.Io.Writer,
+    leader: []const u8,
+    followers: [3]bool,
+    notes: *const [3]hud_mod.NodeNote,
+    now_ms: u64,
+) std.Io.Writer.Error!void {
+    try w.writeByte('[');
+    for (NODE_IDS, 0..) |id, idx| {
+        if (idx > 0) try w.writeByte(',');
+        const role: []const u8 = if (leader.len > 0 and std.mem.eql(u8, leader, id))
+            "leader"
+        else if (followers[idx])
+            "follower"
+        else
+            "offline";
+        try w.print("{{\"id\":\"{s}\",\"role\":\"{s}\",\"note\":", .{ id, role });
+        try hud_mod.writeJsonEscaped(w, notes[idx].slice(now_ms));
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
+
+fn publishHudSnapshot(hud: *hud_mod.HudServer, a: HudSnapshotArgs) void {
+    if (!hud.isEnabled()) return;
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const out = a.last_control orelse ControlOutput{};
+    const dir_trim = std.mem.trim(u8, dirSuffix(out.mode, a.active_dir), " ");
+    const lat_ms: f64 = @as(f64, @floatFromInt(a.xt_lat_us)) / 1000.0;
+
+    w.print(
+        "{{\"paused\":{s},\"use_gcs\":{s},\"rf_up\":{s},\"rf_queued\":{s}," ++
+            "\"sim\":{{\"ias_kt\":{d:.1},\"alt_ft\":{d:.1},\"roll_deg\":{d:.1},\"pitch_deg\":{d:.1}}}," ++
+            "\"stick\":{{\"roll\":{d:.3},\"pitch\":{d:.3},\"yaw\":{d:.3},\"throttle\":{d:.3}}}," ++
+            "\"maneuver\":{{\"mission_seq\":{d},\"mode\":\"{s}\",\"dir\":\"{s}\",\"phase\":\"{s}\"}}," ++
+            "\"ft\":{{\"seq\":{d},\"missions\":{d},\"nodes\":",
+        .{
+            if (a.sim.paused) "true" else "false",
+            if (a.use_gcs) "true" else "false",
+            if (a.rf_up) "true" else "false",
+            if (a.rf_queued) "true" else "false",
+            a.sim.ias_kt,
+            a.sim.alt_ft,
+            a.sim.roll_deg,
+            a.sim.pitch_deg,
+            out.roll,
+            out.pitch,
+            out.yaw,
+            out.throttle,
+            out.mission_seq,
+            modeName(out.mode),
+            dir_trim,
+            phaseName(out.phase),
+            a.ft_seq,
+            a.ft_missions,
+        },
+    ) catch return;
+    writeClusterNodesJson(&w, a.ft_leader, a.ft_followers, a.ft_notes, a.now_ms) catch return;
+
+    w.print(
+        "}},\"xt\":{{\"seq\":{d},\"lat_ms\":{d:.2},\"imu\":{d},\"out\":{d},\"nodes\":",
+        .{ a.xt_seq, lat_ms, a.xt_imu, a.xt_out },
+    ) catch return;
+    writeClusterNodesJson(&w, a.xt_leader, a.xt_followers, a.xt_notes, a.now_ms) catch return;
+
+    if (a.toast.isActive(a.now_ms)) {
+        w.print("}},\"toast\":{{\"active\":true,\"kind\":\"{s}\",\"title\":", .{a.toast.kind.str()}) catch return;
+        hud_mod.writeJsonEscaped(&w, a.toast.title[0..a.toast.title_len]) catch return;
+        w.writeAll(",\"detail\":") catch return;
+        hud_mod.writeJsonEscaped(&w, a.toast.detail[0..a.toast.detail_len]) catch return;
+        w.writeAll("},\"logs\":") catch return;
+    } else {
+        w.writeAll("},\"toast\":{\"active\":false},\"logs\":") catch return;
+    }
+
+    hud_logs.writeJsonArray(&w) catch return;
+    w.writeByte('}') catch return;
+    hud.broadcast(w.buffered());
+}
+
+fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, args: anytype) void {
+    var buf: [2048]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt_str, args) catch return;
+    sys.udpSendTo(fd, msg, dest);
+}
+
+fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: SimState, corrupt_spike: bool, corrupt_crc: bool) void {
+    const roll: f32 = if (corrupt_spike) 90.0 else sim.roll_deg;
+    const roll_rate: f32 = if (corrupt_spike) 120.0 else 0.0;
+    var crc = voter_mod.imuSampleCrc32(roll, sim.pitch_deg, sim.heading_deg, roll_rate, 0.0, 0.0, sim.ias_kt, sim.alt_ft, 0.0, sim.lat_deg, sim.lon_deg);
+    if (corrupt_crc) crc ^= 0x0000_0001;
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":{d},\"roll_rate_dps\":{d},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":0.0,\"lat_deg\":{d},\"lon_deg\":{d},\"crc32\":{d}}}}}",
+        .{ tick, dt_s, roll, sim.pitch_deg, sim.heading_deg, roll_rate, sim.ias_kt, sim.alt_ft, sim.lat_deg, sim.lon_deg, crc },
+    );
+}
+
+fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd, drop_node: ?[]const u8) void {
+    const crc = voter_mod.rfCommandCrc32(
+        cmd.mode,
+        cmd.mission_seq,
+        cmd.target_alt_ft,
+        cmd.target_ias_kt,
+        cmd.param_deg,
+    );
+    for (NODE_IDS, 0..) |id, idx| {
+        if (drop_node) |skip| {
+            if (std.mem.eql(u8, skip, id)) continue;
+        }
+        sendJson(
+            fd,
+            addrs[idx],
+            "{{\"type\":\"command\",\"mode\":{d},\"mission_seq\":{d},\"target_alt_ft\":{d},\"target_ias_kt\":{d},\"param_deg\":{d},\"crc32\":{d}}}",
+            .{ cmd.mode, cmd.mission_seq, cmd.target_alt_ft, cmd.target_ias_kt, cmd.param_deg, crc },
+        );
+    }
+}
+
+fn broadcastBadCrcRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, spoof_mission_seq: u64) void {
+    const crc = voter_mod.rfCommandCrc32(MODE_LOOP, spoof_mission_seq, 0.0, 0.0, 1.0) ^ 0xDEAD_BEEF;
+    for (addrs) |dest| {
+        sendJson(
+            fd,
+            dest,
+            "{{\"type\":\"command\",\"mode\":{d},\"mission_seq\":{d},\"target_alt_ft\":0.0,\"target_ias_kt\":0.0,\"param_deg\":1.0,\"crc32\":{d}}}",
+            .{ MODE_LOOP, spoof_mission_seq, crc },
+        );
+    }
+}
+
+fn sendFtIssueManeuver(fd: sys.fd_t, dest: sys.SockAddrV4, mode: u32, param_deg: f32) void {
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"issue_maneuver\",\"mode\":{d},\"target_alt_ft\":0.0,\"target_ias_kt\":0.0,\"param_deg\":{d}}}",
+        .{ mode, param_deg },
+    );
+}
+
+fn sendFtRecordBlackBox(
+    fd: sys.fd_t,
+    dest: sys.SockAddrV4,
+    xt_run: []const u8,
+    xt_seq: i64,
+    mode: []const u8,
+    sim: SimState,
+    imu_count: u32,
+) void {
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"record_black_box\",\"xt_run\":\"{s}\",\"xt_seq\":{d},\"mode\":\"{s}\",\"alt_ft\":{d:.1},\"ias_kt\":{d:.1},\"roll_deg\":{d:.1},\"pitch_deg\":{d:.1},\"imu_count\":{d}}}",
+        .{ xt_run, xt_seq, mode, sim.alt_ft, sim.ias_kt, sim.roll_deg, sim.pitch_deg, imu_count },
+    );
+}
+
+fn sendFtRecordFault(fd: sys.fd_t, dest: sys.SockAddrV4, cluster: []const u8, node: []const u8, kind: []const u8, detail: []const u8) void {
+    sendJson(
+        fd,
+        dest,
+        "{{\"type\":\"record_fault\",\"cluster\":\"{s}\",\"node\":\"{s}\",\"kind\":\"{s}\",\"detail\":\"{s}\"}}",
+        .{ cluster, node, kind, detail },
+    );
+}
+
+fn spawnSuperNode(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    super_bin: []const u8,
+    kind: []const u8,
+    id: []const u8,
+    idx: usize,
+    child_bin: []const u8,
+    extra_flag: []const u8,
+    extra_val: []const u8,
+    local_port: u16,
+    bridge_bind_port: u16,
+    out_target_port: u16,
+    tcp_base_port: u16,
+    laptop_timeouts: bool,
+) !sys.pid_t {
+    var local_port_s: [16]u8 = undefined;
+    var bridge_bind_s: [32]u8 = undefined;
+    var out_addr_s: [32]u8 = undefined;
+    var listen_tcp_s: [32]u8 = undefined;
+    var peer_s: [2][48]u8 = undefined;
+
+    const lp = try std.fmt.bufPrint(&local_port_s, "{d}", .{local_port});
+    const bb = try std.fmt.bufPrint(&bridge_bind_s, "127.0.0.1:{d}", .{bridge_bind_port});
+    const oa = try std.fmt.bufPrint(&out_addr_s, "127.0.0.1:{d}", .{out_target_port});
+    const lt = try std.fmt.bufPrint(&listen_tcp_s, "127.0.0.1:{d}", .{tcp_base_port + idx});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(alloc);
+
+    try argv.appendSlice(alloc, &.{
+        super_bin,
+        "--kind",        kind,
+        "--id",          id,
+        "--child-bin",   child_bin,
+        extra_flag,      extra_val,
+        "--local-port",  lp,
+        "--bridge-bind", bb,
+        "--out-addr",    oa,
+        "--listen-tcp",  lt,
+    });
+
+    var p_count: usize = 0;
+    for (NODE_IDS, 0..) |peer_id, p_idx| {
+        if (p_idx == idx) continue;
+        const spec = try std.fmt.bufPrint(
+            &peer_s[p_count],
+            "{s}=tcp://127.0.0.1:{d}",
+            .{ peer_id, tcp_base_port + p_idx },
+        );
+        try argv.append(alloc, "--peer");
+        try argv.append(alloc, spec);
+        p_count += 1;
+    }
+
+    if (laptop_timeouts) {
+        try argv.append(alloc, "--laptop-timeouts");
+    }
+
+    const child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    return child.id orelse return error.SpawnNoPid;
+}
+
+fn spawnFlightBridge(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    bridge_bin: []const u8,
+    cfg: Config,
+) !sys.pid_t {
+    var hz_s: [16]u8 = undefined;
+    const hz = try std.fmt.bufPrint(&hz_s, "{d}", .{cfg.hz});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(alloc);
+
+    try argv.appendSlice(alloc, &.{
+        bridge_bin,
+        "--addr", cfg.xplane_addr,
+        "--hz",   hz,
+    });
+    if (cfg.external_xt_spec) |spec| {
+        try argv.append(alloc, "--xt");
+        try argv.append(alloc, spec);
+    }
+    if (!cfg.teleport) {
+        try argv.append(alloc, "--no-teleport");
+    }
+    try argv.append(alloc, "--time");
+    try argv.append(alloc, cfg.time_spec);
+    try argv.append(alloc, "--weather");
+    try argv.append(alloc, cfg.weather_spec);
+    var phys_buf: [16]u8 = undefined;
+    if (cfg.physics_visual) |lvl| {
+        const phys_str = try std.fmt.bufPrint(&phys_buf, "{d}", .{lvl});
+        try argv.append(alloc, "--physics-visual");
+        try argv.append(alloc, phys_str);
+    }
+
+    const child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    return child.id orelse return error.SpawnNoPid;
+}
+
+fn cleanupDemoTmpDirs(io: std.Io) void {
+    var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
+    defer tmp.close(io);
+    var it = tmp.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "mxt-gcs-") or
+            std.mem.startsWith(u8, entry.name, "mft-demo-") or
+            std.mem.startsWith(u8, entry.name, "mxt-demo-"))
+        {
+            tmp.deleteTree(io, entry.name) catch {};
+        }
+    }
+}
+
+fn stopAll(pids: []sys.pid_t) void {
+    for (pids) |pid| {
+        if (pid > 0) sys.killPid(pid, .TERM);
+    }
+    const deadline = sys.nowMs() + 2500;
+    while (sys.nowMs() < deadline) {
+        var alive: usize = 0;
+        for (pids) |*pid| {
+            if (pid.* <= 0) continue;
+            if (sys.reapNonBlock(pid.*)) {
+                pid.* = 0;
+            } else {
+                alive += 1;
+            }
+        }
+        if (alive == 0) return;
+        sys.sleepMs(25);
+    }
+    for (pids) |*pid| {
+        if (pid.* > 0) {
+            sys.killPid(pid.*, .KILL);
+            _ = sys.reapNonBlock(pid.*);
+            pid.* = 0;
+        }
+    }
+}
+
+fn usage() noreturn {
+    std.debug.print(
+        \\Usage: demo [options]
+        \\  --addr HOST:PORT        X-Plane 12 UDP address (default 127.0.0.1:49000)
+        \\  --hz N                  Sim dataref frequency in Hz (default 30)
+        \\  --seconds N             Run duration in seconds (default 0 = Ctrl+C)
+        \\  --chaos                 Enable automated 24-fault Chaos Director
+        \\  --no-gcs                Run MonsterXt only (no MonsterFt Ground Control)
+        \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
+        \\  --external-xt SPEC      Use remote Pi Xt super-nodes (1=IP:PORT,2=...,3=...)
+        \\  --no-teleport           Skip initial SF Bay PREL teleport
+        \\  --time SPEC             Time of day: daylight|morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default daylight)
+        \\  --weather PRESET        Weather: clear|fair|cloudy|storm|keep (default fair)
+        \\  --physics-visual N      X-Plane 3D aero force overlay (0=off, 1=forces, 2=streamlines, ...)
+        \\  --hud-port PORT         OBS Browser Source HUD HTTP/SSE port (default 49400, 0=off)
+        \\  --no-xplane             Headless synthetic IMU smoke-test mode (no flight-bridge)
+        \\  --wasm PATH             Path to step.wasm
+        \\  --cluster-bin-dir PATH  Directory containing xt-node and ft-node
+        \\
+    , .{});
+    std.process.exit(2);
+}
+
+/// Root show director:
+/// - Spawns local super-nodes (Xt unless --external-xt, Ft unless --no-gcs) and flight-bridge
+///   (unless --no-xplane).
+/// - Runs the simulated 1-radio RF bus, Ft-driven airshow scheduler, 9-fault Chaos Director,
+///   and live console status dashboard.
+pub fn main(init: std.process.Init) !void {
+    sys.installStopSignals();
+    const alloc = init.gpa;
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(arena);
+
+    var cfg: Config = .{};
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const next = struct {
+            fn f(argv: []const []const u8, idx: *usize) []const u8 {
+                idx.* += 1;
+                if (idx.* >= argv.len) usage();
+                return argv[idx.*];
+            }
+        }.f;
+
+        if (std.mem.eql(u8, a, "--addr")) {
+            cfg.xplane_addr = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--hz")) {
+            cfg.hz = try std.fmt.parseInt(i32, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--seconds")) {
+            cfg.seconds = try std.fmt.parseInt(u64, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--chaos")) {
+            cfg.chaos = true;
+        } else if (std.mem.eql(u8, a, "--no-gcs")) {
+            cfg.use_gcs = false;
+        } else if (std.mem.eql(u8, a, "--strict-timeouts")) {
+            cfg.laptop_timeouts = false;
+        } else if (std.mem.eql(u8, a, "--no-teleport")) {
+            cfg.teleport = false;
+        } else if (std.mem.eql(u8, a, "--time")) {
+            cfg.time_spec = next(args, &i);
+            _ = try xplane.parseTimeMode(cfg.time_spec);
+        } else if (std.mem.eql(u8, a, "--weather")) {
+            cfg.weather_spec = next(args, &i);
+            _ = try xplane.WeatherPreset.parse(cfg.weather_spec);
+        } else if (std.mem.eql(u8, a, "--physics-visual")) {
+            cfg.physics_visual = try std.fmt.parseInt(u32, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--hud-port")) {
+            cfg.hud_port = try std.fmt.parseInt(u16, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--no-xplane")) {
+            cfg.no_xplane = true;
+        } else if (std.mem.eql(u8, a, "--wasm")) {
+            cfg.wasm_path = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--cluster-bin-dir")) {
+            cfg.cluster_bin_dir = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--external-xt")) {
+            const spec = next(args, &i);
+            cfg.external_xt_spec = spec;
+            try parseAddrMap(spec, &cfg.xt_addrs);
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            usage();
+        } else {
+            std.debug.print("unknown flag: {s}\n", .{a});
+            usage();
+        }
+    }
+
+    const exe_path = try std.process.executablePathAlloc(io, arena);
+    const exe_dir = std.fs.path.dirname(exe_path) orelse ".";
+    const super_bin = try std.fs.path.join(arena, &.{ exe_dir, "super-node" });
+    const bridge_bin = try std.fs.path.join(arena, &.{ exe_dir, "flight-bridge" });
+    const cluster_dir = cfg.cluster_bin_dir orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../cluster/target/release" });
+    const wasm_path = cfg.wasm_path orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../autopilot/target/step.wasm" });
+    const xt_bin = try std.fs.path.join(arena, &.{ cluster_dir, "xt-node" });
+    const ft_bin = try std.fs.path.join(arena, &.{ cluster_dir, "ft-node" });
+
+    // Director UDP sockets:
+    // - dir_udp (49300): receives mirrored Xt messages + sim_state from flight-bridge (or direct Xt in --no-xplane).
+    // - ft_udp (49200): receives Ft Ground Control messages directly from Ft super-nodes.
+    const dir_udp = try sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = DIRECTOR_UDP_PORT });
+    defer sys.closeFd(dir_udp);
+    const ft_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_FT_PORT });
+    defer sys.closeFd(ft_udp);
+    const bridge_ctrl_addr = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_CTRL_PORT };
+
+    // Remove stale SQLite/IPC temp dirs from earlier runs before spawning nodes,
+    // and clean up our own temp dirs after stopping all children on exit.
+    cleanupDemoTmpDirs(io);
+
+    var spawned: std.ArrayList(sys.pid_t) = .empty;
+    defer {
+        stopAll(spawned.items);
+        spawned.deinit(alloc);
+        cleanupDemoTmpDirs(io);
+    }
+
+    // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).
+    if (!cfg.no_xplane) {
+        const pid = try spawnFlightBridge(alloc, io, bridge_bin, cfg);
+        try spawned.append(alloc, pid);
+    }
+
+    // 2. Spawn 3 local Xt super-nodes (unless talking to remote Raspberry Pis).
+    const xt_push_port: u16 = if (cfg.no_xplane) DIRECTOR_UDP_PORT else BRIDGE_XT_PORT;
+    if (cfg.external_xt_spec == null) {
+        logLine(
+            "[demo] Spawning 3 local Xt super-nodes (4-proc xt-node, timeouts={s})...",
+            .{if (cfg.laptop_timeouts) "laptop" else "strict"},
+        );
+        for (NODE_IDS, 0..) |id, idx| {
+            const pid = try spawnSuperNode(
+                alloc,
+                io,
+                super_bin,
+                "xt",
+                id,
+                idx,
+                xt_bin,
+                "--wasm",
+                wasm_path,
+                @intCast(34101 + idx),
+                @intCast(49101 + idx),
+                xt_push_port,
+                32401,
+                cfg.laptop_timeouts,
+            );
+            try spawned.append(alloc, pid);
+        }
+    } else {
+        logLine("[demo] Using external Xt super-nodes ({s})", .{cfg.external_xt_spec.?});
+    }
+
+    // 3. Spawn 3 local Ft Ground Control super-nodes (5-proc SQLite cluster).
+    if (cfg.use_gcs) {
+        var gcs_root_buf: [64]u8 = undefined;
+        const gcs_root = try std.fmt.bufPrint(&gcs_root_buf, "/tmp/mxt-gcs-{d}", .{sys.nowMs() % 1_000_000});
+        logLine("[demo] Spawning 3 local Ft super-nodes (5-proc ft-node, SQLite at {s})...", .{gcs_root});
+        for (NODE_IDS, 0..) |id, idx| {
+            var dir_buf: [96]u8 = undefined;
+            const data_dir = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ gcs_root, id });
+            const pid = try spawnSuperNode(
+                alloc,
+                io,
+                super_bin,
+                "ft",
+                id,
+                idx,
+                ft_bin,
+                "--data-dir",
+                data_dir,
+                @intCast(34201 + idx),
+                @intCast(49201 + idx),
+                BRIDGE_FT_PORT,
+                33401,
+                cfg.laptop_timeouts,
+            );
+            try spawned.append(alloc, pid);
+        }
+    }
+
+    var hud = hud_mod.HudServer.init(cfg.hud_port);
+    defer hud.deinit();
+    if (hud.isEnabled()) {
+        logLine("[demo] HUD overlay ready at http://127.0.0.1:{d}/ (OBS Browser Source 1920x1080)", .{cfg.hud_port});
+    }
+
+    var date_buf: [10]u8 = undefined;
+    logLine(
+        "[demo] Director active ({s} UTC, F-14 airshow, gcs={any}, chaos={any}, xplane={any})",
+        .{ sys.formatUtcDate(&date_buf), cfg.use_gcs, cfg.chaos, !cfg.no_xplane },
+    );
+
+    var sim: SimState = .{};
+    if (cfg.no_xplane) {
+        sim = .{
+            .paused = false,
+            .alt_ft = 9500.0,
+            .ias_kt = 350.0,
+            .roll_deg = 0.0,
+            .pitch_deg = 2.0,
+            .heading_deg = 90.0,
+            .lat_deg = SF_HOME_LAT_DEG,
+            .lon_deg = SF_HOME_LON_DEG,
+        };
+    }
+
+    const start_ms = sys.nowMs();
+    var last_print_ms = start_ms;
+    var last_hud_push_ms: u64 = 0;
+    var last_synth_ms = start_ms;
+    var last_ft_black_box_ms = start_ms;
+    var synth_tick: u64 = 0;
+
+    var xt_leader: SmallStr = .{};
+    var xt_run: SmallStr = .{};
+    var xt_followers: SmallStr = .{};
+    var xt_follower_mask: [3]bool = .{ false, false, false };
+    var xt_node_notes: [3]hud_mod.NodeNote = @splat(.{});
+    var last_control: ?ControlOutput = null;
+    var last_control_from: SmallStr = .{};
+    var last_control_seq: i64 = 0;
+    var last_control_lat_us: u64 = 0;
+    var last_control_samples: u32 = 0;
+    var last_control_ms: ?u64 = null;
+    var actuator_voters: u8 = 0;
+    var synth_voter: voter_mod.ActuatorVoter = .{};
+    var stale_logged = false;
+    var controls_applied: u64 = 0;
+    var last_sync_log_seq: i64 = -1;
+    var ever_unpaused = false;
+
+    var ft_leader: SmallStr = .{};
+    var ft_followers: SmallStr = .{};
+    var ft_follower_mask: [3]bool = .{ false, false, false };
+    var ft_node_notes: [3]hud_mod.NodeNote = @splat(.{});
+    var ft_follower_count: usize = 0;
+    var ft_missions: i64 = 0;
+    var ft_seq: i64 = 0;
+    var ft_maneuver_inflight_ms: ?u64 = null;
+
+    var rf_up = true;
+    var rf_restore_ms: ?u64 = null;
+    var pending_rf_cmd: ?PendingRfCmd = null;
+    var show_idle_since_ms: ?u64 = null;
+    var show_idx: usize = 0;
+    var local_mission_seq: u64 = 0;
+    var active_maneuver_dir: f32 = 1.0;
+
+    var hud_toast: hud_mod.Toast = .{};
+    var toast_buf: [160]u8 = undefined;
+    var hud_dirty = true;
+
+    var next_chaos_ms: ?u64 = null;
+    var chaos_step: usize = 0;
+    var ft_chaos_turn: usize = 0;
+    var corrupt_imu_node: ?[]const u8 = null;
+    var corrupt_imu_until_ms: u64 = 0;
+    var corrupt_imu_crc_node: ?[]const u8 = null;
+    var corrupt_imu_crc_until_ms: u64 = 0;
+    var rf_drop_node: SmallStr = .{};
+    var rf_drop_until_ms: u64 = 0;
+    var last_out_crc_log_ms: u64 = 0;
+    var last_out_disagree_log_ms: u64 = 0;
+    var last_imu_crc_log_ms: u64 = 0;
+    var chaos_busy_until_ms: u64 = 0;
+    var bridge_ready_sent = false;
+    var last_ready_send_ms: u64 = 0;
+
+    var udp_buf: [8192]u8 = undefined;
+    var pollfds: [3]posix.pollfd = undefined;
+    const synth_period_ms: u64 = @intCast(@max(@divTrunc(1000, @max(cfg.hz, 1)), 10));
+
+    while (!sys.stop_requested.load(.acquire)) {
+        const now = sys.nowMs();
+        if (cfg.seconds > 0 and (now - start_ms) >= cfg.seconds * 1000) break;
+
+        pollfds[0] = .{ .fd = dir_udp, .events = posix.POLL.IN, .revents = 0 };
+        pollfds[1] = .{ .fd = ft_udp, .events = posix.POLL.IN, .revents = 0 };
+        var nfds: usize = 2;
+        if (hud.listen_fd) |lfd| {
+            pollfds[2] = .{ .fd = lfd, .events = posix.POLL.IN, .revents = 0 };
+            nfds = 3;
+        }
+        _ = posix.poll(pollfds[0..nfds], 10) catch 0;
+        const t = sys.nowMs();
+        hud.tick();
+
+        // 1. Restore expired IMU corruption, leader-only RF drop, & RF blackout timers.
+        if (corrupt_imu_node != null and t >= corrupt_imu_until_ms) {
+            const bad = corrupt_imu_node.?;
+            logCallout("[CHAOS] <<< IMU corruption cleared on Xt node {s} >>>", .{bad});
+            xt_node_notes[nodeIndex(bad)].clear();
+            hud_dirty = true;
+            corrupt_imu_node = null;
+        }
+        if (corrupt_imu_crc_node != null and t >= corrupt_imu_crc_until_ms) {
+            const bad = corrupt_imu_crc_node.?;
+            xt_node_notes[nodeIndex(bad)].clear();
+            hud_dirty = true;
+            corrupt_imu_crc_node = null;
+        }
+        if (!rf_drop_node.isEmpty() and t >= rf_drop_until_ms) {
+            xt_node_notes[nodeIndex(rf_drop_node.slice())].clear();
+            rf_drop_node.clear();
+            hud_dirty = true;
+        }
+        if (!rf_up) {
+            if (rf_restore_ms) |restore| {
+                if (t >= restore) {
+                    rf_up = true;
+                    rf_restore_ms = null;
+                    logCallout("[RADIO] <<< RF LINK RESTORED (GCS <-> Aircraft online) >>>", .{});
+                    hud_dirty = true;
+                    if (pending_rf_cmd) |cmd| {
+                        pending_rf_cmd = null;
+                        active_maneuver_dir = cmd.param_deg;
+                        logCallout(
+                            ">>> [RF->XT] RETRY m={d} {s}{s}",
+                            .{ cmd.mission_seq, modeName(cmd.mode), dirSuffix(cmd.mode, cmd.param_deg) },
+                        );
+                        broadcastRfCommand(dir_udp, cfg.xt_addrs, cmd, if (rf_drop_node.isEmpty()) null else rf_drop_node.slice());
+                    }
+                }
+            }
+        }
+
+        // 2. Drain MonsterFt Ground Control messages (ft_change, maneuver_committed, black_box_stats, fault).
+        while (sys.udpRecv(ft_udp, &udp_buf)) |pkt| {
+            const FtMsg = struct {
+                type: []const u8,
+                from: ?[]const u8 = null,
+                state: ?[]const u8 = null,
+                leader: ?[]const u8 = null,
+                seq: i64 = 0,
+                followers: []const []const u8 = &.{},
+                ft_seq: i64 = 0,
+                mission_seq: u64 = 0,
+                mode: u32 = 0,
+                target_alt_ft: f32 = 0,
+                target_ias_kt: f32 = 0,
+                param_deg: f32 = 0,
+                missions: i64 = 0,
+                black_box_rows: i64 = 0,
+                faults: i64 = 0,
+                kind: ?[]const u8 = null,
+                detail: ?[]const u8 = null,
+            };
+            const parsed = std.json.parseFromSlice(FtMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
+            defer parsed.deinit();
+            const m = parsed.value;
+            const from = m.from orelse "?";
+
+            if (std.mem.eql(u8, m.type, "ft_change")) {
+                if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    var f_str: SmallStr = .{};
+                    formatFollowers(&f_str, m.followers);
+                    const leader_changed = !ft_leader.eql(from);
+                    const followers_changed = !ft_followers.eql(f_str.slice());
+                    ft_leader.set(from);
+                    ft_followers = f_str;
+                    setFollowerMask(&ft_follower_mask, m.followers);
+                    ft_follower_count = m.followers.len;
+                    if (m.seq > ft_seq) ft_seq = m.seq;
+                    if (leader_changed) {
+                        ft_maneuver_inflight_ms = null;
+                        logLine("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}", .{ from, m.seq, f_str.slice() });
+                        hud_dirty = true;
+                    } else if (followers_changed) {
+                        logLine("[FT-GCS] FOLLOWERS leader=ft-{s} followers={s}", .{ from, f_str.slice() });
+                        hud_dirty = true;
+                    }
+                } else if (m.leader) |l| {
+                    if (ft_leader.isEmpty()) ft_leader.set(l);
+                }
+            } else if (std.mem.eql(u8, m.type, "maneuver_committed")) {
+                ft_maneuver_inflight_ms = null;
+                ft_missions = @intCast(m.mission_seq);
+                if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
+                active_maneuver_dir = m.param_deg;
+                hud_dirty = true;
+                const rf_cmd = PendingRfCmd{
+                    .mode = m.mode,
+                    .mission_seq = m.mission_seq,
+                    .target_alt_ft = m.target_alt_ft,
+                    .target_ias_kt = m.target_ias_kt,
+                    .param_deg = m.param_deg,
+                };
+                if (rf_up) {
+                    const drop_opt: ?[]const u8 = if (rf_drop_node.isEmpty()) null else rf_drop_node.slice();
+                    if (drop_opt) |skip| {
+                        logCallout(
+                            ">>> [FT->RF->XT] m={d} {s}{s} (ft-{s} :{d}, xt-{s} RF dropped -> follower relay)",
+                            .{ m.mission_seq, modeName(m.mode), dirSuffix(m.mode, m.param_deg), from, m.ft_seq, skip },
+                        );
+                    } else {
+                        logCallout(
+                            ">>> [FT->RF->XT] m={d} {s}{s} (ft-{s} :{d})",
+                            .{ m.mission_seq, modeName(m.mode), dirSuffix(m.mode, m.param_deg), from, m.ft_seq },
+                        );
+                    }
+                    broadcastRfCommand(dir_udp, cfg.xt_addrs, rf_cmd, drop_opt);
+                } else {
+                    logCallout(
+                        ">>> [FT] m={d} {s}{s} (ft-{s} :{d}) — RF DOWN, queued",
+                        .{ m.mission_seq, modeName(m.mode), dirSuffix(m.mode, m.param_deg), from, m.ft_seq },
+                    );
+                    pending_rf_cmd = rf_cmd;
+                }
+            } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
+                ft_missions = m.missions;
+                if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
+            } else if (std.mem.eql(u8, m.type, "fault")) {
+                logLine("[FT-GCS] FAULT ft-{s} kind={s}: {s}", .{ from, m.kind orelse "?", m.detail orelse "" });
+            }
+        }
+
+        // 3. Drain mirrored Xt messages and X-Plane sim_state snapshots from flight-bridge (or direct Xt).
+        while (sys.udpRecv(dir_udp, &udp_buf)) |pkt| {
+            const DirMsg = struct {
+                type: []const u8,
+                // sim_state fields (from flight-bridge)
+                paused: bool = false,
+                alt_ft: f32 = 0,
+                ias_kt: f32 = 0,
+                roll_deg: f32 = 0,
+                pitch_deg: f32 = 0,
+                heading_deg: f32 = 0,
+                lat_deg: f32 = 0,
+                lon_deg: f32 = 0,
+                // actuator_voted fields (from flight-bridge 2-of-3 voter)
+                voters: u8 = 0,
+                applied: bool = false,
+                // Xt message fields
+                from: ?[]const u8 = null,
+                state: ?[]const u8 = null,
+                leader: ?[]const u8 = null,
+                run: ?[]const u8 = null,
+                seq: i64 = 0,
+                latency_us: u64 = 0,
+                sample_count: u32 = 0,
+                followers: []const []const u8 = &.{},
+                clock_ready: bool = false,
+                output: ?ControlOutput = null,
+                cmd_seq: i64 = 0,
+                quorum: bool = true,
+                agree: []const []const u8 = &.{},
+                disagree: []const []const u8 = &.{},
+                kind: ?[]const u8 = null,
+                detail: ?[]const u8 = null,
+            };
+            const parsed = std.json.parseFromSlice(DirMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
+            defer parsed.deinit();
+            const m = parsed.value;
+
+            if (std.mem.eql(u8, m.type, "sim_state")) {
+                sim = .{
+                    .paused = m.paused,
+                    .alt_ft = m.alt_ft,
+                    .ias_kt = m.ias_kt,
+                    .roll_deg = m.roll_deg,
+                    .pitch_deg = m.pitch_deg,
+                    .heading_deg = m.heading_deg,
+                    .lat_deg = m.lat_deg,
+                    .lon_deg = m.lon_deg,
+                };
+                if (sim.paused) show_idle_since_ms = null;
+                continue;
+            }
+            if (std.mem.eql(u8, m.type, "actuator_voted")) {
+                actuator_voters = m.voters;
+                if (m.applied) {
+                    controls_applied += 1;
+                    last_control_ms = t;
+                    stale_logged = false;
+                }
+                continue;
+            }
+
+            const from = m.from orelse "?";
+            if (std.mem.eql(u8, m.type, "control")) {
+                if (m.output) |out| {
+                    const run_s = m.run orelse "";
+                    const vote = synth_voter.submit(from, run_s, m.seq, .{
+                        .roll = out.roll,
+                        .pitch = out.pitch,
+                        .yaw = out.yaw,
+                        .throttle = out.throttle,
+                        .mode = out.mode,
+                        .phase = out.phase,
+                        .mission_seq = out.mission_seq,
+                        .crc32 = out.crc32,
+                    });
+                    if (vote.crc_bad) {
+                        if (t - last_out_crc_log_ms >= 2000) {
+                            last_out_crc_log_ms = t;
+                            logLine("[XT-FC] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped (2/3 majority flying)", .{ from, m.seq });
+                        }
+                        continue;
+                    }
+                    if (vote.disagreed and t - last_out_disagree_log_ms >= 2000) {
+                        last_out_disagree_log_ms = t;
+                        logLine("[XT-FC] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)", .{ from, m.seq });
+                    }
+                    if (vote.apply_now) {
+                        if (run_s.len > 0) xt_run.set(run_s);
+                        last_control = .{
+                            .roll = vote.cmd.roll,
+                            .pitch = vote.cmd.pitch,
+                            .yaw = vote.cmd.yaw,
+                            .throttle = vote.cmd.throttle,
+                            .mode = vote.cmd.mode,
+                            .phase = vote.cmd.phase,
+                            .abort_reason = out.abort_reason,
+                            .mission_seq = vote.cmd.mission_seq,
+                            .crc32 = vote.cmd.crc32,
+                        };
+                        last_control_seq = m.seq;
+                    }
+                    if (m.sample_count > 0) {
+                        last_control_from.set(from);
+                        last_control_lat_us = m.latency_us;
+                        last_control_samples = m.sample_count;
+                    }
+                    if (cfg.no_xplane) {
+                        if (vote.voters >= 2) actuator_voters = vote.voters;
+                        if (vote.apply_now) {
+                            controls_applied += 1;
+                            last_control_ms = t;
+                            stale_logged = false;
+                        }
+                    }
+                }
+            } else if (std.mem.eql(u8, m.type, "status")) {
+                if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    var f_str: SmallStr = .{};
+                    formatFollowers(&f_str, m.followers);
+                    const run_s = m.run orelse "-";
+                    const run_changed = !xt_run.eql(run_s);
+                    const changed = !xt_leader.eql(from) or run_changed;
+                    const followers_changed = !xt_followers.eql(f_str.slice());
+                    xt_leader.set(from);
+                    xt_run.set(run_s);
+                    xt_followers = f_str;
+                    setFollowerMask(&xt_follower_mask, m.followers);
+                    if (run_changed) {
+                        last_control_seq = 0;
+                        last_sync_log_seq = -1;
+                    }
+                    if (changed) {
+                        show_idle_since_ms = null;
+                        logLine(
+                            "[XT-FC] NEW LEADER xt-{s} run={s} followers={s} clock={s}",
+                            .{ from, run_s, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
+                        );
+                        hud_dirty = true;
+                        if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, "leader_elected", run_s);
+                        }
+                    } else if (followers_changed) {
+                        logLine("[XT-FC] FOLLOWERS leader=xt-{s} followers={s}", .{ from, f_str.slice() });
+                        hud_dirty = true;
+                    }
+                } else if (m.leader) |l| {
+                    if (xt_leader.isEmpty()) xt_leader.set(l);
+                }
+            } else if (std.mem.eql(u8, m.type, "sync")) {
+                if (m.cmd_seq != last_sync_log_seq) {
+                    last_sync_log_seq = m.cmd_seq;
+                    var a_str: SmallStr = .{};
+                    var d_str: SmallStr = .{};
+                    formatFollowers(&a_str, m.agree);
+                    formatFollowers(&d_str, m.disagree);
+                    if (m.quorum) {
+                        logLine(
+                            "[XT-FC] SYNC CAUGHT :{d} — quorum agree={s}, outlier={s} isolated & restarting",
+                            .{ m.cmd_seq, a_str.slice(), d_str.slice() },
+                        );
+                    } else {
+                        logLine(
+                            "[XT-FC] SYNC NO QUORUM :{d} — agree={s} disagree={s}",
+                            .{ m.cmd_seq, a_str.slice(), d_str.slice() },
+                        );
+                    }
+                    hud_dirty = true;
+                }
+            } else if (std.mem.eql(u8, m.type, "fault")) {
+                const kind_s = m.kind orelse "?";
+                const detail_s = m.detail orelse "";
+                if (std.mem.eql(u8, kind_s, "imu_crc_bad")) {
+                    if (t - last_imu_crc_log_ms < 2000) continue;
+                    last_imu_crc_log_ms = t;
+                }
+                logLine("[XT-FC] FAULT xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
+                    sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
+                }
+            }
+        }
+
+        // 4. Synthesize 30 Hz IMU frames in headless --no-xplane mode.
+        if (cfg.no_xplane and (t - last_synth_ms) >= synth_period_ms) {
+            last_synth_ms = t;
+            synth_tick += 1;
+            const dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
+            for (NODE_IDS, 0..) |id, idx| {
+                const corrupt = if (corrupt_imu_node) |bad| std.mem.eql(u8, bad, id) else false;
+                const corrupt_crc = if (corrupt_imu_crc_node) |bad| std.mem.eql(u8, bad, id) else false;
+                sendSynthImu(dir_udp, cfg.xt_addrs[idx], synth_tick, dt_s, sim, corrupt, corrupt_crc);
+            }
+        }
+
+        // 4b. Notify flight-bridge once clusters have leaders so it can auto-unpause X-Plane.
+        if (!cfg.no_xplane and !xt_leader.isEmpty() and (!cfg.use_gcs or !ft_leader.isEmpty())) {
+            if (!bridge_ready_sent) {
+                bridge_ready_sent = true;
+                last_ready_send_ms = t;
+                sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"ready_to_fly\"}}", .{});
+                logLine("[demo] Clusters ready — {s}auto-unpausing X-Plane", .{
+                    if (cfg.teleport) "teleported to SF Bay (9000ft / 350kt), " else "",
+                });
+            } else if (sim.paused and !ever_unpaused and (t - last_ready_send_ms) >= 1000) {
+                last_ready_send_ms = t;
+                sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"ready_to_fly\"}}", .{});
+            }
+        }
+
+        // 5. Log stale control notice when flight-bridge centers stick during election.
+        const control_fresh = if (last_control_ms) |at| (t - at) < 500 else false;
+        if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
+            stale_logged = true;
+            xt_leader.clear();
+            logLine("[XT-FC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects", .{});
+        }
+
+        if (sim.paused) {
+            if (t - last_print_ms >= 1000) {
+                last_print_ms = t;
+                logLine(
+                    "PAUSED | FT[leader={s}] XT[leader={s}] | {s}",
+                    .{
+                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "electing..." else ft_leader.slice(),
+                        if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
+                        if (ever_unpaused) "press 'p' in X-Plane to resume" else if (bridge_ready_sent) "waiting for X-Plane unpause..." else "waiting for clusters...",
+                    },
+                );
+                hud_dirty = true;
+            }
+            if (hud_dirty or (t - last_hud_push_ms) >= 100) {
+                last_hud_push_ms = t;
+                hud_dirty = false;
+                publishHudSnapshot(&hud, .{
+                    .now_ms = t,
+                    .use_gcs = cfg.use_gcs,
+                    .rf_up = rf_up,
+                    .rf_queued = pending_rf_cmd != null,
+                    .sim = sim,
+                    .last_control = last_control,
+                    .active_dir = active_maneuver_dir,
+                    .ft_leader = ft_leader.slice(),
+                    .ft_followers = ft_follower_mask,
+                    .ft_seq = ft_seq,
+                    .ft_missions = ft_missions,
+                    .ft_notes = &ft_node_notes,
+                    .xt_leader = xt_leader.slice(),
+                    .xt_followers = xt_follower_mask,
+                    .xt_seq = last_control_seq,
+                    .xt_lat_us = last_control_lat_us,
+                    .xt_imu = last_control_samples,
+                    .xt_out = actuator_voters,
+                    .xt_notes = &xt_node_notes,
+                    .toast = &hud_toast,
+                });
+            }
+            continue;
+        }
+        ever_unpaused = true;
+
+        // 6. Periodic 1.5s black-box downlink: Xt -> Radio -> Ft SQLite.
+        if (cfg.use_gcs and rf_up and control_fresh and (t - last_ft_black_box_ms) >= 1500 and !ft_leader.isEmpty()) {
+            if (last_control) |out| {
+                last_ft_black_box_ms = t;
+                sendFtRecordBlackBox(
+                    ft_udp,
+                    cfg.ft_addrs[nodeIndex(ft_leader.slice())],
+                    if (xt_run.isEmpty()) "-" else xt_run.slice(),
+                    last_control_seq,
+                    modeName(out.mode),
+                    sim,
+                    last_control_samples,
+                );
+            }
+        }
+
+        if (ft_maneuver_inflight_ms) |at| {
+            if (t - at >= 1000) ft_maneuver_inflight_ms = null;
+        }
+
+        // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
+        // If ORBIT/IDLE ever finds itself above 12,000 ft (up to hard_ceil 24,000 ft),
+        // dispatch a standalone NOSE DIVE after a short 2.5s beat instead of idling.
+        const need_dive = sim.alt_ft > 12000.0 and sim.alt_ft <= 24000.0;
+        if (control_fresh and (insideStartBox(sim.alt_ft) or need_dive)) {
+            if (last_control) |out| {
+                if (out.phase == PHASE_IDLE) {
+                    const idle_start = show_idle_since_ms orelse blk: {
+                        show_idle_since_ms = t;
+                        break :blk t;
+                    };
+                    const idle_wait_ms: u64 = if (need_dive) 2500 else 6000;
+                    if ((t - idle_start) >= idle_wait_ms and ft_maneuver_inflight_ms == null) {
+                        const nav = sfBayNav(sim);
+                        const rim_override = !need_dive and (if (nav) |n| n.rim_turn_needed else false);
+                        const slot = show_idx % SHOW_SEQUENCE.len;
+                        const cycle = show_idx / SHOW_SEQUENCE.len;
+                        const alt_dir: f32 = if ((cycle + slot) % 2 == 0) 1.0 else -1.0;
+                        const next_mode: u32 = if (need_dive) MODE_DIVE else if (rim_override) MODE_HIGH_G_TURN else blk: {
+                            const m = SHOW_SEQUENCE[slot];
+                            show_idx += 1;
+                            break :blk m;
+                        };
+                        const dir: f32 = if (next_mode == MODE_HIGH_G_TURN) blk: {
+                            if (nav) |n| {
+                                if (n.dist_nm >= 3.5 or rim_override) break :blk n.home_dir;
+                            }
+                            break :blk alt_dir;
+                        } else alt_dir;
+                        show_idle_since_ms = null;
+
+                        if (cfg.use_gcs) {
+                            if (!ft_leader.isEmpty()) {
+                                ft_maneuver_inflight_ms = t;
+                                sendFtIssueManeuver(
+                                    ft_udp,
+                                    cfg.ft_addrs[nodeIndex(ft_leader.slice())],
+                                    next_mode,
+                                    dir,
+                                );
+                            }
+                        } else if (rf_up) {
+                            local_mission_seq += 1;
+                            active_maneuver_dir = dir;
+                            hud_dirty = true;
+                            logCallout(
+                                ">>> [RF->XT] m={d} {s}{s}",
+                                .{ local_mission_seq, modeName(next_mode), dirSuffix(next_mode, dir) },
+                            );
+                            broadcastRfCommand(dir_udp, cfg.xt_addrs, .{
+                                .mode = next_mode,
+                                .mission_seq = local_mission_seq,
+                                .target_alt_ft = 0.0,
+                                .target_ias_kt = 0.0,
+                                .param_deg = dir,
+                            }, if (rf_drop_node.isEmpty()) null else rf_drop_node.slice());
+                        }
+                    }
+                } else {
+                    show_idle_since_ms = null;
+                }
+            }
+        }
+
+        // 8. 24-Fault Chaos Director: fires only when both clusters are healthy & prior fault settled.
+        const xt_healthy = control_fresh and !xt_leader.isEmpty() and corrupt_imu_node == null and corrupt_imu_crc_node == null and rf_drop_node.isEmpty() and last_control_samples == 3 and t >= chaos_busy_until_ms;
+        const ft_healthy = !cfg.use_gcs or (!ft_leader.isEmpty() and ft_follower_count == 2);
+        if (cfg.chaos and xt_healthy and ft_healthy and rf_up) {
+            const scheduled = next_chaos_ms orelse blk: {
+                next_chaos_ms = t + 10_000;
+                break :blk t + 10_000;
+            };
+            if (t >= scheduled) {
+                const fault_list: []const ChaosFault = if (cfg.use_gcs) &ALL_CHAOS_FAULTS else &XT_ONLY_CHAOS_FAULTS;
+                const fault = fault_list[chaos_step % fault_list.len];
+                chaos_step += 1;
+                next_chaos_ms = t + 14_000;
+
+                const xt_l_opt: ?[]const u8 = if (xt_leader.isEmpty()) null else xt_leader.slice();
+                const xt_f = pickFollower(xt_l_opt, chaos_step);
+                const xt_f_addr = cfg.xt_addrs[nodeIndex(xt_f)];
+
+                const ft_l_opt: ?[]const u8 = if (ft_leader.isEmpty()) null else ft_leader.slice();
+
+                switch (fault) {
+                    .xt_corrupt_imu => {
+                        logCallout("[CHAOS] >>> IMU BAD (+90 deg roll spike) on Xt node {s} for 4s (triplex median voter!) <<<", .{xt_f});
+                        corrupt_imu_node = xt_f;
+                        corrupt_imu_until_ms = t + 4000;
+                        xt_node_notes[nodeIndex(xt_f)].set("imu +90°", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: IMU Bad (+90° diff) on xt-{s}", .{xt_f}) catch "CHAOS: IMU Bad";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        if (!cfg.no_xplane) {
+                            sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"corrupt_imu\",\"node\":\"{s}\",\"duration_ms\":4000}}", .{xt_f});
+                        }
+                    },
+                    .xt_imu_crc_bad => {
+                        logCallout("[CHAOS] >>> IMU CRC BAD on Xt node {s} for 4s (step.c CRC32 rejection) <<<", .{xt_f});
+                        corrupt_imu_crc_node = xt_f;
+                        corrupt_imu_crc_until_ms = t + 4000;
+                        xt_node_notes[nodeIndex(xt_f)].set("imu crc", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: IMU CRC Bad on xt-{s}", .{xt_f}) catch "CHAOS: IMU CRC Bad";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        if (!cfg.no_xplane) {
+                            sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"corrupt_imu_crc\",\"node\":\"{s}\",\"duration_ms\":4000}}", .{xt_f});
+                        }
+                    },
+                    .xt_bitflip => {
+                        logCallout("[CHAOS] >>> COSMIC RAY BIT-FLIP (SIGUSR1 -> apply WASM RAM) on Xt node {s} <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("bit-flip", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Cosmic Ray Bit-Flip on xt-{s}", .{xt_f}) catch "CHAOS: Bit-Flip";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"inject_bitflip\"}}", .{});
+                        chaos_busy_until_ms = t + 4000;
+                    },
+                    .xt_worker_damage => {
+                        logCallout("[CHAOS] >>> WORKER DAMAGE (SIGUSR1 -> procA reply bit-flip) on Xt node {s} <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("procA dmg", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Damage (procA) on xt-{s}", .{xt_f}) catch "CHAOS: Worker Damage";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"corrupt_proc\",\"role\":\"procA\"}}", .{});
+                        chaos_busy_until_ms = t + 4000;
+                    },
+                    .xt_worker_crash => {
+                        logCallout("[CHAOS] >>> WORKER CRASH (SIGKILL -> procB OS process) on Xt node {s} <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("procB crash", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Crash (procB) on xt-{s}", .{xt_f}) catch "CHAOS: Worker Crash";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_worker\",\"role\":\"procB\"}}", .{});
+                        chaos_busy_until_ms = t + 4000;
+                    },
+                    .xt_worker_freeze => {
+                        logCallout("[CHAOS] >>> WORKER FREEZE (SIGSTOP -> procB 1.5s) on Xt node {s} <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("freeze", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Freeze (procB) on xt-{s}", .{xt_f}) catch "CHAOS: Worker Freeze";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"freeze_worker\",\"role\":\"procB\",\"duration_ms\":1500}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    .xt_net_partition => {
+                        logCallout("[CHAOS] >>> NET PARTITION (cut_net 4s) on Xt node {s} <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("cut-net", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Net Partition (4s) on xt-{s}", .{xt_f}) catch "CHAOS: Net Partition";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"cut_net\",\"peer\":\"*\",\"duration_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    .xt_packet_loss => {
+                        logCallout("[CHAOS] >>> PACKET LOSS (35% for 4.5s) on Xt node {s} <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("35% loss", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Packet Loss (35%) on xt-{s}", .{xt_f}) catch "CHAOS: Packet Loss";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"drop_rate\",\"pct\":35,\"duration_ms\":4500}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    .xt_actuator_crc_bad => {
+                        logCallout("[CHAOS] >>> ACTUATOR CRC BAD on Xt node {s} for 4s (bridge drops bad CRC32) <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("out crc", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Actuator CRC Bad on xt-{s}", .{xt_f}) catch "CHAOS: Actuator CRC Bad";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"corrupt_out_crc\",\"duration_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 4500;
+                    },
+                    .xt_actuator_disagree => {
+                        logCallout("[CHAOS] >>> ACTUATOR DISAGREE (rogue roll=-1.0 valid CRC32) on Xt node {s} for 4s <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("out rogue", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Actuator Disagree on xt-{s}", .{xt_f}) catch "CHAOS: Actuator Disagree";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"rogue_out\",\"duration_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 4500;
+                    },
+                    .xt_leader_rf_fail => {
+                        const xt_l = xt_leader.slice();
+                        logCallout("[CHAOS] >>> LEADER-ONLY RF FAILURE on Xt leader xt-{s} (10s — followers relay via gate.sample!) <<<", .{xt_l});
+                        rf_drop_node.set(xt_l);
+                        rf_drop_until_ms = t + 10_000;
+                        xt_node_notes[nodeIndex(xt_l)].set("rf down", t, 10_000);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Leader-Only RF Failure on xt-{s}", .{xt_l}) catch "CHAOS: Leader RF Failure";
+                        hud_toast.show(.warn, ttl_txt, "", t, 6000);
+                        hud_dirty = true;
+                    },
+                    .rf_crc_bad => {
+                        const spoof_seq: u64 = @intCast(@max(ft_missions, @as(i64, @intCast(local_mission_seq))) + 100);
+                        logCallout("[CHAOS] >>> RF CRC BAD (corrupted uplink command m={d} — step.c rejects) <<<", .{spoof_seq});
+                        hud_toast.show(.warn, "CHAOS: RF CRC Bad (corrupt uplink)", "", t, 5000);
+                        hud_dirty = true;
+                        broadcastBadCrcRfCommand(dir_udp, cfg.xt_addrs, spoof_seq);
+                    },
+                    .xt_power_off_follower => {
+                        logCallout("[CHAOS] >>> POWER-OFF Xt FOLLOWER node {s} (3s via super-node) <<<", .{xt_f});
+                        xt_node_notes[nodeIndex(xt_f)].set("power-off", t, 4200);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Xt Follower xt-{s}", .{xt_f}) catch "CHAOS: Power-Off Follower";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, xt_f_addr, "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    .xt_power_off_leader => {
+                        const xt_l = xt_leader.slice();
+                        logCallout("[CHAOS] >>> POWER-OFF Xt LEADER node {s} (3s mid-flight failover) <<<", .{xt_l});
+                        xt_node_notes[nodeIndex(xt_l)].set("power-off", t, 4200);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Xt Leader xt-{s}", .{xt_l}) catch "CHAOS: Power-Off Leader";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(dir_udp, cfg.xt_addrs[nodeIndex(xt_l)], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    .ft_worker_damage => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> WORKER DAMAGE (SIGUSR1 -> procA reply bit-flip) on Ft node {s} <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("procA dmg", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Damage (procA) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Damage";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"corrupt_proc\",\"role\":\"procA\"}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    .ft_worker_crash => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> WORKER CRASH (SIGKILL -> procB OS process) on Ft node {s} <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("procB crash", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Crash (procB) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Crash";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"kill_worker\",\"role\":\"procB\"}}", .{});
+                        chaos_busy_until_ms = t + 5000;
+                    },
+                    .ft_worker_freeze => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> WORKER FREEZE (SIGSTOP -> procB 1.8s) on Ft node {s} <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("freeze", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Freeze (procB) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Freeze";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"freeze_worker\",\"role\":\"procB\",\"duration_ms\":1800}}", .{});
+                        chaos_busy_until_ms = t + 6000;
+                    },
+                    .ft_net_partition => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> NET PARTITION (cut_net 4s) on Ft node {s} <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("cut-net", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Net Partition (4s) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Net Partition";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"cut_net\",\"peer\":\"*\",\"duration_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 5500;
+                    },
+                    .ft_packet_loss => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> PACKET LOSS (35% for 4.5s) on Ft node {s} <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("35% loss", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Packet Loss (35%) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Packet Loss";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"drop_rate\",\"pct\":35,\"duration_ms\":4500}}", .{});
+                        chaos_busy_until_ms = t + 5500;
+                    },
+                    .ft_power_off_follower => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> POWER-OFF Ft FOLLOWER node {s} (SQLite 2/3, 4s restart) <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("power-off", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Follower ft-{s}", .{ft_f}) catch "CHAOS: Power-Off Ft";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 6000;
+                        if (!ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "ft", ft_f, "node_power_off", "GCS follower power-off 4s");
+                        }
+                    },
+                    .ft_power_off_leader => {
+                        const ft_l = ft_leader.slice();
+                        logCallout("[CHAOS] >>> POWER-OFF Ft LEADER node {s} (SQLite failover, 4s restart) <<<", .{ft_l});
+                        ft_node_notes[nodeIndex(ft_l)].set("power-off", t, 4500);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Leader ft-{s}", .{ft_l}) catch "CHAOS: Power-Off Ft Leader";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_l)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
+                        chaos_busy_until_ms = t + 6500;
+                    },
+                    .ft_sqlite_gone => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> SQLITE DISK GONE on Ft node {s} (wiping DB files, online peer rebuild) <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("disk gone", t, 6000);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Gone on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Gone";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5500);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"wipe_sqlite\",\"restart_ms\":3000}}", .{});
+                        chaos_busy_until_ms = t + 7500;
+                        if (!ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "ft", ft_f, "sqlite_disk_gone", "DB files wiped, peer rebuild");
+                        }
+                    },
+                    .ft_sqlite_damage => {
+                        const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
+                        ft_chaos_turn += 1;
+                        logCallout("[CHAOS] >>> SQLITE DISK DAMAGE on Ft node {s} (corrupting DB2, online repair) <<<", .{ft_f});
+                        ft_node_notes[nodeIndex(ft_f)].set("disk dmg", t, 6000);
+                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Damage on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Damage";
+                        hud_toast.show(.warn, ttl_txt, "", t, 5500);
+                        hud_dirty = true;
+                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"damage_sqlite\",\"restart_ms\":3000}}", .{});
+                        chaos_busy_until_ms = t + 7500;
+                        if (!ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "ft", ft_f, "sqlite_disk_damage", "DB2 corrupted, online repair");
+                        }
+                    },
+                    .rf_blackout => {
+                        logCallout("[CHAOS] >>> SIMULATING RF BLACKOUT (6s) — aircraft flies autonomously on MonsterXt! <<<", .{});
+                        rf_up = false;
+                        rf_restore_ms = t + 6000;
+                        hud_toast.show(.warn, "CHAOS: RF Link Blackout (6s)", "", t, 6000);
+                        hud_dirty = true;
+                        if (!ft_leader.isEmpty()) {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "radio", "rf", "rf_blackout", "6s blackout");
+                        }
+                    },
+                }
+            }
+        }
+
+        // 9. Compact 1-line console status every 500ms.
+        if (t - last_print_ms >= 500) {
+            last_print_ms = t;
+            const rf_tag: []const u8 = if (rf_up) "UP" else "DOWN";
+            if (last_control) |out| {
+                logLine(
+                    "FT[L={s} :{d} m={d}] RF={s} | XT[L={s} :{d} {d:.2}ms imu={d}/3 out={d}/3] | {s}/{s} | alt={d:.0}ft ias={d:.0}kt roll={d:.1} pitch={d:.1} | stick({d:.2},{d:.2}) thr={d:.2}",
+                    .{
+                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
+                        ft_seq,
+                        ft_missions,
+                        rf_tag,
+                        if (xt_leader.isEmpty()) last_control_from.slice() else xt_leader.slice(),
+                        last_control_seq,
+                        @as(f64, @floatFromInt(last_control_lat_us)) / 1000.0,
+                        last_control_samples,
+                        actuator_voters,
+                        modeName(out.mode),
+                        phaseName(out.phase),
+                        sim.alt_ft,
+                        sim.ias_kt,
+                        sim.roll_deg,
+                        sim.pitch_deg,
+                        out.roll,
+                        out.pitch,
+                        out.throttle,
+                    },
+                );
+            } else {
+                logLine(
+                    "FT[L={s}] RF={s} | XT[electing...] | alt={d:.0}ft ias={d:.0}kt | applied={d}",
+                    .{
+                        if (!cfg.use_gcs) "off" else if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
+                        rf_tag,
+                        sim.alt_ft,
+                        sim.ias_kt,
+                        controls_applied,
+                    },
+                );
+            }
+            hud_dirty = true;
+        }
+
+        // 10. Push live HUD state snapshot over SSE (~10 Hz or immediately on discrete events).
+        if (hud_dirty or (t - last_hud_push_ms) >= 100) {
+            last_hud_push_ms = t;
+            hud_dirty = false;
+            publishHudSnapshot(&hud, .{
+                .now_ms = t,
+                .use_gcs = cfg.use_gcs,
+                .rf_up = rf_up,
+                .rf_queued = pending_rf_cmd != null,
+                .sim = sim,
+                .last_control = last_control,
+                .active_dir = active_maneuver_dir,
+                .ft_leader = ft_leader.slice(),
+                .ft_followers = ft_follower_mask,
+                .ft_seq = ft_seq,
+                .ft_missions = ft_missions,
+                .ft_notes = &ft_node_notes,
+                .xt_leader = xt_leader.slice(),
+                .xt_followers = xt_follower_mask,
+                .xt_seq = last_control_seq,
+                .xt_lat_us = last_control_lat_us,
+                .xt_imu = last_control_samples,
+                .xt_out = actuator_voters,
+                .xt_notes = &xt_node_notes,
+                .toast = &hud_toast,
+            });
+        }
+    }
+
+    logLine("[demo] Shutting down super-nodes and flight-bridge (controls applied: {d})...", .{controls_applied});
+}

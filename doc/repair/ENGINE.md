@@ -45,7 +45,7 @@ no findings
 
 ## `pumpLeader`
 
-Schedules a repair boundary after outstanding command agreement.
+Schedules a repair boundary after the current term has committed and outstanding command agreement settles.
 
 ### findings
 
@@ -53,7 +53,7 @@ no findings
 
 ## `applyControl`
 
-Applies a repair marker and starts the corresponding checkpoint capture or report.
+Applies a repair marker and starts the corresponding checkpoint capture or report. On a leader that inherited an uncommitted `repair_begin` from a dead leader on the same run, treats the orphaned marker as a no-op.
 
 ### findings
 
@@ -122,6 +122,7 @@ Retires the attempt, releases donation state, and resumes replication after inst
 ### findings
 
 - **Accepted:** resumed replication can immediately require another repair if retention has expired. See [MonsterEngine.prune](../MONSTER.md#prune).
+- **Accepted:** `repairRetired` is append-only for the lifetime of the Proc and never evicts older `repairNonce` entries.
 
 ## `receiveRepairRamReadResult`
 
@@ -137,4 +138,4 @@ Handles repair admission, voting, transfer, one-way cancellation, and installed 
 
 ### findings
 
-no findings
+- **Accepted:** concurrent per-session `ramReads` tracking entries are not independently capped beyond the active repair session lifetime.

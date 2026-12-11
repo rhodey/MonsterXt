@@ -1,8 +1,11 @@
 import { readFileSync } from 'node:fs'
 import test from 'tape'
+import { create, toBinary } from '@bufbuild/protobuf'
+import { GatePeerSchema } from '../src/proto/peer_pb.js'
+import * as Err from '../src/error.js'
 import * as wirePeer from '../src/wire-peer.js'
 
-const bigints = new Set(['cid', 'term', 'seq', 'cmdSeq', 'seqP', 'commitSeq', 'logSeq'])
+const bigints = new Set(['cid', 'term', 'termP', 'seq', 'cmdSeq', 'seqP', 'commitSeq', 'logSeq'])
 const large = Buffer.alloc(32 * 1024, 0x5a)
 const digest = Buffer.alloc(16, 0xee)
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/peer-rpcs.json', import.meta.url), 'utf8'),
@@ -47,5 +50,34 @@ test('peer frames accept reordered protobuf fields and reject zero cid or run', 
   t.throws(() => wirePeer.decodePeer(Buffer.concat([standard, Buffer.from([0x18, 0x00])])))
   // A later occurrence of singular run=0 overrides the original and must be rejected.
   t.throws(() => wirePeer.decodePeer(Buffer.concat([standard, Buffer.from([0x21, 0, 0, 0, 0, 0, 0, 0, 0])])))
+  t.end()
+})
+
+test('wire-peer rejects empty envelope names, corrupt destination bytes, and missing gate timestamps', t => {
+  const validMsg = { type: 'ack', from: 'a', cid: 1n, run: '0000000000000001', term: 1n }
+  t.throws(() => wirePeer.encodePeer({ to: '', message: validMsg }),
+    (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => wirePeer.encodePeer({ to: 'b', message: { ...validMsg, from: '' } }),
+    (err) => err.code === Err.RPC_ILLEGAL)
+
+  const validGate = { type: 'clock_req', from: 'a', run: '0000000000000001', t1: 1n }
+  t.throws(() => wirePeer.encodeGatePeer({ to: '', message: validGate }),
+    (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => wirePeer.encodeGatePeer({ to: 'b', message: { ...validGate, from: '' } }),
+    (err) => err.code === Err.RPC_ILLEGAL)
+
+  t.throws(() => wirePeer.peerDestination(Buffer.from([0x0a, 0xff])),
+    (err) => err.code === Err.RPC_ILLEGAL)
+
+  for (const body of [
+    { case: 'clockReq', value: {} },
+    { case: 'clockRes', value: { t1: 1n, t2: 2n } },
+    { case: 'sample', value: { data: new Uint8Array([1, 2]) } },
+  ]) {
+    const raw = create(GatePeerSchema, { to: 'a', from: 'b', run: 1n, body })
+    const payload = Buffer.concat([Buffer.from([0x01]), Buffer.from(toBinary(GatePeerSchema, raw))])
+    t.throws(() => wirePeer.decodeGatePeer(payload),
+      (err) => err.code === Err.RPC_ILLEGAL, `${body.case} missing required timestamp`)
+  }
   t.end()
 })

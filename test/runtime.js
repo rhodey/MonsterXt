@@ -3,6 +3,7 @@ import test from 'tape'
 import crypto from 'node:crypto'
 import xxhash from 'xxhash-addon'
 import { Executor } from '../src/executor.js'
+import { MonsterProc } from '../src/proc.js'
 import { FRAME_CHK_BYTES } from '../src/util.js'
 import { Random } from '../src/random.js'
 import {
@@ -118,8 +119,8 @@ test('random consumes the same full seed for identical jitter and CIDs', (t) => 
     t.notEqual(new Random(changed).cid(), new Random(seed).cid(),
       `the seed word at byte ${offset} contributes to the generator state`)
   }
-  t.throws(() => new Random(Buffer.alloc(16)), (err) => err.code === Err.RPC_ILLEGAL)
-  t.throws(() => new Random(Buffer.alloc(15, 1)), (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => new Random(Buffer.alloc(16)), (err) => err.code === Err.MONSTER_ILLEGAL)
+  t.throws(() => new Random(Buffer.alloc(15, 1)), (err) => err.code === Err.MONSTER_ILLEGAL)
   t.end()
 })
 
@@ -217,5 +218,127 @@ test('frames reject corrupt bytes and malformed payloads', (t) => {
     'checksum verification leaves payload decoding to the recipient')
   t.throws(() => decodeFrame(malformedFrame),
     (err) => err.code === Err.FRAME_CORRUPT, 'a valid checksum does not authorize malformed MessagePack')
+  t.end()
+})
+
+test('MonsterProc rejects reserved local destination names in nodes', (t) => {
+  for (const reserved of ['procA', 'procB', 'apply', 'gate']) {
+    t.throws(() => new MonsterProc('procA', 'a', ['a', 'b', reserved], () => {}),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL,
+      `reserved node id ${reserved} is rejected`)
+    t.throws(() => new MonsterProc('procA', reserved, [reserved, 'b', 'c'], () => {}),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL,
+      `reserved self id ${reserved} is rejected`)
+  }
+  t.end()
+})
+
+test('fenced MonsterProc still sends its fence ACK when stop cleanup throws', (t) => {
+  const replies = []
+  const errors = []
+  let ackCountAtFirstError = null
+  const proc = new MonsterProc('procA', 'a', ['a', 'b', 'c'], (to, frame) => {
+    t.equal(to, 'gate')
+    replies.push(decodeFrame(frame))
+  })
+  proc.on('error', (err) => {
+    if (ackCountAtFirstError === null) { ackCountAtFirstError = replies.length }
+    errors.push(err)
+  })
+  try {
+    proc.onReceive(encodeFrame({ type: 'hello', cid: rpcId('hello'), seed: Buffer.alloc(16, 1) }), 'gate')
+    proc.onReceive(encodeFrame({ type: 'open', cid: rpcId('open') }), 'gate')
+    proc.onReceive(encodeFrame({
+      type: 'start',
+      cid: rpcId('start'),
+      tickCount: 1n,
+      timems: 1,
+      wasmId: { moduleHash: Buffer.alloc(16, 2), ramHash: Buffer.alloc(16, 3) },
+    }), 'gate')
+    let closeCalls = 0
+    const origClose = proc._repair1.close.bind(proc._repair1)
+    proc._repair1.close = () => {
+      closeCalls++
+      if (closeCalls === 1) { throw new Error('repair1 close boom') }
+      return origClose()
+    }
+    const fenceErr = new Err.ErrorWithCode('no repair quorum', Err.REPAIR_NO_QUORUM)
+    proc.engine.fatalError = fenceErr
+    const before = replies.length
+    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('fence-tick'), tickCount: 2n, timems: 2 }), 'gate')
+    t.equal(proc._fenced, true, 'proc records fenced state')
+    t.equal(proc._stopped, false, 'fenced proc stays alive for supervisor cleanup')
+    t.equal(replies.length, before + 1, 'fence ACK is still sent despite stop cleanup error')
+    t.equal(replies.at(-1).type, 'ack', 'completion reply is an ACK')
+    t.equal(replies.at(-1).cid, rpcId('fence-tick'), 'ACK matches the fencing tick')
+    t.equal(ackCountAtFirstError, before + 1, 'ACK is sent before local error listeners run')
+    t.ok(replies.at(-1).outputs.some((payload) => {
+      const decoded = decodePayload(payload)
+      return decoded.to === 'gate' && decoded.message.type === 'fence' && decoded.message.code === Err.REPAIR_NO_QUORUM
+    }), 'ACK carries the fence notice output')
+    t.equal(errors.length, 2, 'both cleanup error and fence error are emitted')
+    t.match(errors[0].message, /repair1 close boom/, 'cleanup error is reported locally')
+    t.equal(errors[1].code, Err.REPAIR_NO_QUORUM, 'fence error is reported locally')
+  } finally {
+    proc.close()
+  }
+  t.end()
+})
+
+test('wire rejects truncated containers, trailing bytes, and detaches large slabs', (t) => {
+  const arrayBomb = Buffer.from([0xdd, 0x7f, 0xff, 0xff, 0xff])
+  t.throws(() => decodePayload(arrayBomb), (err) => err.code === Err.FRAME_CORRUPT,
+    'truncated array32 is rejected')
+  const mapBomb = Buffer.from([0xdf, 0x7f, 0xff, 0xff, 0xff])
+  t.throws(() => decodePayload(mapBomb), (err) => err.code === Err.FRAME_CORRUPT,
+    'truncated map32 is rejected')
+  const trailing = Buffer.concat([encodePayload({ a: 1 }), Buffer.from([0x01])])
+  t.throws(() => decodePayload(trailing), (err) => err.code === Err.FRAME_CORRUPT,
+    'trailing bytes after root value are rejected')
+  encodeFrame({ data: Buffer.alloc(256 * 1024, 0xab) })
+  const small = encodeFrame({ type: 'tick', tickCount: 7n })
+  t.ok(small.buffer.byteLength <= 64 * 1024, 'small encode after large frame does not pin oversized slab')
+  t.deepEqual(decodeFrame(small), { type: 'tick', tickCount: 7n })
+  t.end()
+})
+
+test('XT_MAX_FRAME_BYTES, XT_MAX_QUEUED_BYTES, XT_NET_MAX_QUEUED_MESSAGES, XT_RPL_MAX, and XT_RPL_MAX_BYTES override defaults', async (t) => {
+  const { maxFrameBytes } = await import('../src/wire.js')
+  const { frameOptions } = await import('../src/net/stream.js')
+  const { normalizeRaftOptions } = await import('../src/util.js')
+  t.equal(maxFrameBytes(), 64 * 1024 * 1024, 'default maxFrameBytes is 64 MiB')
+  t.deepEqual(frameOptions(), {
+    maxFrameBytes: 64 * 1024 * 1024,
+    maxQueuedBytes: 128 * 1024 * 1024,
+    maxQueuedMessages: 64,
+  })
+  t.equal(normalizeRaftOptions().rpcMax, 1024)
+  t.equal(normalizeRaftOptions().rpcMaxBytes, 32 * 1024 * 1024, 'default rpcMaxBytes is 32 MiB')
+  const saved = {
+    frame: process.env.XT_MAX_FRAME_BYTES,
+    queued: process.env.XT_MAX_QUEUED_BYTES,
+    queuedMsgs: process.env.XT_NET_MAX_QUEUED_MESSAGES,
+    rpl: process.env.XT_RPL_MAX,
+    rplBytes: process.env.XT_RPL_MAX_BYTES,
+  }
+  try {
+    process.env.XT_MAX_FRAME_BYTES = '256'
+    process.env.XT_MAX_QUEUED_BYTES = '1024'
+    process.env.XT_NET_MAX_QUEUED_MESSAGES = '12'
+    process.env.XT_RPL_MAX = '17'
+    process.env.XT_RPL_MAX_BYTES = '4096'
+    t.equal(maxFrameBytes(), 256)
+    t.deepEqual(frameOptions(), { maxFrameBytes: 256, maxQueuedBytes: 1024, maxQueuedMessages: 12 })
+    t.throws(() => encodeFrame({ data: Buffer.alloc(300) }), (err) => err.code === Err.FRAME_CORRUPT,
+      'XT_MAX_FRAME_BYTES caps wire encoding')
+    t.equal(normalizeRaftOptions().rpcMax, 17)
+    t.equal(normalizeRaftOptions().rpcMaxBytes, 4096)
+  } finally {
+    if (saved.frame === undefined) { delete process.env.XT_MAX_FRAME_BYTES } else { process.env.XT_MAX_FRAME_BYTES = saved.frame }
+    if (saved.queued === undefined) { delete process.env.XT_MAX_QUEUED_BYTES } else { process.env.XT_MAX_QUEUED_BYTES = saved.queued }
+    if (saved.queuedMsgs === undefined) { delete process.env.XT_NET_MAX_QUEUED_MESSAGES } else { process.env.XT_NET_MAX_QUEUED_MESSAGES = saved.queuedMsgs }
+    if (saved.rpl === undefined) { delete process.env.XT_RPL_MAX } else { process.env.XT_RPL_MAX = saved.rpl }
+    if (saved.rplBytes === undefined) { delete process.env.XT_RPL_MAX_BYTES } else { process.env.XT_RPL_MAX_BYTES = saved.rplBytes }
+  }
   t.end()
 })

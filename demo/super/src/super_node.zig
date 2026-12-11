@@ -1,0 +1,1081 @@
+const std = @import("std");
+const posix = std.posix;
+const c = std.c;
+const sys = @import("sys.zig");
+const wire = @import("wire.zig");
+const voter_mod = @import("voter.zig");
+
+const NodeKind = enum { xt, ft };
+const DiskFault = enum { none, wipe, damage };
+
+const PeerKind = union(enum) {
+    tcp: sys.SockAddrV4,
+    uart: struct {
+        path: []const u8,
+        baud: u32,
+    },
+};
+
+const PeerLink = struct {
+    id: []const u8,
+    kind: PeerKind,
+    fd: ?sys.fd_t = null,
+    connecting: bool = false,
+    buf: wire.StreamBuf = .{},
+    next_retry_ms: u64 = 0,
+    cut_until_ms: u64 = 0,
+
+    fn deinit(self: *PeerLink, alloc: std.mem.Allocator) void {
+        if (self.fd) |fd| sys.closeFd(fd);
+        self.buf.deinit(alloc);
+    }
+
+    fn close(self: *PeerLink) void {
+        if (self.fd) |fd| sys.closeFd(fd);
+        self.fd = null;
+        self.connecting = false;
+        self.buf.clear();
+    }
+};
+
+const InboundTcp = struct {
+    fd: sys.fd_t,
+    buf: wire.StreamBuf = .{},
+};
+
+const WorkerPidMap = struct {
+    node_pid: sys.pid_t = 0,
+    procA: sys.pid_t = 0,
+    procB: sys.pid_t = 0,
+    procC: sys.pid_t = 0,
+    apply: sys.pid_t = 0,
+
+    fn clear(self: *WorkerPidMap) void {
+        self.* = .{};
+    }
+
+    fn pidForRole(self: *const WorkerPidMap, role: []const u8) sys.pid_t {
+        if (std.mem.eql(u8, role, "procA")) return self.procA;
+        if (std.mem.eql(u8, role, "procB")) return self.procB;
+        if (std.mem.eql(u8, role, "procC")) return self.procC;
+        if (std.mem.eql(u8, role, "apply")) return self.apply;
+        if (std.mem.eql(u8, role, "gate") or std.mem.eql(u8, role, "node")) return self.node_pid;
+        return 0;
+    }
+
+    fn killAll(self: *const WorkerPidMap, sig: posix.SIG) void {
+        const pids = [_]sys.pid_t{ self.procA, self.procB, self.procC, self.apply, self.node_pid };
+        for (pids) |pid| {
+            if (pid > 0) sys.killPid(pid, sig);
+        }
+    }
+};
+
+const FrozenWorker = struct {
+    pid: sys.pid_t,
+    thaw_at_ms: u64,
+};
+
+const Config = struct {
+    kind: NodeKind = .xt,
+    id: []const u8 = "1",
+    child_bin: []const u8 = "",
+    wasm_path: ?[]const u8 = null,
+    data_dir: ?[]const u8 = null,
+    local_port: u16 = 34101,
+    bridge_bind: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
+    out_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49100 },
+    listen_tcp: ?sys.SockAddrV4 = null,
+    laptop_timeouts: bool = false,
+};
+
+const SuperNode = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *std.process.Environ.Map,
+    cfg: Config,
+
+    local_listen_fd: sys.fd_t,
+    bridge_udp_fd: sys.fd_t,
+    peer_listen_fd: ?sys.fd_t = null,
+
+    // Active child Rust xt-node / ft-node process & its local TCP connection.
+    child_pid: ?sys.pid_t = null,
+    node_enabled: bool = true,
+    next_spawn_ms: u64 = 0,
+    child_fd: ?sys.fd_t = null,
+    child_buf: wire.StreamBuf = .{},
+    workers: WorkerPidMap = .{},
+
+    // Cluster peer links (outbound TCP or full-duplex UART) + inbound TCP peers.
+    peers: std.ArrayList(PeerLink) = .empty,
+    inbounds: std.ArrayList(InboundTcp) = .empty,
+
+    // Cached peripheral state served on embedded-style POLL_REQ from the child.
+    latest_imu_json: ?[]u8 = null,
+    pending_rf_cmd_json: ?[]u8 = null,
+    ft_cmd_queue: std.ArrayList([]u8) = .empty,
+
+    // Fault switchboard timers.
+    cut_all_until_ms: u64 = 0,
+    drop_pct: u8 = 0,
+    drop_until_ms: u64 = 0,
+    corrupt_out_crc_until_ms: u64 = 0,
+    rogue_out_until_ms: u64 = 0,
+    pending_disk_fault: DiskFault = .none,
+    frozen: ?FrozenWorker = null,
+    prng: std.Random.DefaultPrng,
+
+    // Scratch buffers reused across frames to avoid churn.
+    frame_scratch: std.ArrayList(u8) = .empty,
+    reply_scratch: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *SuperNode) void {
+        self.thawFrozen();
+        self.stopChildGraceful();
+
+        if (self.child_fd) |fd| sys.closeFd(fd);
+        self.child_buf.deinit(self.alloc);
+
+        for (self.peers.items) |*p| p.deinit(self.alloc);
+        self.peers.deinit(self.alloc);
+
+        for (self.inbounds.items) |*inb| {
+            sys.closeFd(inb.fd);
+            inb.buf.deinit(self.alloc);
+        }
+        self.inbounds.deinit(self.alloc);
+
+        if (self.latest_imu_json) |s| self.alloc.free(s);
+        if (self.pending_rf_cmd_json) |s| self.alloc.free(s);
+        for (self.ft_cmd_queue.items) |s| self.alloc.free(s);
+        self.ft_cmd_queue.deinit(self.alloc);
+
+        self.frame_scratch.deinit(self.alloc);
+        self.reply_scratch.deinit(self.alloc);
+
+        if (self.peer_listen_fd) |fd| sys.closeFd(fd);
+        sys.closeFd(self.bridge_udp_fd);
+        sys.closeFd(self.local_listen_fd);
+    }
+
+    fn tagPrefix(self: *const SuperNode) []const u8 {
+        return switch (self.cfg.kind) {
+            .xt => "xt",
+            .ft => "ft",
+        };
+    }
+
+    /// Sweep stale per-node iceoryx2 IPC tempdirs after the prior child has exited & been reaped.
+    fn cleanupNodeIpcDirs(self: *SuperNode) void {
+        var pfx_buf: [32]u8 = undefined;
+        const tag: []const u8 = switch (self.cfg.kind) {
+            .xt => "mxt-demo-",
+            .ft => "mft-demo-",
+        };
+        const pfx = std.fmt.bufPrint(&pfx_buf, "{s}{s}-", .{ tag, self.cfg.id }) catch return;
+        var tmp = std.Io.Dir.openDirAbsolute(self.io, "/tmp", .{ .iterate = true }) catch return;
+        defer tmp.close(self.io);
+        var it = tmp.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (std.mem.startsWith(u8, entry.name, pfx)) {
+                tmp.deleteTree(self.io, entry.name) catch {};
+            }
+        }
+    }
+
+    fn spawnChild(self: *SuperNode) !void {
+        if (self.child_pid != null) return;
+        self.cleanupNodeIpcDirs();
+
+        var super_addr_buf: [64]u8 = undefined;
+        const super_addr = try std.fmt.bufPrint(&super_addr_buf, "127.0.0.1:{d}", .{self.cfg.local_port});
+
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.alloc);
+
+        try argv.append(self.alloc, self.cfg.child_bin);
+        try argv.append(self.alloc, "--id");
+        try argv.append(self.alloc, self.cfg.id);
+        try argv.append(self.alloc, "--super-addr");
+        try argv.append(self.alloc, super_addr);
+
+        switch (self.cfg.kind) {
+            .xt => {
+                if (self.cfg.wasm_path) |w| {
+                    try argv.append(self.alloc, "--wasm");
+                    try argv.append(self.alloc, w);
+                }
+            },
+            .ft => {
+                if (self.cfg.data_dir) |d| {
+                    try argv.append(self.alloc, "--data-dir");
+                    try argv.append(self.alloc, d);
+                }
+            },
+        }
+
+        if (self.cfg.laptop_timeouts) {
+            try self.environ_map.put("MONSTERXT_LAPTOP_TIMEOUTS", "1");
+        }
+
+        const child = try std.process.spawn(self.io, .{
+            .argv = argv.items,
+            .environ_map = self.environ_map,
+            .stdin = .ignore,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        });
+        self.child_pid = child.id;
+        self.workers.clear();
+        if (child.id) |pid| {
+            self.workers.node_pid = pid;
+        }
+    }
+
+    /// Sudden power-pull simulation (SIGKILL child + all workers immediately, non-blocking).
+    fn killChildNow(self: *SuperNode, restart_ms: ?u64, now: u64) void {
+        self.thawFrozen();
+        self.workers.killAll(.KILL);
+        if (self.child_pid) |pid| {
+            sys.killPid(pid, .KILL);
+            _ = sys.reapNonBlock(pid);
+        }
+        self.workers.clear();
+        self.dropChildSocket();
+        if (restart_ms) |delay| {
+            self.node_enabled = true;
+            self.next_spawn_ms = now + delay;
+        } else {
+            self.node_enabled = false;
+        }
+    }
+
+    fn stopChildGraceful(self: *SuperNode) void {
+        if (self.child_pid) |pid| {
+            sys.killPid(pid, .TERM);
+            const deadline = sys.nowMs() + 1500;
+            while (sys.nowMs() < deadline) {
+                if (sys.reapNonBlock(pid)) {
+                    self.child_pid = null;
+                    return;
+                }
+                sys.sleepMs(20);
+            }
+            self.workers.killAll(.KILL);
+            sys.killPid(pid, .KILL);
+            _ = sys.reapNonBlock(pid);
+            self.child_pid = null;
+        }
+    }
+
+    fn dropChildSocket(self: *SuperNode) void {
+        if (self.child_fd) |fd| sys.closeFd(fd);
+        self.child_fd = null;
+        self.child_buf.clear();
+    }
+
+    /// Log an unexpected SuperLink error and restart the child cleanly so a node can
+    /// never sit wedged with a severed local socket.
+    fn abortChildLink(self: *SuperNode, reason: []const u8, now: u64) void {
+        self.dropChildSocket();
+        if (self.child_pid) |pid| {
+            // If the child already exited normally/intentionally, reap it quietly instead of logging a link error.
+            if (sys.reapNonBlock(pid)) {
+                self.child_pid = null;
+                self.frozen = null;
+                self.workers.clear();
+                if (self.node_enabled and self.next_spawn_ms <= now) {
+                    self.next_spawn_ms = now + 75;
+                }
+                return;
+            }
+            if (self.node_enabled) {
+                std.debug.print("[super-{s}-{s}] SuperLink dropped ({s}) — restarting node\n", .{
+                    self.tagPrefix(), self.cfg.id, reason,
+                });
+                self.killChildNow(100, now);
+            }
+        }
+    }
+
+    fn thawFrozen(self: *SuperNode) void {
+        if (self.frozen) |fr| {
+            sys.killPid(fr.pid, .CONT);
+            self.frozen = null;
+        }
+    }
+
+    fn isLinkBlocked(self: *SuperNode, peer_id: ?[]const u8, now: u64) bool {
+        if (now < self.cut_all_until_ms) return true;
+        if (peer_id) |pid| {
+            for (self.peers.items) |*p| {
+                if (std.mem.eql(u8, p.id, pid) and now < p.cut_until_ms) return true;
+            }
+        }
+        if (self.drop_pct > 0 and now < self.drop_until_ms) {
+            const roll = self.prng.random().uintLessThan(u8, 100);
+            if (roll < self.drop_pct) return true;
+        }
+        return false;
+    }
+
+    fn deliverToChild(self: *SuperNode, frame: []const u8) void {
+        const fd = self.child_fd orelse return;
+        self.child_buf.pushSuperFrame(self.alloc, wire.TAG_PEER_RECV, frame) catch return;
+        if (!self.child_buf.flushToFd(fd)) {
+            self.abortChildLink("peer_write_err", sys.nowMs());
+        }
+    }
+
+    fn sendToPeer(self: *SuperNode, to_id: []const u8, frame: []const u8, now: u64) void {
+        if (self.isLinkBlocked(to_id, now)) return;
+
+        for (self.peers.items) |*p| {
+            if (!std.mem.eql(u8, p.id, to_id)) continue;
+            switch (p.kind) {
+                .tcp => {
+                    if (p.fd == null) {
+                        self.tryStartPeerConnect(p, now);
+                    }
+                    // TCP peer wire frame carries [from_len: u8][from_id][cluster_frame]
+                    // so the receiving super-node can enforce symmetric per-peer cut_link.
+                    if (p.fd != null and p.buf.tx.items.len < wire.MAX_FRAME_BYTES) {
+                        self.reply_scratch.clearRetainingCapacity();
+                        self.reply_scratch.append(self.alloc, @intCast(self.cfg.id.len)) catch return;
+                        self.reply_scratch.appendSlice(self.alloc, self.cfg.id) catch return;
+                        self.reply_scratch.appendSlice(self.alloc, frame) catch return;
+                        p.buf.pushLenFrame(self.alloc, self.reply_scratch.items) catch return;
+                        if (!p.connecting) {
+                            if (!p.buf.flushToFd(p.fd.?)) p.close();
+                        }
+                    }
+                },
+                .uart => {
+                    if (p.fd) |fd| {
+                        if (p.buf.tx.items.len < wire.MAX_UART_FRAME_BYTES * 2) {
+                            p.buf.pushUartFrame(self.alloc, frame) catch return;
+                            _ = p.buf.flushToFd(fd);
+                        }
+                    }
+                },
+            }
+            return;
+        }
+    }
+
+    fn tryStartPeerConnect(self: *SuperNode, p: *PeerLink, now: u64) void {
+        _ = self;
+        if (p.fd != null or now < p.next_retry_ms) return;
+        p.next_retry_ms = now + 50;
+        switch (p.kind) {
+            .tcp => |addr| {
+                if (sys.tcpConnectNonBlock(addr)) |res| {
+                    p.fd = res.fd;
+                    p.connecting = !res.connected;
+                }
+            },
+            .uart => |u| {
+                p.fd = sys.uartOpen(u.path, u.baud) catch null;
+                p.connecting = false;
+            },
+        }
+    }
+
+    fn formatPathZ(path_buf: *[512]u8, base: []const u8, suffix: []const u8) ?[*:0]const u8 {
+        const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}{s}", .{ base, suffix }) catch return null;
+        path_buf[s.len] = 0;
+        return @ptrCast(path_buf.ptr);
+    }
+
+    fn unlinkZ(path_buf: *[512]u8, base: []const u8, suffix: []const u8) void {
+        const p = formatPathZ(path_buf, base, suffix) orelse return;
+        _ = c.unlink(p);
+    }
+
+    /// Execute any queued SQLite storage fault once the child Ft node is completely dead & reaped.
+    fn applyPendingDiskFault(self: *SuperNode) void {
+        const fault = self.pending_disk_fault;
+        if (fault == .none) return;
+        self.pending_disk_fault = .none;
+
+        const base = self.cfg.data_dir orelse return;
+        var path_buf: [512]u8 = undefined;
+
+        switch (fault) {
+            .none => {},
+            .wipe => {
+                const db_suffixes = [_][]const u8{
+                    "1a", "1a-wal", "1a-shm", "1a-journal",
+                    "1b", "1b-wal", "1b-shm", "1b-journal",
+                    "1c", "1c-wal", "1c-shm", "1c-journal",
+                    "2",  "2-wal",  "2-shm",  "2-journal",
+                    "2.incomplete",
+                };
+                for (db_suffixes) |sfx| {
+                    unlinkZ(&path_buf, base, sfx);
+                }
+                std.debug.print("[super-ft-{s}] SQLITE DISK GONE: wiped all DB files at {s}*\n", .{ self.cfg.id, base });
+            },
+            .damage => {
+                // Remove WAL/SHM so SQLite reads the corrupted main DB2 file directly on startup.
+                unlinkZ(&path_buf, base, "2-wal");
+                unlinkZ(&path_buf, base, "2-shm");
+                const db2 = formatPathZ(&path_buf, base, "2") orelse return;
+                const fd = c.open(db2, .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
+                if (fd < 0) return;
+                defer _ = c.close(fd);
+                var hdr: [64]u8 = undefined;
+                if (c.pread(fd, &hdr, hdr.len, 0) == hdr.len) {
+                    for (&hdr) |*b| b.* ^= 0xFF;
+                    _ = c.pwrite(fd, &hdr, hdr.len, 0);
+                }
+                std.debug.print("[super-ft-{s}] SQLITE DISK DAMAGE: corrupted DB2 header at {s}2\n", .{ self.cfg.id, base });
+            },
+        }
+    }
+
+    fn forwardOutSend(self: *SuperNode, payload: []const u8, now: u64) void {
+        const want_crc_bad = now < self.corrupt_out_crc_until_ms;
+        const want_rogue = now < self.rogue_out_until_ms;
+        if (!want_crc_bad and !want_rogue) {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        }
+        if (std.mem.indexOf(u8, payload, "\"type\":\"control\"") == null) {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        }
+
+        const Out = struct {
+            roll: f32 = 0,
+            pitch: f32 = 0,
+            yaw: f32 = 0,
+            throttle: f32 = 0.6,
+            mode: u32 = 0,
+            phase: u32 = 0,
+            abort_reason: u32 = 0,
+            mission_seq: u64 = 0,
+            crc32: u32 = 0,
+        };
+        const Ctrl = struct {
+            type: []const u8,
+            from: []const u8 = "",
+            run: []const u8 = "",
+            seq: i64 = 0,
+            latency_us: u64 = 0,
+            sample_count: u32 = 0,
+            output: ?Out = null,
+        };
+        const parsed = std.json.parseFromSlice(Ctrl, self.alloc, payload, .{ .ignore_unknown_fields = true }) catch {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        };
+        defer parsed.deinit();
+        const m = parsed.value;
+        var out = m.output orelse {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        };
+
+        if (want_rogue) {
+            // Rewrite to a rogue hard-left deflection with a VALID recomputed CRC32 so voter.zig catches disagreement.
+            out.roll = -1.0;
+            out.pitch = -0.8;
+            const cmd = voter_mod.ActuatorCmd{
+                .roll = out.roll,
+                .pitch = out.pitch,
+                .yaw = out.yaw,
+                .throttle = out.throttle,
+                .mode = out.mode,
+                .phase = out.phase,
+                .mission_seq = out.mission_seq,
+            };
+            out.crc32 = cmd.computeCrc32();
+        } else if (want_crc_bad) {
+            out.crc32 ^= 0x0000_0001;
+        }
+
+        var buf: [1024]u8 = undefined;
+        const mutated = std.fmt.bufPrint(
+            &buf,
+            "{{\"type\":\"control\",\"from\":\"{s}\",\"run\":\"{s}\",\"seq\":{d},\"latency_us\":{d},\"sample_count\":{d}," ++
+                "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"abort_reason\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
+            .{
+                m.from,
+                m.run,
+                m.seq,
+                m.latency_us,
+                m.sample_count,
+                out.roll,
+                out.pitch,
+                out.yaw,
+                out.throttle,
+                out.mode,
+                out.phase,
+                out.abort_reason,
+                out.mission_seq,
+                out.crc32,
+            },
+        ) catch {
+            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            return;
+        };
+        sys.udpSendTo(self.bridge_udp_fd, mutated, self.cfg.out_addr);
+    }
+
+    fn handleChildFrame(self: *SuperNode, raw: []const u8, now: u64) void {
+        if (raw.len == 0) return;
+        const tag = raw[0];
+        const payload = raw[1..];
+
+        switch (tag) {
+            wire.TAG_PEER_SEND => {
+                if (payload.len < 1) return;
+                const to_len: usize = payload[0];
+                if (payload.len < 1 + to_len) return;
+                const to_id = payload[1 .. 1 + to_len];
+                const cluster_frame = payload[1 + to_len ..];
+                self.sendToPeer(to_id, cluster_frame, now);
+            },
+            wire.TAG_POLL_REQ => {
+                self.handlePollReq();
+            },
+            wire.TAG_OUT_SEND => {
+                // Forward NodeToSim / FtToSim JSON over UDP to --out-addr (applying any active output fault).
+                self.forwardOutSend(payload, now);
+            },
+            wire.TAG_WORKER_PIDS => {
+                self.updateWorkerPids(payload);
+            },
+            else => {},
+        }
+    }
+
+    fn handlePollReq(self: *SuperNode) void {
+        const fd = self.child_fd orelse return;
+        self.reply_scratch.clearRetainingCapacity();
+
+        switch (self.cfg.kind) {
+            .xt => {
+                // Build PollXtReply JSON directly from cached IMU & one-shot RF command.
+                self.reply_scratch.appendSlice(self.alloc, "{\"imu\":") catch return;
+                if (self.latest_imu_json) |imu| {
+                    self.reply_scratch.appendSlice(self.alloc, imu) catch return;
+                } else {
+                    self.reply_scratch.appendSlice(self.alloc, "null") catch return;
+                }
+                self.reply_scratch.appendSlice(self.alloc, ",\"rf_cmd\":") catch return;
+                if (self.pending_rf_cmd_json) |cmd| {
+                    self.reply_scratch.appendSlice(self.alloc, cmd) catch return;
+                    self.alloc.free(cmd);
+                    self.pending_rf_cmd_json = null;
+                } else {
+                    self.reply_scratch.appendSlice(self.alloc, "null") catch return;
+                }
+                self.reply_scratch.append(self.alloc, '}') catch return;
+            },
+            .ft => {
+                // Drain queued Ground Control commands into PollFtReply JSON.
+                self.reply_scratch.appendSlice(self.alloc, "{\"cmds\":[") catch return;
+                for (self.ft_cmd_queue.items, 0..) |cmd, i| {
+                    if (i > 0) self.reply_scratch.append(self.alloc, ',') catch return;
+                    self.reply_scratch.appendSlice(self.alloc, cmd) catch return;
+                    self.alloc.free(cmd);
+                }
+                self.ft_cmd_queue.clearRetainingCapacity();
+                self.reply_scratch.appendSlice(self.alloc, "]}") catch return;
+            },
+        }
+
+        self.child_buf.pushSuperFrame(self.alloc, wire.TAG_POLL_RES, self.reply_scratch.items) catch return;
+        if (!self.child_buf.flushToFd(fd)) {
+            self.abortChildLink("poll_write_err", sys.nowMs());
+        }
+    }
+
+    fn updateWorkerPids(self: *SuperNode, json_bytes: []const u8) void {
+        const WorkersObj = struct {
+            procA: ?u32 = null,
+            procB: ?u32 = null,
+            procC: ?u32 = null,
+            apply: ?u32 = null,
+        };
+        const WirePids = struct {
+            node_pid: u32 = 0,
+            workers: WorkersObj = .{},
+        };
+        const parsed = std.json.parseFromSlice(WirePids, self.alloc, json_bytes, .{
+            .ignore_unknown_fields = true,
+        }) catch return;
+        defer parsed.deinit();
+
+        const p = parsed.value;
+        if (p.node_pid > 0) self.workers.node_pid = @intCast(p.node_pid);
+        self.workers.procA = @intCast(p.workers.procA orelse 0);
+        self.workers.procB = @intCast(p.workers.procB orelse 0);
+        self.workers.procC = @intCast(p.workers.procC orelse 0);
+        self.workers.apply = @intCast(p.workers.apply orelse 0);
+    }
+
+    fn handleBridgePacket(self: *SuperNode, raw: []const u8, now: u64) void {
+        const Envelope = struct {
+            type: []const u8,
+            peer: ?[]const u8 = null,
+            role: ?[]const u8 = null,
+            duration_ms: ?u64 = null,
+            restart_ms: ?u64 = null,
+            pct: ?u8 = null,
+        };
+        const parsed = std.json.parseFromSlice(Envelope, self.alloc, raw, .{
+            .ignore_unknown_fields = true,
+        }) catch return;
+        defer parsed.deinit();
+
+        const msg = parsed.value;
+        if (std.mem.eql(u8, msg.type, "imu")) {
+            const copy = self.alloc.dupe(u8, raw) catch return;
+            if (self.latest_imu_json) |old| self.alloc.free(old);
+            self.latest_imu_json = copy;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "command")) {
+            const copy = self.alloc.dupe(u8, raw) catch return;
+            if (self.pending_rf_cmd_json) |old| self.alloc.free(old);
+            self.pending_rf_cmd_json = copy;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "issue_maneuver") or
+            std.mem.eql(u8, msg.type, "record_black_box") or
+            std.mem.eql(u8, msg.type, "record_fault"))
+        {
+            if (self.ft_cmd_queue.items.len >= 64) {
+                self.alloc.free(self.ft_cmd_queue.orderedRemove(0));
+            }
+            const copy = self.alloc.dupe(u8, raw) catch return;
+            self.ft_cmd_queue.append(self.alloc, copy) catch {
+                self.alloc.free(copy);
+            };
+            return;
+        }
+
+        // --- Fault Switchboard Commands ---
+        if (std.mem.eql(u8, msg.type, "inject_bitflip")) {
+            const pid = self.workers.apply;
+            if (pid > 0) {
+                sys.killPid(pid, .USR1);
+            }
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "corrupt_proc")) {
+            const role = msg.role orelse "procA";
+            const pid = self.workers.pidForRole(role);
+            if (pid > 0) {
+                sys.killPid(pid, .USR1);
+            }
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "kill_worker")) {
+            const role = msg.role orelse "procB";
+            const pid = self.workers.pidForRole(role);
+            if (pid > 0) {
+                sys.killPid(pid, .KILL);
+            }
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "freeze_worker")) {
+            const role = msg.role orelse "procB";
+            const pid = self.workers.pidForRole(role);
+            const dur = msg.duration_ms orelse 1500;
+            if (pid > 0) {
+                self.thawFrozen();
+                sys.killPid(pid, .STOP);
+                self.frozen = .{ .pid = pid, .thaw_at_ms = now + dur };
+            }
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "kill_node")) {
+            self.killChildNow(msg.restart_ms, now);
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "start_node")) {
+            self.node_enabled = true;
+            self.next_spawn_ms = now;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "cut_net") or std.mem.eql(u8, msg.type, "cut_link")) {
+            const dur = msg.duration_ms orelse 4000;
+            const peer = msg.peer orelse "*";
+            if (std.mem.eql(u8, peer, "*")) {
+                self.cut_all_until_ms = now + dur;
+            } else {
+                for (self.peers.items) |*p| {
+                    if (std.mem.eql(u8, p.id, peer)) {
+                        p.cut_until_ms = now + dur;
+                    }
+                }
+            }
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "drop_rate")) {
+            const dur = msg.duration_ms orelse 4000;
+            self.drop_pct = @min(msg.pct orelse 30, 100);
+            self.drop_until_ms = now + dur;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "corrupt_out_crc")) {
+            const dur = msg.duration_ms orelse 4000;
+            self.corrupt_out_crc_until_ms = now + dur;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "rogue_out")) {
+            const dur = msg.duration_ms orelse 4000;
+            self.rogue_out_until_ms = now + dur;
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "wipe_sqlite")) {
+            self.pending_disk_fault = .wipe;
+            self.killChildNow(msg.restart_ms orelse 3000, now);
+            return;
+        }
+        if (std.mem.eql(u8, msg.type, "damage_sqlite")) {
+            self.pending_disk_fault = .damage;
+            self.killChildNow(msg.restart_ms orelse 3000, now);
+            return;
+        }
+    }
+
+    fn run(self: *SuperNode) !void {
+        // Open UART devices immediately if configured.
+        const start_ms = sys.nowMs();
+        for (self.peers.items) |*p| {
+            if (p.kind == .uart) {
+                self.tryStartPeerConnect(p, start_ms);
+            }
+        }
+
+        // Launch the supervised Rust node right away.
+        try self.spawnChild();
+
+        var udp_buf: [65536]u8 = undefined;
+        var pollfds: [32]posix.pollfd = undefined;
+
+        while (!sys.stop_requested.load(.acquire)) {
+            const now = sys.nowMs();
+
+            // 1. Check frozen worker thaw timer.
+            if (self.frozen) |fr| {
+                if (now >= fr.thaw_at_ms) {
+                    self.thawFrozen();
+                }
+            }
+
+            // 2. Reap exited child and restart if enabled.
+            if (self.child_pid) |pid| {
+                if (sys.reapNonBlock(pid)) {
+                    self.child_pid = null;
+                    self.frozen = null;
+                    self.workers.clear();
+                    self.dropChildSocket();
+                    if (self.node_enabled and self.next_spawn_ms <= now) {
+                        self.next_spawn_ms = now + 75;
+                    }
+                }
+            }
+            if (self.child_pid == null and self.node_enabled and now >= self.next_spawn_ms) {
+                self.applyPendingDiskFault();
+                self.spawnChild() catch |err| {
+                    std.debug.print("[super-{s}-{s}] spawn failed: {any}\n", .{
+                        self.tagPrefix(), self.cfg.id, err,
+                    });
+                    self.next_spawn_ms = now + 1000;
+                };
+            }
+
+            // 3. Maintain peer connections (UART retry / TCP connect).
+            for (self.peers.items) |*p| {
+                if (p.fd == null and (p.kind == .uart or p.buf.tx.items.len > 0)) {
+                    self.tryStartPeerConnect(p, now);
+                }
+            }
+
+            // 4. Build poll() table: local listener, bridge UDP, peer listener, child fd, peers, inbounds.
+            var nfds: usize = 0;
+            const addPoll = struct {
+                fn f(arr: *[32]posix.pollfd, count: *usize, fd: sys.fd_t, events: i16) void {
+                    if (count.* < arr.len) {
+                        arr[count.*] = .{ .fd = fd, .events = events, .revents = 0 };
+                        count.* += 1;
+                    }
+                }
+            }.f;
+
+            addPoll(&pollfds, &nfds, self.local_listen_fd, posix.POLL.IN);
+            addPoll(&pollfds, &nfds, self.bridge_udp_fd, posix.POLL.IN);
+            if (self.peer_listen_fd) |fd| addPoll(&pollfds, &nfds, fd, posix.POLL.IN);
+            if (self.child_fd) |fd| {
+                const ev: i16 = posix.POLL.IN | (if (self.child_buf.tx.items.len > 0) @as(i16, posix.POLL.OUT) else @as(i16, 0));
+                addPoll(&pollfds, &nfds, fd, ev);
+            }
+            for (self.peers.items) |*p| {
+                if (p.fd) |fd| {
+                    var ev: i16 = 0;
+                    if (p.kind == .uart) ev |= posix.POLL.IN;
+                    if (p.connecting or p.buf.tx.items.len > 0) ev |= posix.POLL.OUT;
+                    if (ev != 0) addPoll(&pollfds, &nfds, fd, ev);
+                }
+            }
+            for (self.inbounds.items) |*inb| {
+                addPoll(&pollfds, &nfds, inb.fd, posix.POLL.IN);
+            }
+
+            _ = posix.poll(pollfds[0..nfds], 10) catch 0;
+            const after = sys.nowMs();
+
+            // 5. Accept child local TCP connection.
+            while (sys.tcpAccept(self.local_listen_fd)) |new_fd| {
+                self.dropChildSocket();
+                self.child_fd = new_fd;
+            }
+
+            // 6. Accept incoming peer TCP connections.
+            if (self.peer_listen_fd) |lfd| {
+                while (sys.tcpAccept(lfd)) |new_fd| {
+                    if (self.inbounds.items.len >= 12) {
+                        sys.closeFd(new_fd);
+                    } else {
+                        self.inbounds.append(self.alloc, .{ .fd = new_fd }) catch {
+                            sys.closeFd(new_fd);
+                        };
+                    }
+                }
+            }
+
+            // 7. Drain bridge UDP commands (IMU, RF, Ft commands, Chaos commands).
+            while (sys.udpRecv(self.bridge_udp_fd, &udp_buf)) |pkt| {
+                self.handleBridgePacket(pkt, after);
+            }
+
+            // 8. Service child local TCP socket (SuperLink).
+            if (self.child_fd) |fd| {
+                if (!self.child_buf.flushToFd(fd)) {
+                    self.abortChildLink("write_err", after);
+                } else if (!self.child_buf.readFromFd(self.alloc, fd)) {
+                    self.abortChildLink("read_eof", after);
+                } else {
+                    while (true) {
+                        const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch |err| {
+                            self.abortChildLink(@errorName(err), after);
+                            break;
+                        };
+                        if (!got) break;
+                        self.handleChildFrame(self.frame_scratch.items, after);
+                    }
+                }
+            }
+
+            // 9. Service outbound TCP / full-duplex UART peer links.
+            for (self.peers.items) |*p| {
+                const fd = p.fd orelse continue;
+                if (p.connecting) {
+                    // Check poll revents for this fd.
+                    for (pollfds[0..nfds]) |pfd| {
+                        if (pfd.fd == fd and (pfd.revents & (posix.POLL.OUT | posix.POLL.ERR | posix.POLL.HUP)) != 0) {
+                            if (sys.tcpConnectOk(fd)) {
+                                p.connecting = false;
+                            } else {
+                                p.close();
+                            }
+                            break;
+                        }
+                    }
+                    if (p.fd == null or p.connecting) continue;
+                }
+
+                if (p.buf.tx.items.len > 0) {
+                    if (!p.buf.flushToFd(fd)) {
+                        p.close();
+                        continue;
+                    }
+                }
+
+                if (p.kind == .uart) {
+                    if (!p.buf.readFromFd(self.alloc, fd)) {
+                        p.close();
+                        continue;
+                    }
+                    while (true) {
+                        const got = p.buf.popUartFrame(self.alloc, &self.frame_scratch) catch false;
+                        if (!got) break;
+                        if (!self.isLinkBlocked(p.id, after)) {
+                            self.deliverToChild(self.frame_scratch.items);
+                        }
+                    }
+                }
+            }
+
+            // 10. Service inbound TCP peer links.
+            var idx: usize = 0;
+            while (idx < self.inbounds.items.len) {
+                var inb = &self.inbounds.items[idx];
+                if (!inb.buf.readFromFd(self.alloc, inb.fd)) {
+                    sys.closeFd(inb.fd);
+                    inb.buf.deinit(self.alloc);
+                    _ = self.inbounds.swapRemove(idx);
+                    continue;
+                }
+                var dead = false;
+                while (true) {
+                    const got = inb.buf.popLenFrame(self.alloc, &self.frame_scratch) catch {
+                        dead = true;
+                        break;
+                    };
+                    if (!got) break;
+                    // Strip [from_len: u8][from_id] prefix added by sender super-node.
+                    const raw = self.frame_scratch.items;
+                    if (raw.len >= 1) {
+                        const from_len: usize = raw[0];
+                        if (raw.len >= 1 + from_len) {
+                            const from_id = raw[1 .. 1 + from_len];
+                            const cluster_frame = raw[1 + from_len ..];
+                            if (!self.isLinkBlocked(from_id, after)) {
+                                self.deliverToChild(cluster_frame);
+                            }
+                        }
+                    }
+                }
+                if (dead) {
+                    sys.closeFd(inb.fd);
+                    inb.buf.deinit(self.alloc);
+                    _ = self.inbounds.swapRemove(idx);
+                    continue;
+                }
+                idx += 1;
+            }
+        }
+    }
+};
+
+fn parsePeerSpec(spec: []const u8) !PeerLink {
+    const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.InvalidPeerSpec;
+    const id = spec[0..eq];
+    const target = spec[eq + 1 ..];
+
+    if (std.mem.startsWith(u8, target, "tcp://")) {
+        const addr = try sys.SockAddrV4.parse(target["tcp://".len..]);
+        return .{ .id = id, .kind = .{ .tcp = addr } };
+    }
+    if (std.mem.startsWith(u8, target, "uart://")) {
+        const rest = target["uart://".len..];
+        const at = std.mem.lastIndexOfScalar(u8, rest, '@');
+        const path = if (at) |pos| rest[0..pos] else rest;
+        const baud: u32 = if (at) |pos| try std.fmt.parseInt(u32, rest[pos + 1 ..], 10) else 921600;
+        return .{ .id = id, .kind = .{ .uart = .{ .path = path, .baud = baud } } };
+    }
+    // Bare host:port defaults to TCP.
+    const addr = try sys.SockAddrV4.parse(target);
+    return .{ .id = id, .kind = .{ .tcp = addr } };
+}
+
+fn usage() noreturn {
+    std.debug.print(
+        \\Usage: super-node [options]
+        \\  --kind xt|ft                    Node cluster type (default xt)
+        \\  --id 1|2|3                      Node ID (default 1)
+        \\  --child-bin PATH                Path to xt-node or ft-node binary (required)
+        \\  --wasm PATH                     Path to step.wasm (for --kind xt)
+        \\  --data-dir PATH                 SQLite directory (for --kind ft)
+        \\  --local-port PORT               Localhost TCP port for child --super-addr
+        \\  --bridge-bind IP:PORT           UDP bind for IMU / RF / Chaos commands
+        \\  --out-addr IP:PORT              UDP target for pushed Xt/Ft node messages
+        \\  --listen-tcp IP:PORT            TCP listen address for peer super-nodes (optional)
+        \\  --peer ID=tcp://IP:PORT         Add TCP peer link (repeatable)
+        \\  --peer ID=uart:///dev/ttySC0@921600  Add UART peer link (repeatable)
+        \\  --laptop-timeouts               Set MONSTERXT_LAPTOP_TIMEOUTS=1 for child
+        \\
+    , .{});
+    std.process.exit(2);
+}
+
+pub fn main(init: std.process.Init) !void {
+    sys.installStopSignals();
+    const alloc = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    var cfg: Config = .{};
+    var peers: std.ArrayList(PeerLink) = .empty;
+    errdefer {
+        for (peers.items) |*p| p.deinit(alloc);
+        peers.deinit(alloc);
+    }
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const next = struct {
+            fn f(argv: []const []const u8, idx: *usize) []const u8 {
+                idx.* += 1;
+                if (idx.* >= argv.len) usage();
+                return argv[idx.*];
+            }
+        }.f;
+
+        if (std.mem.eql(u8, a, "--kind")) {
+            const v = next(args, &i);
+            if (std.mem.eql(u8, v, "xt")) cfg.kind = .xt else if (std.mem.eql(u8, v, "ft")) cfg.kind = .ft else usage();
+        } else if (std.mem.eql(u8, a, "--id")) {
+            cfg.id = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--child-bin")) {
+            cfg.child_bin = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--wasm")) {
+            cfg.wasm_path = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--data-dir")) {
+            cfg.data_dir = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--local-port")) {
+            cfg.local_port = try std.fmt.parseInt(u16, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--bridge-bind")) {
+            cfg.bridge_bind = try sys.SockAddrV4.parse(next(args, &i));
+        } else if (std.mem.eql(u8, a, "--out-addr")) {
+            cfg.out_addr = try sys.SockAddrV4.parse(next(args, &i));
+        } else if (std.mem.eql(u8, a, "--listen-tcp")) {
+            cfg.listen_tcp = try sys.SockAddrV4.parse(next(args, &i));
+        } else if (std.mem.eql(u8, a, "--peer")) {
+            try peers.append(alloc, try parsePeerSpec(next(args, &i)));
+        } else if (std.mem.eql(u8, a, "--laptop-timeouts")) {
+            cfg.laptop_timeouts = true;
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            usage();
+        } else {
+            std.debug.print("unknown flag: {s}\n", .{a});
+            usage();
+        }
+    }
+
+    if (cfg.child_bin.len == 0) {
+        std.debug.print("missing --child-bin\n", .{});
+        usage();
+    }
+
+    const local_listen = try sys.tcpListen(.{ .ip = .{ 127, 0, 0, 1 }, .port = cfg.local_port });
+    errdefer sys.closeFd(local_listen);
+
+    const bridge_udp = try sys.udpBind(cfg.bridge_bind);
+    errdefer sys.closeFd(bridge_udp);
+
+    const peer_listen = if (cfg.listen_tcp) |addr| try sys.tcpListen(addr) else null;
+
+    var node = SuperNode{
+        .alloc = alloc,
+        .io = init.io,
+        .environ_map = init.environ_map,
+        .cfg = cfg,
+        .local_listen_fd = local_listen,
+        .bridge_udp_fd = bridge_udp,
+        .peer_listen_fd = peer_listen,
+        .peers = peers,
+        .prng = std.Random.DefaultPrng.init(sys.nowMs() ^ (@as(u64, cfg.local_port) << 16)),
+    };
+    defer node.deinit();
+
+    try node.run();
+}

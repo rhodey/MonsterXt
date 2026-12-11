@@ -98,7 +98,7 @@ test('data replication ACK loss delays execution and retry executes each item on
   t.end()
 })
 
-test('restarted follower enters repair when receiving an established run append', (t) => {
+test('restarted follower enters repair when receiving a runActive append', (t) => {
   const f = engines()
   try {
     f.until(() => f.leader()?.engine.admitted.size === 3)
@@ -107,11 +107,11 @@ test('restarted follower enters repair when receiving an established run append'
     f.until(() => [...f.nodes.values()].every((node) => node.engine.appliedSeq === 2n))
     const peer = [...f.nodes.keys()].find((id) => id !== leader.proc.id)
     const old = f.history.find(
-      (item) => item.to === peer && item.message.type === 'append' && item.message.established
+      (item) => item.to === peer && item.message.type === 'append' && item.message.runActive
     )
     const fresh = f.restart(peer)
     f.input(peer, (engine) => engine.receive(old.from, old.message))
-    t.equal(fresh.engine.run, leader.engine.run, 'established append records the active run for repair')
+    t.equal(fresh.engine.run, leader.engine.run, 'runActive append records the active run for repair')
     t.ok(fresh.engine.repairNeeded, 'restarted follower enters repair instead of genesis')
     t.equal(fresh.engine.log.seq, -1n, 'restarted follower does not install genesis')
   } finally {
@@ -407,3 +407,34 @@ for (const phase of ['queued', 'copy']) {
     t.end()
   })
 }
+
+test('XT_MAX_COMMANDS and XT_MAX_REQUESTS reject excess leader and forwarded commands with SEND_ERROR', (t) => {
+  const prevCmds = process.env.XT_MAX_COMMANDS
+  const prevReqs = process.env.XT_MAX_REQUESTS
+  process.env.XT_MAX_COMMANDS = '2'
+  process.env.XT_MAX_REQUESTS = '2'
+  let f
+  try {
+    f = engines()
+    f.until(() => f.leader()?.engine.admitted.size === 3)
+    const leader = f.leader()
+    const follower = [...f.nodes.values()].find((n) => n !== leader)
+    f.drop = (item) => item.message.type === 'append' || item.message.type === 'fwd_cmd'
+    f.submit(leader.proc.id, [1])
+    f.submit(leader.proc.id, [2])
+    f.submit(leader.proc.id, [3])
+    f.submit(leader.proc.id, [4])
+    t.ok(leader.results.some((m) => m.type === 'err' && m.code === Err.SEND_ERROR),
+      'leader rejects commands beyond XT_MAX_COMMANDS with SEND_ERROR')
+    f.submit(follower.proc.id, [1])
+    f.submit(follower.proc.id, [2])
+    f.submit(follower.proc.id, [3])
+    t.ok(follower.results.some((m) => m.type === 'err' && m.code === Err.SEND_ERROR),
+      'follower rejects forwarded commands beyond XT_MAX_REQUESTS with SEND_ERROR')
+  } finally {
+    if (prevCmds === undefined) { delete process.env.XT_MAX_COMMANDS } else { process.env.XT_MAX_COMMANDS = prevCmds }
+    if (prevReqs === undefined) { delete process.env.XT_MAX_REQUESTS } else { process.env.XT_MAX_REQUESTS = prevReqs }
+    f?.close()
+  }
+  t.end()
+})

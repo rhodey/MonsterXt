@@ -11,6 +11,8 @@ export interface GateOptions {
   applyTimeout?: number
   /** Maximum buffered samples at the leader; defaults to 1,024. Set both to 0 to disable. */
   maxSamples?: number
+  /** Maximum total buffered sample payload bytes at the leader; defaults to 16 MiB. */
+  maxSampleBytes?: number
   /** Steady-state follower clock sync interval in milliseconds; defaults to 500. Set both to 0 to disable. */
   clockSyncInterval?: number
 
@@ -40,6 +42,8 @@ export interface SyncEvent {
   quorum: boolean
   agree: string[]
   disagree: string[]
+  /** Verified command output Buffers when quorum agrees with this node; null otherwise. */
+  values: Buffer[] | null
 }
 
 export interface GateEvents extends DiagnosticEvents {
@@ -67,6 +71,7 @@ export class Gate extends EventEmitter<GateEvents> {
   /** Null until startup resolves the inherited timeout, unless explicitly configured. */
   applyTimeout: number | null
   maxSamples: number
+  maxSampleBytes: number
   clockSyncInterval: number
   tickCount: bigint
   timems: number

@@ -37,10 +37,11 @@ class RepairEngine extends MonsterEngine {
     this.term = this.log.elec.term
     this.votedFor = this.log.elec.votedFor
     this.appliedSeq = this.commitSeq = seq
+    this.commitTerm = this.log.termAt(seq) ?? 0n
     this.pendingApply = this.pendingCommand = null
     this.repairState = Err.REPAIR_NONE
     this.ready = true
-    this.established = true
+    this.runActive = true
   }
 
   stop() {
@@ -62,10 +63,11 @@ class RepairEngine extends MonsterEngine {
   }
 
   pumpLeader() {
-    if (this.state !== LEADER || this.fatalError || !this.ready || this.repairNeeded) return
+    if (this.stopped || this.state !== LEADER || this.fatalError || !this.ready || this.repairNeeded) return
     const repair = this.repair
     if (
       repair &&
+      this.repairState === Err.REPAIR_NONE &&
       repair.phase !== PHASE_COPY &&
       !this.leaderCommand &&
       !this.pendingCommand &&
@@ -73,6 +75,7 @@ class RepairEngine extends MonsterEngine {
     ) {
       if (
         repair.phase === PHASE_QUEUED &&
+        this.commitTerm === this.term &&
         this.appliedSeq === this.commitSeq &&
         this.seq === this.commitSeq
       ) {
@@ -101,6 +104,12 @@ class RepairEngine extends MonsterEngine {
       return false
     }
     util.validate(utilr.repairBeginSchema, entry, 'repair marker', Err.MONSTER_CORRUPT)
+    if (seq === 0n) {
+      throw failure('repair boundary precedes run', Err.MONSTER_CORRUPT)
+    }
+    if (this.pendingCommand !== null) {
+      throw failure('repair boundary while a CMD is pending', Err.MONSTER_CORRUPT)
+    }
     this.advanceApplied(seq, hash)
     this.repairReport = {
       seq,
@@ -114,7 +123,9 @@ class RepairEngine extends MonsterEngine {
         repair.target !== entry.target ||
         repair.repairNonce !== entry.repairNonce
       ) {
-        throw failure('repair marker has no active request', Err.MONSTER_ILLEGAL)
+        // Committed repair_begin inherited from a previous leader's term: treat as a no-op.
+        this.executor.enqueue(() => this.applyNextReady())
+        return true
       }
       this.captureDb1 = { run: this.run, seq }
       const cid = this.random.cid()
@@ -166,12 +177,15 @@ class RepairEngine extends MonsterEngine {
     util.validate(util.schemas.hash, reply.ramHash, 'repair RAM hash')
     util.validate(util.schemas.hash, reply.moduleHash, 'repair module hash')
     if (
-      reply.run !== this.run ||
-      reply.seq !== repair.seq ||
+      typeof reply.run !== 'string' ||
+      typeof reply.seq !== 'bigint' ||
       !Number.isSafeInteger(reply.size) ||
       reply.size < 0
     ) {
-      throw failure('repair RAM pin result is illegal', Err.MONSTER_ILLEGAL)
+      throw failure('repair RAM pin result is illegal', Err.RPC_ILLEGAL)
+    }
+    if (reply.run !== this.run || reply.seq !== repair.seq) {
+      throw failure('repair RAM pin result differs', Err.MONSTER_ILLEGAL)
     }
     repair.image = {
       checkpointDigest: digestCheckpoint(this.run, repair.seq, reply.moduleHash, reply.ramHash),
@@ -201,7 +215,7 @@ class RepairEngine extends MonsterEngine {
   }
 
   admitRepair(from, msg) {
-    if (this.state !== LEADER || !this.ready || !this.established)
+    if (this.state !== LEADER || !this.ready || !this.runActive)
       throw failure('repair donor is unavailable', Err.NOT_LEADER)
     if (this.repairRetired.get(from)?.has(msg.repairNonce)) throw failure('repair startup is retired')
     if (this.repair) {

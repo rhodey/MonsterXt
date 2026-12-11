@@ -19,6 +19,7 @@ fn checkpoint() -> Result<ProtocolStore> {
     .encode()?;
     store.log.append(
         &monsterxt::log::LogEntry {
+            term: 1,
             entry: entry.clone(),
         },
         None,
@@ -123,7 +124,7 @@ fn invalid_images_never_replace_the_live_connection() -> Result<()> {
 }
 #[test]
 fn install_rejects_nonmarker_or_pending_command_or_wrong_head() -> Result<()> {
-    for scenario in 0..3 {
+    for scenario in 0..4 {
         let mut donor = checkpoint()?;
         match scenario {
             0 => {
@@ -141,10 +142,20 @@ fn install_rejects_nonmarker_or_pending_command_or_wrong_head() -> Result<()> {
                     .db()?
                     .execute("UPDATE monsterft_meta SET pending_cmd_seq=1", [])?;
             }
+            2 => {
+                donor.db()?.execute(
+                    "UPDATE monsterft_meta SET repair_state=?",
+                    [Code::RepairOutside.number()],
+                )?;
+            }
             _ => {
-                donor
-                    .log
-                    .append(&monsterxt::log::LogEntry { entry: vec![] }, None)?;
+                donor.log.append(
+                    &monsterxt::log::LogEntry {
+                        term: 1,
+                        entry: vec![],
+                    },
+                    None,
+                )?;
             }
         }
         let image = donor.log.image()?;
@@ -177,6 +188,11 @@ fn metadata_classifies_corruption_instead_of_runtime_failure() -> Result<()> {
     )?;
     assert_eq!(
         read_meta(store.db()?).unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
+    let empty = rusqlite::Connection::open_in_memory()?;
+    assert_eq!(
+        read_meta(&empty).unwrap_err().code,
         Some(Code::MonsterCorrupt)
     );
     Ok(())

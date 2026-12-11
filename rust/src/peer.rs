@@ -61,7 +61,9 @@ pub fn encode_gate_peer(envelope: &GateEnvelope) -> Result<Bytes> {
         run: parse_nonce64(&envelope.run)?,
         body: Some(body),
     };
-    let mut buf = BytesMut::with_capacity(1 + message.encoded_len());
+    let len = 1 + message.encoded_len();
+    check_len(len)?;
+    let mut buf = BytesMut::with_capacity(len);
     buf.put_u8(GATE_PEER_PREFIX);
     message
         .encode(&mut buf)
@@ -73,6 +75,7 @@ pub fn decode_gate_peer(payload: &[u8]) -> Result<GateEnvelope> {
     if !is_gate_peer(payload) {
         return Err(illegal("gate peer prefix"));
     }
+    check_len(payload.len())?;
     let peer = proto::GatePeer::decode(&payload[1..])
         .map_err(|e| Error::new(Code::FrameCorrupt, format!("gate peer message decode {e}")))?;
     if peer.to.is_empty() || peer.from.is_empty() {
@@ -195,7 +198,16 @@ fn body(rpc: Rpc) -> Result<Body> {
             term: Some(term),
             seq: Some(seq),
         }),
-        Rpc::VoteRequest { term, .. } => Body::VoteRequest(proto::VoteRequest { term: Some(term) }),
+        Rpc::VoteRequest {
+            term,
+            term_p,
+            seq_p,
+            ..
+        } => Body::VoteRequest(proto::VoteRequest {
+            term: Some(term),
+            term_p: Some(term_p),
+            seq_p: Some(seq_p),
+        }),
         Rpc::Vote {
             term, vote_granted, ..
         } => Body::Vote(proto::Vote {
@@ -205,23 +217,28 @@ fn body(rpc: Rpc) -> Result<Body> {
         Rpc::Append {
             term,
             seq_p,
+            term_p,
             commit_seq,
             repair_required,
-            established,
+            run_active,
             data,
             repl_cancelled,
             ..
         } => Body::Append(proto::Append {
             term: Some(term),
             seq_p: Some(seq_p),
+            term_p: Some(term_p),
             commit_seq: Some(commit_seq),
             repair_required: Some(repair_required),
-            established: Some(established),
+            run_active: Some(run_active),
             repl_cancelled,
             data: data
                 .unwrap_or_default()
                 .into_iter()
-                .map(|record| record.entry.into())
+                .map(|record| proto::AppendEntry {
+                    term: Some(record.term),
+                    entry: record.entry.into(),
+                })
                 .collect(),
         }),
         Rpc::Ack { term, fields, .. } => ack_body(term, fields)?,
@@ -304,6 +321,9 @@ fn body(rpc: Rpc) -> Result<Body> {
 
 /// Each Proc independently encodes the exact bytes gated for transport.
 pub fn encode(to: &str, message: RpcEnvelope) -> Result<Vec<u8>> {
+    if to.is_empty() || message.from.is_empty() {
+        return Err(illegal("member name"));
+    }
     let cid = message.rpc.cid();
     if cid == Some(0) {
         return Err(illegal("cid"));
@@ -334,7 +354,8 @@ pub(crate) fn destination(payload: &[u8]) -> Result<Option<&str>> {
 
 fn check_len(len: usize) -> Result<()> {
     wire::validate_widths()?;
-    if len == 0 || len > wire::MAX_FRAME_BYTES - wire::frame_bytes() {
+    let max_frame = wire::max_frame_bytes()?;
+    if len == 0 || len > max_frame - wire::frame_bytes() {
         return Err(Error::new(
             Code::FrameCorrupt,
             "peer payload length is illegal",
@@ -510,22 +531,30 @@ fn into_rpc(cid: Option<u64>, body: Body) -> Result<Rpc> {
             cid: req_cid(cid)?,
             term: req_term(v.term)?,
             seq_p: required(v.seq_p, "seqP")?,
+            term_p: required(v.term_p, "termP")?,
             commit_seq: required(v.commit_seq, "commitSeq")?,
             repair_required: required(v.repair_required, "repairRequired")?,
-            established: required(v.established, "established")?,
+            run_active: required(v.run_active, "runActive")?,
             repl_cancelled: v.repl_cancelled,
-            data: (!v.data.is_empty()).then(|| {
-                v.data
-                    .into_iter()
-                    .map(|entry| LogEntry {
-                        entry: entry.to_vec(),
-                    })
-                    .collect()
-            }),
+            data: (!v.data.is_empty())
+                .then(|| {
+                    v.data
+                        .into_iter()
+                        .map(|item| {
+                            Ok(LogEntry {
+                                term: required(item.term, "term")?,
+                                entry: item.entry.to_vec(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?,
         },
         Body::VoteRequest(v) => Rpc::VoteRequest {
             cid: req_cid(cid)?,
             term: req_term(v.term)?,
+            term_p: required(v.term_p, "termP")?,
+            seq_p: required(v.seq_p, "seqP")?,
         },
         Body::Vote(v) => Rpc::Vote {
             cid: req_cid(cid)?,

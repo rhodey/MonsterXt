@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
+    pub term: i64,
     #[serde(
         serialize_with = "serde_bytes::serialize",
         deserialize_with = "crate::binary::vec"
@@ -17,6 +18,7 @@ pub struct LogEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogRow {
     pub seq: i64,
+    pub term: i64,
     #[serde(
         serialize_with = "serde_bytes::serialize",
         deserialize_with = "crate::binary::vec"
@@ -32,9 +34,11 @@ pub struct Election {
 
 pub struct SqliteLog {
     pub seq: i64,
+    pub term: i64,
     pub head: Option<Vec<u8>>,
     pub begin: i64,
     pub election: Election,
+    prev_term: i64,
     iter_step: usize,
     connection: Option<Connection>,
 }
@@ -60,12 +64,14 @@ pub(crate) fn validate_election(election: &Election, code: Code) -> Result<()> {
 pub(crate) fn stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogRow> {
     Ok(LogRow {
         seq: row.get(0)?,
-        entry: row.get(1)?,
+        term: row.get(1)?,
+        entry: row.get(2)?,
     })
 }
 
 pub(crate) fn validate_row(row: &LogRow, expected: Option<i64>) -> Result<()> {
     valid_nonnegative(row.seq, "stored log seq", Code::LogCorrupt)?;
+    valid_nonnegative(row.term, "stored log term", Code::LogCorrupt)?;
     if let Some(expected) = expected
         && row.seq != expected
     {
@@ -98,12 +104,14 @@ impl SqliteLog {
         }
         Ok(Self {
             seq: -1,
+            term: -1,
             head: None,
             begin: -1,
             election: Election {
                 term: 0,
                 voted_for: None,
             },
+            prev_term: -1,
             iter_step,
             connection: None,
         })
@@ -127,9 +135,10 @@ impl SqliteLog {
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
         let schema = crate::storage::schema(&db)?;
         if schema.is_empty() {
+            db.execute_batch("PRAGMA auto_vacuum = FULL")?;
             db.execute_batch(
                 "BEGIN IMMEDIATE;
-                CREATE TABLE raft_log (seq INTEGER PRIMARY KEY, entry BLOB NOT NULL) STRICT;
+                CREATE TABLE raft_log (seq INTEGER PRIMARY KEY, term INTEGER NOT NULL, entry BLOB NOT NULL) STRICT;
                 CREATE TABLE raft_election (
                     id INTEGER PRIMARY KEY CHECK(id=1), current_term INTEGER NOT NULL,
                     voted_for TEXT CHECK(voted_for IS NULL OR voted_for <> '')
@@ -164,6 +173,15 @@ impl SqliteLog {
         let mut db = Connection::open_in_memory()?;
         db.deserialize_read_exact(rusqlite::MAIN_DB, image, image.len(), false)?;
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
+        let schema = crate::storage::schema(&db)?;
+        for name in ["raft_log", "raft_election"] {
+            if !schema.iter().any(|(n, t)| n == name && t == "table") {
+                return Err(Error::new(
+                    Code::LogCorrupt,
+                    format!("{name} table is missing"),
+                ));
+            }
+        }
         self.connection = Some(db);
         if let Err(error) = self.read_head() {
             self.connection.take();
@@ -183,7 +201,7 @@ impl SqliteLog {
     pub fn read_head(&mut self) -> Result<()> {
         let db = self.db()?;
         let head = db
-            .prepare_cached("SELECT seq,entry FROM raft_log ORDER BY seq DESC LIMIT 1")?
+            .prepare_cached("SELECT seq,term,entry FROM raft_log ORDER BY seq DESC LIMIT 1")?
             .query_row([], stored_row)
             .optional()
             .map_err(|e| row_error(e, Code::LogCorrupt, "stored log head"))?;
@@ -211,39 +229,75 @@ impl SqliteLog {
             valid_nonnegative(begin, "stored log begin", Code::LogCorrupt)?;
         }
         self.seq = head.as_ref().map_or(-1, |row| row.seq);
+        self.term = head.as_ref().map_or(-1, |row| row.term);
+        self.prev_term = -1;
         self.head = head.map(|row| row.entry);
         self.begin = begin.unwrap_or(-1);
         self.election = election;
         Ok(())
     }
 
+    pub fn term_at(&self, seq: i64) -> Result<Option<i64>> {
+        self.db()?;
+        if seq < 0 || seq > self.seq || seq < self.begin {
+            return Ok(None);
+        }
+        if seq == self.seq {
+            return Ok(Some(self.term));
+        }
+        if self.prev_term >= 0 && seq == self.seq - 1 {
+            return Ok(Some(self.prev_term));
+        }
+        let term = self
+            .db()?
+            .prepare_cached("SELECT term FROM raft_log WHERE seq=?")?
+            .query_row([seq], |r| r.get::<_, i64>(0))
+            .optional()
+            .map_err(|e| row_error(e, Code::LogCorrupt, "stored log term"))?;
+        if let Some(term) = term {
+            valid_nonnegative(term, "stored log term", Code::LogCorrupt)?;
+        }
+        Ok(term)
+    }
+
     pub fn sizes(&self, from: i64, limit: usize) -> Result<Vec<usize>> {
-        valid_nonnegative(from, "seq", Code::ArgumentIllegal)?;
+        valid_nonnegative(from, "seq", Code::RaftIllegal)?;
         if limit == 0 || limit > i64::MAX as usize {
-            return Err(Error::new(Code::ArgumentIllegal, "limit must be int > 0"));
+            return Err(Error::new(Code::RaftIllegal, "limit must be int > 0"));
         }
         let mut statement = self.db()?.prepare_cached(
-            "SELECT length(entry) FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
+            "SELECT seq,length(entry) FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
         )?;
         let rows = statement.query_map(params![from, self.seq, limit as i64], |r| {
-            r.get::<_, i64>(0)
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.map(|row| {
-            let size = row?;
-            usize::try_from(size)
-                .map_err(|_| Error::new(Code::LogCorrupt, "stored log size is illegal"))
-        })
-        .collect()
+        rows.enumerate()
+            .map(|(offset, row)| {
+                let (seq, size) =
+                    row.map_err(|e| row_error(e, Code::LogCorrupt, "stored log size"))?;
+                let expected = from
+                    .checked_add(offset as i64)
+                    .ok_or_else(|| Error::new(Code::LogCorrupt, "stored log sequence overflow"))?;
+                if seq != expected {
+                    return Err(Error::new(
+                        Code::LogCorrupt,
+                        format!("seq {seq} !== {expected}"),
+                    ));
+                }
+                usize::try_from(size)
+                    .map_err(|_| Error::new(Code::LogCorrupt, "stored log size is illegal"))
+            })
+            .collect()
     }
 
     /// A bounded range, retaining the JS iterator's gap checks and trailing-range behavior.
     pub fn range(&self, from: i64, through: i64, limit: usize) -> Result<Vec<LogRow>> {
-        valid_nonnegative(from, "seq", Code::ArgumentIllegal)?;
+        valid_nonnegative(from, "seq", Code::RaftIllegal)?;
         if limit == 0 || limit > i64::MAX as usize {
-            return Err(Error::new(Code::ArgumentIllegal, "limit must be int > 0"));
+            return Err(Error::new(Code::RaftIllegal, "limit must be int > 0"));
         }
         let mut statement = self.db()?.prepare_cached(
-            "SELECT seq,entry FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
+            "SELECT seq,term,entry FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
         )?;
         let rows = statement.query_map(params![from, through, limit as i64], stored_row)?;
         let mut result = Vec::new();
@@ -260,7 +314,7 @@ impl SqliteLog {
 
     pub fn iter(&self, from: i64) -> Result<LogIter<'_>> {
         self.db()?;
-        valid_nonnegative(from, "seq", Code::ArgumentIllegal)?;
+        valid_nonnegative(from, "seq", Code::RaftIllegal)?;
         Ok(LogIter {
             log: self,
             next: Some(from),
@@ -271,7 +325,7 @@ impl SqliteLog {
 
     pub fn election(&mut self, term: i64, voted_for: Option<String>) -> Result<()> {
         let election = Election { term, voted_for };
-        validate_election(&election, Code::ArgumentIllegal)?;
+        validate_election(&election, Code::RaftIllegal)?;
         self.db()?.prepare_cached("INSERT INTO raft_election(id,current_term,voted_for) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET current_term=excluded.current_term,voted_for=excluded.voted_for")?
             .execute(params![election.term, election.voted_for])?;
         self.election = election;
@@ -280,7 +334,7 @@ impl SqliteLog {
 
     pub fn trim(&mut self, seq: i64) -> Result<()> {
         if seq < -1 {
-            return Err(Error::new(Code::ArgumentIllegal, "seq must be >= -1"));
+            return Err(Error::new(Code::RaftIllegal, "seq must be >= -1"));
         }
         self.db()?;
         if self.seq <= seq {
@@ -294,21 +348,24 @@ impl SqliteLog {
 
     pub fn append(&mut self, data: &LogEntry, seq: Option<i64>) -> Result<i64> {
         self.db()?;
+        valid_nonnegative(data.term, "term", Code::RaftIllegal)?;
         let next = self
             .seq
             .checked_add(1)
-            .ok_or_else(|| Error::new(Code::ArgumentIllegal, "log sequence overflow"))?;
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "log sequence overflow"))?;
         let seq = seq.unwrap_or(next);
         if next != seq {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::RaftIllegal,
                 format!("next {next} !== {seq}"),
             ));
         }
         self.db()?
-            .prepare_cached("INSERT INTO raft_log(seq,entry) VALUES(?,?)")?
-            .execute(params![seq, data.entry])?;
+            .prepare_cached("INSERT INTO raft_log(seq,term,entry) VALUES(?,?,?)")?
+            .execute(params![seq, data.term, data.entry])?;
+        self.prev_term = if self.seq >= 0 { self.term } else { -1 };
         self.seq = seq;
+        self.term = data.term;
         self.head = Some(data.entry.clone());
         if self.begin < 0 {
             self.begin = seq;
@@ -320,26 +377,29 @@ impl SqliteLog {
         let db = self.db()?;
         if data.is_empty() {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::RaftIllegal,
                 "data must be array with length > 0",
             ));
+        }
+        for entry in data {
+            valid_nonnegative(entry.term, "term", Code::RaftIllegal)?;
         }
         let next = self
             .seq
             .checked_add(1)
-            .ok_or_else(|| Error::new(Code::ArgumentIllegal, "log sequence overflow"))?;
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "log sequence overflow"))?;
         let seq = seq.unwrap_or(next);
         if seq != next {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::RaftIllegal,
                 format!("next {next} !== {seq}"),
             ));
         }
         let count = i64::try_from(data.len() - 1)
-            .map_err(|_| Error::new(Code::ArgumentIllegal, "log batch too large"))?;
+            .map_err(|_| Error::new(Code::RaftIllegal, "log batch too large"))?;
         let end = seq
             .checked_add(count)
-            .ok_or_else(|| Error::new(Code::ArgumentIllegal, "log sequence overflow"))?;
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "log sequence overflow"))?;
         if db.is_autocommit() {
             return Err(Error::new(
                 Code::RaftIllegal,
@@ -347,13 +407,22 @@ impl SqliteLog {
             ));
         }
         {
-            let mut statement = db.prepare_cached("INSERT INTO raft_log(seq,entry) VALUES(?,?)")?;
+            let mut statement =
+                db.prepare_cached("INSERT INTO raft_log(seq,term,entry) VALUES(?,?,?)")?;
             for (offset, entry) in data.iter().enumerate() {
-                statement.execute(params![seq + offset as i64, entry.entry])?;
+                statement.execute(params![seq + offset as i64, entry.term, entry.entry])?;
             }
         }
         let last = data.last().expect("nonempty checked above");
+        self.prev_term = if data.len() >= 2 {
+            data[data.len() - 2].term
+        } else if self.seq >= 0 {
+            self.term
+        } else {
+            -1
+        };
         self.seq = end;
+        self.term = last.term;
         self.head = Some(last.entry.clone());
         if self.begin < 0 {
             self.begin = seq;
@@ -363,6 +432,8 @@ impl SqliteLog {
 
     fn clear_head(&mut self) {
         self.seq = -1;
+        self.term = -1;
+        self.prev_term = -1;
         self.head = None;
         self.begin = -1;
         self.election = Election {
@@ -375,8 +446,16 @@ impl SqliteLog {
         let Some(connection) = self.connection.take() else {
             return Ok(());
         };
-        self.clear_head();
-        connection.close().map_err(|(_, error)| error.into())
+        match connection.close() {
+            Ok(()) => {
+                self.clear_head();
+                Ok(())
+            }
+            Err((connection, error)) => {
+                self.connection = Some(connection);
+                Err(error.into())
+            }
+        }
     }
 }
 

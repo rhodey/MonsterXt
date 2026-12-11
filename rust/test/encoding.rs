@@ -216,14 +216,30 @@ fn peer_envelope_has_one_run_field_and_validates_nonce_and_append_shape() -> Res
         cid: 1,
         term: 0,
         seq_p: 0,
+        term_p: 0,
         commit_seq: 0,
         repair_required: false,
-        established: false,
+        run_active: false,
         data: None,
         repl_cancelled: None,
     };
     assert_eq!(
         malformed.validate().unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+    let max_seq_p = Rpc::Append {
+        cid: 1,
+        term: 0,
+        seq_p: i64::MAX,
+        term_p: 0,
+        commit_seq: 0,
+        repair_required: false,
+        run_active: false,
+        data: None,
+        repl_cancelled: Some(false),
+    };
+    assert_eq!(
+        max_seq_p.validate().unwrap_err().code,
         Some(Code::RpcIllegal)
     );
     Ok(())

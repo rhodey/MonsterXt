@@ -19,9 +19,9 @@ const MAX_INT = 9_223_372_036_854_775_807n
 const MAX_UINT64 = 18_446_744_073_709_551_615n
 
 // Maximum log entries per replication page.
-const DEFAULT_RPC_MAX = 1024
-// Payload bytes per page (64 MiB); one oversized entry is allowed.
-const DEFAULT_RPC_MAX_BYTES = 67_108_864
+const DEFAULT_RPL_MAX = 1024
+// Payload bytes per page (32 MiB); one oversized entry is allowed.
+const DEFAULT_RPL_MAX_BYTES = 32 * 1024 * 1024
 
 const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
 const isRun = (run) => typeof run === 'string' && /^[0-9a-f]{16}$/.test(run) && run !== '0000000000000000'
@@ -43,7 +43,7 @@ const schemas = {
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
-  tickCount: z.bigint().min(0n),
+  tickCount: z.bigint().min(0n).max(MAX_INT),
   timems: z.number().int().min(0),
   buffer: z.custom(Buffer.isBuffer),
   bytes: z.custom((value) => value instanceof Uint8Array),
@@ -54,7 +54,7 @@ const schemas = {
   rpc: z.custom(isRpc),
 }
 
-const logRecordSchema = z.looseObject({ entry: schemas.bytes })
+const logRecordSchema = z.looseObject({ term: schemas.term, entry: schemas.bytes })
 const logSchemas = {
   record: logRecordSchema,
   row: logRecordSchema.extend({ seq: schemas.nonnegativeSeq }),
@@ -68,8 +68,9 @@ const raftSchemas = {
   ack_err,
   voteRequest: z.looseObject({
     type: z.literal('vote_request'), term: schemas.term,
+    termP: schemas.seq, seqP: schemas.seq,
     cid: schemas.rpcCid,
-  }),
+  }).refine((msg) => (msg.seqP === -1n) === (msg.termP === -1n), { path: ['seqP'] }),
   vote: z.looseObject({
     type: z.literal('vote'), term: schemas.term, voteGranted: z.boolean(),
     cid: schemas.rpcCid,
@@ -82,16 +83,21 @@ const raftSchemas = {
     cid: schemas.rpcCid,
     term: schemas.term,
     seqP: schemas.seq,
+    termP: schemas.seq,
     commitSeq: schemas.seq,
     run: schemas.run,
     repairRequired: z.boolean(),
-    established: z.boolean(),
+    runActive: z.boolean(),
     data: z
-      .array(z.looseObject({ entry: schemas.buffer }))
+      .array(z.looseObject({ term: schemas.term, entry: schemas.buffer }))
       .min(1)
       .optional(),
-    replCancelled: z.boolean().optional()
-  })
+    replCancelled: z.boolean().optional(),
+  }).refine((msg) => msg.data === undefined
+    ? msg.replCancelled !== undefined : msg.replCancelled === undefined,
+  { path: ['replCancelled'] }).refine((msg) => msg.seqP < MAX_INT &&
+    (msg.data === undefined || msg.seqP + BigInt(msg.data.length) <= MAX_INT),
+  { path: ['seqP'] }),
 }
 const peerSchema = z.looseObject({
   from: schemas.id,
@@ -101,8 +107,11 @@ const peerSchema = z.looseObject({
 
 function normalizeRaftOptions(opts = {}) {
   const options = {
-    electionTimeout: 300, appendTimeout: 500,
-    rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
+    ...opts,
+    electionTimeout: opts.electionTimeout === undefined ? 300 : opts.electionTimeout,
+    appendTimeout: opts.appendTimeout === undefined ? 500 : opts.appendTimeout,
+    rpcMax: opts.rpcMax === undefined ? envPositiveInt('XT_RPL_MAX', DEFAULT_RPL_MAX) : opts.rpcMax,
+    rpcMaxBytes: opts.rpcMaxBytes === undefined ? envPositiveInt('XT_RPL_MAX_BYTES', DEFAULT_RPL_MAX_BYTES) : opts.rpcMaxBytes,
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {
@@ -180,11 +189,24 @@ function validate(schema, value, label, code = Err.RPC_ILLEGAL) {
   throw new Err.ErrorWithCode(`${location} is ${problem}`, code)
 }
 
+function envPositiveInt(name, fallback) {
+  const value = process.env[name]
+  if (value === undefined) { return fallback }
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  return parsed
+}
+
 export {
   isCid, isRun, isRpcCid, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, peerSchema, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,
   HASH_BYTES, FRAME_CHK_BYTES, CMD_CHK_BYTES, asBuffer, hash, cmdHash, hashParts,
-  oneShot,
+  oneShot, envPositiveInt,
 }

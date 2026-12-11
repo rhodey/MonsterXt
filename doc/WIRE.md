@@ -25,7 +25,8 @@ Decodes a Buffer payload or reports frame corruption.
 
 ### findings
 
-no findings
+- **Accepted limitation (JS only): `msgpackr` does not enforce an explicit nesting limit or pre-check container lengths.**
+  MessagePack in MonsterXt is used only for local IPC frames and local DB1 log entries (peer RPCs use protobuf), and the Rust runtime (`rmp_serde`) enforces `MAX_DEPTH` and caps container pre-allocation natively.
 
 ## `framePayload`
 

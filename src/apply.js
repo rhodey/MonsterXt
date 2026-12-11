@@ -25,6 +25,12 @@ function createReactor(module) {
     snapshot() {
       return Buffer.from(new Uint8Array(guest.memory.buffer))
     },
+    memorySize() {
+      return guest.memory.buffer.byteLength
+    },
+    memoryHash() {
+      return util.hash(Buffer.from(guest.memory.buffer))
+    },
     swap(image) {
       const ram = new Uint8Array(guest.memory.buffer)
       if (ram.length !== image.length) { throw new RangeError('snapshot length differs from guest memory size') }
@@ -120,6 +126,13 @@ class MonsterApply extends EventEmitter {
     } catch (err) { this._fatal(Err.wrapError(err, Err.SEND_ERROR, 'Apply send ')) }
   }
 
+  _sendBestEffort(message) {
+    try {
+      const work = this._localSend('gate', wire.encodeFrame(message))
+      Promise.resolve(work).catch(noop)
+    } catch {}
+  }
+
   _ack(message, extra = {}) {
     const reply = { type: 'ack', cid: message.cid }
     if (message.tickCount !== undefined) { reply.tickCount = message.tickCount }
@@ -137,7 +150,9 @@ class MonsterApply extends EventEmitter {
       }
       outcomes.push([0, value])
     }
-    const ramHash = util.hash(this.guest.snapshot())
+    const ramHash = typeof this.guest.memoryHash === 'function'
+      ? this.guest.memoryHash()
+      : util.hash(this.guest.snapshot())
     const receipt = {
       seq: message.seq,
       entry_hash: message.entryHash,
@@ -153,7 +168,8 @@ class MonsterApply extends EventEmitter {
     }
     const { run, seq } = message
     if (message.type === 'repair_ram_pin') {
-      if (this._run !== run) { throw illegal('RAM checkpoint run differs') }
+      if (this._run !== null && this._run !== run) { throw illegal('RAM checkpoint run differs') }
+      this._run = run
       if (this._snapshot?.run !== run || this._snapshot.seq !== seq) {
         if (seq < this._seq) { throw illegal('RAM checkpoint is outside current execution') }
         const image = this.guest.snapshot()
@@ -173,12 +189,19 @@ class MonsterApply extends EventEmitter {
       if (this._snapshot?.run === run && this._snapshot.seq === seq) { this._snapshot = null }
       this._ack(message)
     } else if (message.type === 'repair_ram_stage') {
-      if (this._staging === null) {
+      const guestSize = typeof this.guest.memorySize === 'function'
+        ? this.guest.memorySize()
+        : this.guest.snapshot().length
+      if (message.size !== guestSize) {
+        throw illegal('RAM transfer size differs from guest memory size')
+      }
+      if (this._staging === null || message.offset === 0) {
         this._staging = { run, seq, checkpointDigest: message.checkpointDigest,
           image: Buffer.alloc(message.size), offset: 0 }
       }
       const staging = this._staging
       if (staging.run !== run || staging.seq !== seq || staging.image.length !== message.size ||
+          !staging.checkpointDigest.equals(message.checkpointDigest) ||
           staging.offset !== message.offset || message.data.length > staging.image.length - staging.offset) {
         throw illegal('RAM transfer does not continue the staged image')
       }
@@ -195,9 +218,11 @@ class MonsterApply extends EventEmitter {
         throw illegal('RAM installation requires its complete staged image')
       }
       this.guest.swap(staging.image)
-      const ramHash = util.hash(this.guest.snapshot())
+      const ramHash = typeof this.guest.memoryHash === 'function'
+        ? this.guest.memoryHash()
+        : util.hash(this.guest.snapshot())
       if (!utilm.digestCheckpoint(run, seq, this.moduleHash, ramHash).equals(message.checkpointDigest)) {
-        throw new Err.ErrorWithCode('installed checkpoint digest differs', Err.MONSTER_CORRUPT)
+        throw new Err.ErrorWithCode('installed checkpoint digest differs', Err.REPAIR_FAILED)
       }
       this._run = run
       this._seq = seq
@@ -238,7 +263,9 @@ class MonsterApply extends EventEmitter {
         if (this.guest !== null) { throw illegal('Apply is already open') }
         this.guest = this._createGuest()
         this.guest.init()
-        const ramHash = util.hash(this.guest.snapshot())
+        const ramHash = typeof this.guest.memoryHash === 'function'
+          ? this.guest.memoryHash()
+          : util.hash(this.guest.snapshot())
         this._ready = true
         this._ack(message, { moduleHash: this.moduleHash, ramHash })
         return
@@ -263,6 +290,7 @@ class MonsterApply extends EventEmitter {
         this._ack(message, result)
       } catch (err) {
         this._throwIfStopped()
+        if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }
         throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ')
       } finally {
         if (this._work === work) { this._work = null }
@@ -274,7 +302,7 @@ class MonsterApply extends EventEmitter {
         const reply = { type: 'err', cid: message.cid, ...wire.errorToWire(err, false) }
         if (message.tickCount !== undefined) { reply.tickCount = message.tickCount }
         if (message.seq !== undefined) { reply.seq = message.seq }
-        this._send(reply)
+        this._sendBestEffort(reply)
       }
       this._fatal(err)
     }

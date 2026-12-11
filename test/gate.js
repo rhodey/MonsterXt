@@ -875,7 +875,7 @@ test('Gate preserves supported protocol events', async (t) => {
     { type: 'change' },
     { type: 'commit', seq: 3n },
     { type: 'cmd', cmdSeq: 3n, cmdCount: 1 },
-    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [] },
+    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [], values: [Buffer.from('work')] },
   ]
   const h = harness({
     outputs: (input) => input.type === 'append'
@@ -1074,8 +1074,10 @@ test('Gate validates event-specific fields before delivery', async (t) => {
   const messages = [
     { type: 'commit' }, { type: 'commit', seq: -1n },
     { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: -1 },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [] },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [] },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [], values: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [], values: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: false, agree: ['a'], disagree: ['b'], values: [Buffer.from('bad')] },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: ['a', 'b'], disagree: [], values: 'bad' },
   ]
   for (const message of messages) {
     const h = harness({ outputs: (input) => input.type === 'append' ? [wire.encodePayload({
@@ -1183,6 +1185,79 @@ test('Gate protocol errors and encoded application errors remain nonfatal', asyn
     t.ok(h.gate.isOpen, 'encoded application errors leave Gate running')
     t.deepEqual(h.errors, [], 'protocol and application results do not emit Gate errors')
     t.deepEqual(await h.gate.append(Buffer.from('next')), ['a'.repeat(16), 3n, Buffer.from('next')])
+  } finally { await h.gate.close() }
+  t.end()
+})
+
+test('Gate enforces XT_MAILBOX_CAPACITY and XT_MAX_WAITERS overrides', async (t) => {
+  const prevCap = process.env.XT_MAILBOX_CAPACITY
+  const prevWait = process.env.XT_MAX_WAITERS
+  process.env.XT_MAILBOX_CAPACITY = '2'
+  process.env.XT_MAX_WAITERS = '2'
+  let h
+  try {
+    h = harness({
+      local({ message }) {
+        return message.type === 'append'
+      },
+    })
+    t.equal(h.gate.mailboxCapacity, 2, 'XT_MAILBOX_CAPACITY overrides default')
+    t.equal(h.gate.maxWaiters, 2, 'XT_MAX_WAITERS overrides default')
+    await h.gate.open()
+    const first = h.gate.append(Buffer.from('a'))
+    first.catch(() => {})
+    await immediate()
+    const second = h.gate.append(Buffer.from('b'))
+    second.catch(() => {})
+    await assert.rejects(h.gate.append(Buffer.from('c')), { code: Err.SEND_ERROR })
+    await assert.rejects(h.gate.drainCmd(), { code: Err.SEND_ERROR })
+    t.equal(h.gate._drainWork, null, 'capacity-rejected drainCmd is not cached')
+    t.ok(h.gate.isOpen, 'command capacity rejection does not stop Gate')
+    const w1 = h.gate.awaitEvent('change', () => false)
+    const w2 = h.gate.awaitEvent('change', () => false)
+    w1.catch(() => {}); w2.catch(() => {})
+    await assert.rejects(h.gate.awaitEvent('change', () => false), { code: Err.SEND_ERROR })
+    t.ok(h.gate.isOpen, 'waiter capacity rejection does not stop Gate')
+  } finally {
+    if (prevCap === undefined) { delete process.env.XT_MAILBOX_CAPACITY } else { process.env.XT_MAILBOX_CAPACITY = prevCap }
+    if (prevWait === undefined) { delete process.env.XT_MAX_WAITERS } else { process.env.XT_MAX_WAITERS = prevWait }
+    if (h) { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate appendBatch rejects sparse arrays', async (t) => {
+  const h = harness()
+  try {
+    await h.gate.open()
+    const sparse1 = new Array(2)
+    sparse1[1] = Buffer.from('x')
+    const sparse2 = [Buffer.from('a'), , Buffer.from('b')] // eslint-disable-line no-sparse-arrays
+    await assert.rejects(h.gate.appendBatch(sparse1), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch(sparse2), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch(new Array(1)), { code: Err.ARGUMENT_ILLEGAL })
+  } finally {
+    await h.gate.close()
+  }
+  t.end()
+})
+
+test('Gate rejects oversized commands with ARGUMENT_ILLEGAL before local IPC', async (t) => {
+  let sent = 0
+  const h = harness({
+    local({ message }) {
+      if (message.type === 'append') { sent++ }
+      return false
+    },
+  })
+  try {
+    await h.gate.open()
+    const large = Buffer.alloc(1)
+    Object.defineProperty(large, 'byteLength', { value: 999_999_000 })
+    await assert.rejects(h.gate.append(large), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch([large]), { code: Err.ARGUMENT_ILLEGAL })
+    t.equal(sent, 0, 'oversized command is rejected at Gate without sending IPC')
+    t.ok(h.gate.isOpen, 'rejected oversized command leaves Gate open')
   } finally { await h.gate.close() }
   t.end()
 })

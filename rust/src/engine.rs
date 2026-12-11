@@ -46,8 +46,9 @@ impl Default for Options {
         Self {
             election_timeout: 100,
             append_timeout: 200,
-            rpc_max: 1024,
-            rpc_max_bytes: 67_108_864,
+            rpc_max: protocol::env_positive_usize("XT_RPL_MAX", 1024).unwrap_or(0),
+            rpc_max_bytes: protocol::env_positive_usize("XT_RPL_MAX_BYTES", 32 * 1024 * 1024)
+                .unwrap_or(0),
             quorum: None,
             keep: Some(Retention::default()),
             repair: RepairOptions::default(),
@@ -165,6 +166,9 @@ pub enum Task {
         kind: AppendKind,
         error: Option<Error>,
     },
+    RetryNoop {
+        term: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +204,7 @@ pub struct PendingRequest {
 pub enum AppendKind {
     Command { id: u64 },
     RepairBegin { id: u64 },
+    Noop { term: i64 },
 }
 #[derive(Clone, Debug)]
 pub(crate) enum CallTarget {
@@ -249,6 +254,7 @@ pub(crate) struct LeaderCommand {
 pub(crate) struct PendingCommand {
     pub seq: i64,
     pub digest: Digest,
+    pub values: Option<Vec<Bytes>>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -267,10 +273,11 @@ pub struct Engine {
     pub leader: Option<String>,
     pub term: i64,
     pub commit_seq: i64,
+    pub commit_term: i64,
     pub run: Option<String>,
     pub ready: bool,
     pub repair_needed: bool,
-    pub established: bool,
+    pub run_active: bool,
     pub(crate) module_hash: Hash,
     pub(crate) ram_hash: Hash,
     pub(crate) admitted: BTreeSet<String>,
@@ -303,6 +310,8 @@ pub struct Engine {
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<String>,
     pub(crate) fatal_error: Option<Error>,
+    pub(crate) max_commands: usize,
+    pub(crate) max_requests: usize,
     pub(crate) repair: RepairState,
 }
 
@@ -315,6 +324,8 @@ impl Engine {
         store: &ProtocolStore,
     ) -> Result<Self> {
         opts.validate()?;
+        let max_commands = protocol::env_positive_usize("XT_MAX_COMMANDS", 1024)?;
+        let max_requests = protocol::env_positive_usize("XT_MAX_REQUESTS", 1024)?;
         opts.keep = opts.keep.filter(|keep| keep.target != 0);
 
         let (nodes, quorum) = protocol::membership(&id, nodes, opts.quorum)?;
@@ -323,6 +334,7 @@ impl Engine {
         let pending_command = meta.pending_cmd_seq.map(|seq| PendingCommand {
             seq,
             digest: meta.applied_local_digest.expect("validated metadata"),
+            values: None,
         });
         let mut random = Random::new(seed)?;
         let next_cid = random.int(1, u32::MAX as u64)?;
@@ -335,9 +347,10 @@ impl Engine {
             term: store.log.election.term,
             voted_for: store.log.election.voted_for.clone(),
             commit_seq,
+            commit_term: -1,
             run: None,
             ready: false,
-            established: false,
+            run_active: false,
             repair_needed: false,
             module_hash: [0; 16],
             ram_hash: [0; 16],
@@ -370,6 +383,8 @@ impl Engine {
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,
+            max_commands,
+            max_requests,
             repair: RepairState::default(),
         })
     }
@@ -573,10 +588,6 @@ impl Engine {
             } => self.receive_apply_error(ctx, cid, tick_count, error),
             Task::Repair(task) => self.repair_task(ctx, task),
             Task::Election => {
-                if self.run.is_some() {
-                    self.fatal(ctx, Error::new(Code::NotLeader, "follower lost its run"));
-                    return Ok(());
-                }
                 self.vote_self(ctx)?;
                 self.reset_election(ctx)?;
                 Ok(())
@@ -647,6 +658,12 @@ impl Engine {
                 Ok(())
             }
             Task::AppendComplete { kind, error } => self.append_complete(ctx, kind, error),
+            Task::RetryNoop { term } => {
+                if self.state == State::Leader && self.term == term {
+                    self.append_noop(ctx)?;
+                }
+                Ok(())
+            }
         }
     }
 }

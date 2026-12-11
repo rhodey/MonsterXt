@@ -2,7 +2,8 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { BinaryReader } from '@bufbuild/protobuf/wire'
 import { PeerSchema, GatePeerSchema } from './proto/peer_pb.js'
 import * as Err from './error.js'
-import { asBuffer, isRun, isRpcCid } from './util.js'
+import { asBuffer, FRAME_CHK_BYTES, isRun, isRpcCid } from './util.js'
+import { maxFrameBytes } from './wire.js'
 
 const bodyCases = new Map(PeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
 const gateBodyCases = new Map(GatePeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
@@ -17,6 +18,12 @@ const REPAIR_NONCE_TYPES = new Set([
 
 function illegal(message) {
   throw new Err.ErrorWithCode(message, Err.RPC_ILLEGAL)
+}
+
+function checkPeerLength(length) {
+  if (length === 0 || length > maxFrameBytes() - FRAME_CHK_BYTES) {
+    throw new Err.ErrorWithCode('peer payload length is illegal', Err.FRAME_CORRUPT)
+  }
 }
 
 function nonce64ToBigInt(id) {
@@ -46,12 +53,16 @@ function bodyName(message) {
 }
 
 function encodePeer({ to, message }) {
+  if (typeof to !== 'string' || to.length === 0 ||
+      typeof message?.from !== 'string' || message.from.length === 0) {
+    illegal('invalid peer envelope')
+  }
   const name = bodyName(message)
   const bodyCase = bodyCases.get(name)
   if (!bodyCase) illegal('unknown peer RPC')
   let value = message
   if (name === 'append' && message.data) {
-    value = { ...message, data: message.data.map(record => record.entry) }
+    value = { ...message, data: message.data.map(record => ({ term: record.term, entry: record.entry })) }
   } else if (name === 'cmd_ack') {
     value = { ...message, results: message.results.map(([, bytes]) => bytes) }
   } else if (REPAIR_NONCE_TYPES.has(name) && message.repairNonce != null) {
@@ -65,16 +76,22 @@ function encodePeer({ to, message }) {
     run: message.run == null ? undefined : nonce64ToBigInt(message.run),
     body: { case: bodyCase, value },
   })
-  return asBuffer(toBinary(PeerSchema, peer))
+  const payload = asBuffer(toBinary(PeerSchema, peer))
+  checkPeerLength(payload.length)
+  return payload
 }
 
 // Both Procs use the same generator, which writes field 1 (to) first.
 // Gate only reads the destination of its own agreed payloads.
 function peerDestination(payload) {
   if (payload[0] !== 0x0a) return null
-  const reader = new BinaryReader(payload)
-  reader.tag()
-  return reader.string()
+  try {
+    const reader = new BinaryReader(payload)
+    reader.tag()
+    return reader.string()
+  } catch {
+    illegal('invalid peer destination')
+  }
 }
 
 function isGatePeer(payload) {
@@ -82,6 +99,10 @@ function isGatePeer(payload) {
 }
 
 function encodeGatePeer({ to, message }) {
+  if (typeof to !== 'string' || to.length === 0 ||
+      typeof message?.from !== 'string' || message.from.length === 0) {
+    illegal('invalid gate peer envelope')
+  }
   const bodyCase = gateBodyCases.get(message.type)
   if (!bodyCase) illegal('unknown gate peer RPC')
   const peer = create(GatePeerSchema, {
@@ -91,6 +112,7 @@ function encodeGatePeer({ to, message }) {
     body: { case: bodyCase, value: message },
   })
   const encoded = toBinary(GatePeerSchema, peer)
+  checkPeerLength(encoded.length + 1)
   const payload = Buffer.allocUnsafe(encoded.length + 1)
   payload[0] = GATE_PEER_PREFIX
   payload.set(encoded, 1)
@@ -99,6 +121,7 @@ function encodeGatePeer({ to, message }) {
 
 function decodeGatePeer(payload) {
   if (!isGatePeer(payload)) illegal('invalid gate peer prefix')
+  checkPeerLength(payload.length)
   let peer
   try { peer = fromBinary(GatePeerSchema, payload.subarray(1), { readUnknownFields: false }) }
   catch (error) { throw Err.wrapError(error, Err.FRAME_CORRUPT, 'gate peer message decode ') }
@@ -107,7 +130,13 @@ function decodeGatePeer(payload) {
   const type = GatePeerSchema.field[body.case].name
   const message = { type, from, run: bigIntToNonce64(peer.run) }
   const { $typeName, ...fields } = body.value
-  if (type === 'sample') {
+  if (type === 'clock_req' && typeof fields.t1 !== 'bigint') {
+    illegal('clock_req t1 is illegal')
+  } else if (type === 'clock_res' &&
+      (typeof fields.t1 !== 'bigint' || typeof fields.t2 !== 'bigint' || typeof fields.t3 !== 'bigint')) {
+    illegal('clock_res timestamps are illegal')
+  } else if (type === 'sample') {
+    if (typeof fields.timestamp !== 'bigint') illegal('sample timestamp is illegal')
     fields.data = asBuffer(fields.data)
   }
   return { to, message: Object.assign(message, fields) }
@@ -120,6 +149,10 @@ function safeNumber(value) {
 }
 
 function decodePeer(payload) {
+  if (!Buffer.isBuffer(payload) && !(payload instanceof Uint8Array)) {
+    throw new Err.ErrorWithCode('peer payload length is illegal', Err.FRAME_CORRUPT)
+  }
+  checkPeerLength(payload.length)
   let peer
   try { peer = fromBinary(PeerSchema, payload, { readUnknownFields: false }) }
   catch (error) { throw Err.wrapError(error, Err.FRAME_CORRUPT, 'peer message decode ') }
@@ -140,7 +173,7 @@ function decodePeer(payload) {
   const { $typeName, ...fields } = body.value
   for (const [key, value] of Object.entries(fields)) {
     if (value instanceof Uint8Array) fields[key] = asBuffer(value)
-    else if (Array.isArray(value)) fields[key] = value.map(asBuffer)
+    else if (Array.isArray(value)) fields[key] = value.map(v => v instanceof Uint8Array ? asBuffer(v) : v)
     else if (typeof value === 'bigint' && ['code', 'start', 'count', 'ramSize', 'repairPages'].includes(key)) {
       fields[key] = safeNumber(value)
     }
@@ -149,8 +182,11 @@ function decodePeer(payload) {
     fields.repairNonce = bigIntToNonce64(fields.repairNonce)
   }
   if (type === 'append') {
-    if (fields.data.length) fields.data = fields.data.map(entry => ({ entry }))
-    else delete fields.data
+    if (fields.data.length) {
+      fields.data = fields.data.map(item => ({ term: item.term, entry: asBuffer(item.entry) }))
+    } else {
+      delete fields.data
+    }
   }
   if (name === 'cmd_ack') fields.results = fields.results.map(bytes => [0, bytes])
   if (name === 'repair_inventory_ack') fields.ready = true

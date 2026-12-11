@@ -1,0 +1,952 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=1920, height=1080, initial-scale=1" />
+<title>MonsterXt / MonsterFt Flight-Test HUD</title>
+<style>
+  :root {
+    --scrim: rgba(10, 15, 24, 0.56);
+    --scrim-strong: rgba(10, 15, 24, 0.72);
+    --scrim-log: rgba(10, 15, 22, 0.56);
+    --hairline: rgba(255, 255, 255, 0.30);
+    --hairline-soft: rgba(255, 255, 255, 0.18);
+    --text: #ffffff;
+    --text-dim: rgba(255, 255, 255, 0.94);
+    --text-mute: rgba(255, 255, 255, 0.86);
+    --dot-leader: #34d399;
+    --dot-warn: #fbbf24;
+    --dot-down: #f87171;
+    --shadow: 0 1px 4px rgba(0, 0, 0, 0.92);
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: transparent;
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  body.preview-bg {
+    background: radial-gradient(circle at 55% 42%, #4e80b8 0%, #2a4c7a 55%, #192b44 100%);
+  }
+
+  .hud {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    padding: 28px 32px;
+  }
+
+  /* ---- TOP-LEFT: Flight-Test Instrumentation ---- */
+  .top-left {
+    position: absolute;
+    top: 28px;
+    left: 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  .telem-row {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    padding: 14px 20px;
+    background: var(--scrim);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+  }
+
+  .readouts {
+    display: grid;
+    grid-template-columns: auto auto;
+    column-gap: 12px;
+    row-gap: 5px;
+    align-items: baseline;
+    text-shadow: var(--shadow);
+  }
+
+  .readout-val {
+    font-size: 29px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    min-width: 102px;
+    line-height: 1.15;
+    color: var(--text);
+  }
+
+  .readout-val.sub {
+    font-size: 22px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .readout-unit {
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+    text-transform: uppercase;
+  }
+
+  /* 2D XY Stick Crosshair */
+  .stick-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .stick-box {
+    position: relative;
+    width: 110px;
+    height: 110px;
+    border: 1px solid rgba(255, 255, 255, 0.34);
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.22);
+  }
+
+  .stick-box svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* Vertical Throttle Bar */
+  .thr-wrap {
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    height: 110px;
+  }
+
+  .thr-track {
+    position: relative;
+    width: 10px;
+    height: 100%;
+    border: 1px solid var(--hairline);
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.06);
+    overflow: hidden;
+  }
+
+  .thr-fill {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 60%;
+    background: rgba(255, 255, 255, 0.88);
+    transition: height 50ms linear;
+  }
+
+  .thr-meta {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    padding-top: 2px;
+    text-shadow: var(--shadow);
+  }
+
+  .thr-label {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    color: var(--text-dim);
+  }
+
+  .thr-pct {
+    font-size: 22px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+    min-width: 54px;
+  }
+
+  /* ---- MID-LEFT: Maneuver + Chaos Toast ---- */
+  .maneuver-block {
+    padding: 12px 17px;
+    background: var(--scrim);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+    text-shadow: var(--shadow);
+    align-self: flex-start;
+  }
+
+  .maneuver-title {
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--hairline);
+    min-width: 298px;
+    display: inline-block;
+    color: var(--text);
+  }
+
+  .maneuver-title.idle {
+    color: var(--text-dim);
+  }
+
+  .maneuver-phases {
+    margin-top: 8px;
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    color: var(--text-mute);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .maneuver-phases .phase.active {
+    color: var(--text);
+    font-weight: 700;
+  }
+
+  .maneuver-phases .dash {
+    color: rgba(255, 255, 255, 0.55);
+  }
+
+  /* Chaos / Event Toast */
+  .toast {
+    max-width: 470px;
+    padding: 12px 17px;
+    background: var(--scrim-strong);
+    border: 1px solid var(--hairline);
+    border-radius: 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    opacity: 0;
+    transform: translateY(-6px);
+    transition: opacity 220ms ease, transform 220ms ease;
+    pointer-events: none;
+  }
+
+  .toast.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .toast-line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 16px;
+    line-height: 1.3;
+    text-shadow: var(--shadow);
+  }
+
+  .toast-line.detail {
+    font-size: 14px;
+    color: rgba(255, 255, 255, 0.85);
+  }
+
+  .toast-check {
+    color: var(--dot-leader);
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 700;
+    width: 10px;
+    text-align: center;
+  }
+
+  /* ---- TOP-CENTER: Repo Badge + Subtle Paused Tag ---- */
+  .repo-pill {
+    position: absolute;
+    top: 28px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 9px 18px;
+    background: var(--scrim);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    font-family: var(--mono);
+    font-size: 16px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    color: var(--text);
+    text-shadow: var(--shadow);
+  }
+
+  .repo-pill svg {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+    fill: var(--text);
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.75));
+  }
+
+  .repo-url {
+    transition: opacity 280ms ease;
+    white-space: nowrap;
+  }
+
+  .repo-url.fading {
+    opacity: 0;
+  }
+
+  .paused-tag {
+    position: absolute;
+    top: 82px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 6px 17px;
+    background: var(--scrim-strong);
+    border: 1px solid var(--hairline);
+    border-radius: 5px;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    letter-spacing: 0.14em;
+    color: var(--text);
+    display: none;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .paused-tag.visible {
+    display: flex;
+  }
+
+  /* ---- RIGHT SIDE: 6 Stacked Cluster Cards (3 FT + RF + 3 XT) ---- */
+  .right-col {
+    position: absolute;
+    top: 28px;
+    right: 32px;
+    width: 292px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .cluster-box {
+    background: var(--scrim);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+    padding: 11px 14px 12px;
+  }
+
+  .cluster-hdr {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding-bottom: 7px;
+    margin-bottom: 7px;
+    border-bottom: 1px solid var(--hairline);
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    color: var(--text);
+    text-transform: uppercase;
+    text-shadow: var(--shadow);
+  }
+
+  .cluster-hdr-meta {
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .node-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .node-card {
+    display: grid;
+    grid-template-columns: 16px 50px 48px 1fr;
+    align-items: center;
+    column-gap: 7px;
+    padding: 5px 5px;
+    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 15.5px;
+    font-variant-numeric: tabular-nums;
+    text-shadow: var(--shadow);
+    color: var(--text);
+  }
+
+  .node-card.offline {
+    color: var(--text-dim);
+  }
+
+  .node-id {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .node-card.offline .node-id {
+    color: var(--text);
+  }
+
+  .node-role {
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+  }
+
+  .node-card.leader .node-role {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .node-detail {
+    text-align: right;
+    font-size: 14.5px;
+    font-weight: 500;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .node-detail.warn {
+    color: var(--dot-warn);
+  }
+
+  .cluster-foot {
+    margin-top: 7px;
+    padding-top: 6px;
+    border-top: 1px solid var(--hairline-soft);
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    text-shadow: var(--shadow);
+  }
+
+  .cluster-foot .degraded {
+    color: var(--dot-warn);
+  }
+
+  /* RF Strip */
+  .rf-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 14px;
+    background: var(--scrim);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    letter-spacing: 0.08em;
+    text-shadow: var(--shadow);
+  }
+
+  .rf-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .rf-sub {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+    letter-spacing: 0.05em;
+  }
+
+  .tmr-bar {
+    padding: 8px 10px;
+    background: var(--scrim);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+    text-align: center;
+    font-family: var(--sans);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    white-space: nowrap;
+    color: var(--text);
+    text-shadow: var(--shadow);
+  }
+
+  /* 3-State Status Dot (Strictly Accent Only) */
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    display: inline-block;
+  }
+
+  .dot.leader {
+    background: var(--dot-leader);
+  }
+
+  .dot.follower {
+    background: transparent;
+    border: 2px solid #ffffff;
+  }
+
+  .dot.offline {
+    background: var(--dot-down);
+  }
+
+  .dot.warn {
+    background: var(--dot-warn);
+  }
+
+  /* ---- BOTTOM-RIGHT: Compact CLI Log Strip ---- */
+  .cli-box {
+    position: absolute;
+    right: 32px;
+    bottom: 24px;
+    width: min(1240px, 66vw);
+    padding: 11px 16px;
+    background: var(--scrim-log);
+    border: 1px solid var(--hairline-soft);
+    border-radius: 7px;
+    font-family: var(--mono);
+    font-size: 14.5px;
+    line-height: 1.48;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+  }
+
+  .cli-line {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: rgba(255, 255, 255, 0.84);
+  }
+
+  .cli-line.maneuver {
+    color: rgba(255, 255, 255, 0.96);
+  }
+
+  .cli-line.chaos {
+    color: #fde68a;
+  }
+
+  .cli-line.sync {
+    color: #a7f3d0;
+  }
+
+  .cli-line.dim {
+    color: var(--text-dim);
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="hud">
+  <!-- TOP-CENTER: Cycling GitHub repo pill + Paused indicator -->
+  <div class="repo-pill">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 0.5C5.37 0.5 0 5.87 0 12.5c0 5.3 3.44 9.8 8.21 11.39.6.11.82-.26.82-.58 0-.29-.01-1.05-.02-2.06-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.33-1.76-1.33-1.76-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.49 1 .11-.78.42-1.3.76-1.6-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6.01 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.82 1.1.82 2.22 0 1.6-.01 2.9-.01 3.29 0 .32.22.7.83.58C20.57 22.3 24 17.8 24 12.5 24 5.87 18.63 0.5 12 0.5z"/>
+    </svg>
+    <span id="repo-url" class="repo-url">github.com/rhodey/MonsterXt</span>
+  </div>
+
+  <div id="paused-tag" class="paused-tag">
+    <span class="dot warn"></span>
+    <span id="paused-text">SIM PAUSED</span>
+  </div>
+
+  <!-- TOP-LEFT & MID-LEFT -->
+  <div class="top-left">
+    <div class="telem-row">
+      <div class="readouts">
+        <div id="val-ias" class="readout-val">---</div>
+        <div class="readout-unit">KT IAS</div>
+        <div id="val-alt" class="readout-val">---</div>
+        <div class="readout-unit">FT ALT</div>
+        <div id="val-roll" class="readout-val sub">0°</div>
+        <div class="readout-unit">ROLL</div>
+        <div id="val-pitch" class="readout-val sub">0°</div>
+        <div class="readout-unit">PITCH</div>
+      </div>
+
+      <div class="stick-wrap">
+        <div class="stick-box" title="Live Stick (Roll / Pitch)">
+          <svg viewBox="0 0 92 92">
+            <line x1="46" y1="4" x2="46" y2="88" stroke="rgba(255,255,255,0.42)" stroke-width="1" />
+            <line x1="4" y1="46" x2="88" y2="46" stroke="rgba(255,255,255,0.42)" stroke-width="1" />
+            <line id="stick-vec" x1="46" y1="46" x2="46" y2="46" stroke="rgba(52,211,153,0.85)" stroke-width="1.6" />
+            <circle id="stick-dot" cx="46" cy="46" r="4.5" fill="#34d399" />
+          </svg>
+        </div>
+      </div>
+
+      <div class="thr-wrap">
+        <div class="thr-track">
+          <div id="thr-fill" class="thr-fill"></div>
+        </div>
+        <div class="thr-meta">
+          <div class="thr-label">THR</div>
+          <div id="val-thr" class="thr-pct">0%</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="maneuver-block">
+      <div id="maneuver-title" class="maneuver-title idle">ORBIT · STANDBY</div>
+      <div id="maneuver-phases" class="maneuver-phases">
+        <span id="ph-entry" class="phase">ENTRY</span>
+        <span class="dash">—</span>
+        <span id="ph-exec" class="phase">EXEC</span>
+        <span class="dash">—</span>
+        <span id="ph-recover" class="phase">RECOVER</span>
+      </div>
+    </div>
+
+    <div id="toast" class="toast">
+      <div class="toast-line">
+        <span id="toast-dot" class="dot warn"></span>
+        <span id="toast-title"></span>
+      </div>
+      <div id="toast-detail-row" class="toast-line detail hidden">
+        <span id="toast-check" class="toast-check">✓</span>
+        <span id="toast-detail"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT SIDE: 3 FT + RF + 3 XT -->
+  <div class="right-col">
+    <div id="ft-box" class="cluster-box">
+      <div class="cluster-hdr">
+        <span>FT · GROUND CONTROL</span>
+        <span id="ft-meta" class="cluster-hdr-meta">m=0</span>
+      </div>
+      <div id="ft-nodes" class="node-list"></div>
+    </div>
+
+    <div id="rf-bar" class="rf-bar">
+      <div class="rf-left">
+        <span>RF</span>
+        <span id="rf-dot" class="dot leader"></span>
+        <span id="rf-state">UP</span>
+      </div>
+      <span id="rf-sub" class="rf-sub">GCS ⇄ FC</span>
+    </div>
+
+    <div class="cluster-box">
+      <div class="cluster-hdr">
+        <span>XT · FLIGHT CONTROL</span>
+        <span id="xt-lat" class="cluster-hdr-meta">-- ms</span>
+      </div>
+      <div id="xt-nodes" class="node-list"></div>
+      <div class="cluster-foot">
+        <span id="xt-imu">IMU 0/3</span>
+        <span id="xt-out">OUT 0/3</span>
+      </div>
+    </div>
+
+    <div class="tmr-bar">TRIPLE MODULAR REDUNDANCY</div>
+  </div>
+
+  <!-- BOTTOM-RIGHT: CLI Logs -->
+  <div id="cli-box" class="cli-box">
+    <div class="cli-line dim">Waiting for MonsterXt / MonsterFt demo stream...</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const qs = new URLSearchParams(window.location.search);
+  if (qs.get('preview') === '1' || qs.get('bg') === 'sky') {
+    document.body.classList.add('preview-bg');
+  }
+
+  const el = (id) => document.getElementById(id);
+
+  function sortNodes(nodes) {
+    return [...nodes].sort((a, b) => {
+      const ra = a.role === 'leader' ? 0 : 1;
+      const rb = b.role === 'leader' ? 0 : 1;
+      if (ra !== rb) return ra - rb;
+      return Number(a.id) - Number(b.id);
+    });
+  }
+
+  function renderCluster(container, prefix, nodes, leaderSeq, defaultFollowerText) {
+    const sorted = sortNodes(nodes);
+    container.innerHTML = '';
+    for (const n of sorted) {
+      const row = document.createElement('div');
+      row.className = 'node-card ' + (n.role || 'offline');
+
+      const hasNote = n.note && n.note.length > 0;
+      let dotClass = 'dot ';
+      let roleTxt = 'OFF';
+      let detailTxt = hasNote ? n.note : 'down';
+      let detailWarn = hasNote;
+
+      if (n.role === 'leader') {
+        dotClass += 'leader';
+        roleTxt = 'LDR';
+        detailTxt = hasNote ? n.note : (leaderSeq > 0 ? ':' + leaderSeq : 'ready');
+        detailWarn = hasNote;
+      } else if (n.role === 'follower') {
+        dotClass += hasNote ? 'warn' : 'follower';
+        roleTxt = 'FLW';
+        detailTxt = hasNote ? n.note : defaultFollowerText;
+        detailWarn = hasNote;
+      } else {
+        const isRecovering = hasNote && n.note !== 'down' && n.note !== 'killed';
+        dotClass += isRecovering ? 'warn' : 'offline';
+        roleTxt = isRecovering ? 'REC' : 'OFF';
+        detailTxt = hasNote ? n.note : 'offline';
+        detailWarn = isRecovering;
+      }
+
+      row.innerHTML =
+        `<span class="${dotClass}"></span>` +
+        `<span class="node-id">${prefix}-${n.id}</span>` +
+        `<span class="node-role">${roleTxt}</span>` +
+        `<span class="node-detail${detailWarn ? ' warn' : ''}">${escapeHtml(detailTxt)}</span>`;
+      container.appendChild(row);
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function formatSignedDeg(v) {
+    const r = Math.round(v);
+    return (r > 0 ? '+' : '') + r + '°';
+  }
+
+  function maneuverDisplayName(mode, dir) {
+    const base =
+      mode === 'ROLL' ? 'AILERON ROLL' :
+      mode === 'BARREL' ? 'BARREL ROLL' :
+      mode === 'LOOP' ? 'VERTICAL LOOP' :
+      mode === 'TURN' ? 'TURN' :
+      mode === 'DIVE' ? 'NOSE DIVE' : mode;
+    return dir ? base + ' ' + dir : base;
+  }
+
+  function classifyLog(line) {
+    if (line.includes('>>> [FT') || line.includes('>>> [RF')) return 'maneuver';
+    if (line.includes('[CHAOS]')) return 'chaos';
+    if (line.includes('SYNC CAUGHT') || line.includes('RF LINK RESTORED')) return 'sync';
+    return '';
+  }
+
+  function applyState(st) {
+    // Paused tag
+    const pausedTag = el('paused-tag');
+    pausedTag.classList.toggle('visible', !!st.paused);
+
+    // Telemetry
+    const sim = st.sim || {};
+    el('val-ias').textContent = Math.round(sim.ias_kt || 0).toString();
+    el('val-alt').textContent = Math.round(sim.alt_ft || 0).toLocaleString('en-US');
+    el('val-roll').textContent = formatSignedDeg(sim.roll_deg || 0);
+    el('val-pitch').textContent = formatSignedDeg(sim.pitch_deg || 0);
+
+    // 2D Stick XY & Throttle (non-linear curve amplifies small trim/orbit inputs while preserving full-range headroom)
+    const stick = st.stick || {};
+    const scaleStick = (v) => {
+      const clamped = Math.max(-1, Math.min(1, v || 0));
+      return Math.sign(clamped) * Math.pow(Math.abs(clamped), 0.55);
+    };
+    const rx = scaleStick(stick.roll);
+    const py = scaleStick(stick.pitch);
+    const cx = 46 + rx * 38;
+    const cy = 46 - py * 38; // nose-up pitch moves dot up
+    el('stick-dot').setAttribute('cx', cx.toFixed(1));
+    el('stick-dot').setAttribute('cy', cy.toFixed(1));
+    el('stick-vec').setAttribute('x2', cx.toFixed(1));
+    el('stick-vec').setAttribute('y2', cy.toFixed(1));
+
+    const thr = Math.max(0, Math.min(1, stick.throttle || 0));
+    const thrPct = Math.round(thr * 100);
+    el('thr-fill').style.height = thrPct + '%';
+    el('val-thr').textContent = thrPct + '%';
+
+    // Maneuver
+    const m = st.maneuver || {};
+    const mTitle = el('maneuver-title');
+    const mPhases = el('maneuver-phases');
+    const isStunt = m.mode && m.mode !== 'ORBIT' && m.phase !== 'IDLE';
+    if (isStunt) {
+      mTitle.classList.remove('idle');
+      mTitle.textContent = maneuverDisplayName(m.mode, m.dir || '');
+      mPhases.style.opacity = '1';
+      el('ph-entry').classList.toggle('active', m.phase === 'ENTRY');
+      el('ph-exec').classList.toggle('active', m.phase === 'EXEC');
+      el('ph-recover').classList.toggle('active', m.phase === 'RECOVER');
+      el('ph-entry').textContent = m.phase === 'ENTRY' ? '[ENTRY]' : 'ENTRY';
+      el('ph-exec').textContent = m.phase === 'EXEC' ? '[EXEC]' : 'EXEC';
+      el('ph-recover').textContent = m.phase === 'RECOVER' ? '[RECOVER]' : 'RECOVER';
+    } else {
+      mTitle.classList.add('idle');
+      mTitle.textContent = 'ORBIT · STANDBY';
+      mPhases.style.opacity = '0.70';
+      for (const [id, lbl] of [['ph-entry', 'ENTRY'], ['ph-exec', 'EXEC'], ['ph-recover', 'RECOVER']]) {
+        el(id).classList.remove('active');
+        el(id).textContent = lbl;
+      }
+    }
+
+    // Chaos / Event Toast
+    const toast = st.toast || {};
+    const toastEl = el('toast');
+    if (toast.active && toast.title) {
+      toastEl.classList.add('visible');
+      el('toast-dot').className = 'dot ' + (toast.kind === 'ok' ? 'leader' : toast.kind === 'down' ? 'offline' : 'warn');
+      el('toast-title').textContent = toast.title;
+      const detailRow = el('toast-detail-row');
+      if (toast.detail) {
+        detailRow.classList.remove('hidden');
+        el('toast-detail').textContent = toast.detail;
+      } else {
+        detailRow.classList.add('hidden');
+      }
+    } else {
+      toastEl.classList.remove('visible');
+    }
+
+    // MonsterFt Cluster
+    const ftBox = el('ft-box');
+    const rfBar = el('rf-bar');
+    if (st.use_gcs === false) {
+      ftBox.classList.add('hidden');
+      rfBar.classList.add('hidden');
+    } else {
+      ftBox.classList.remove('hidden');
+      rfBar.classList.remove('hidden');
+      const ft = st.ft || {};
+      el('ft-meta').textContent = `m=${ft.missions || 0}`;
+      renderCluster(el('ft-nodes'), 'ft', ft.nodes || [], ft.seq || 0, 'ok');
+
+      // RF Link
+      if (st.rf_up !== false) {
+        el('rf-dot').className = 'dot leader';
+        el('rf-state').textContent = 'UP';
+        el('rf-sub').textContent = 'GCS ⇄ FC';
+      } else {
+        el('rf-dot').className = 'dot offline';
+        el('rf-state').textContent = 'DOWN';
+        el('rf-sub').textContent = st.rf_queued ? 'QUEUED · AUTO' : 'AUTONOMOUS';
+      }
+    }
+
+    // MonsterXt Cluster
+    const xt = st.xt || {};
+    el('xt-lat').textContent = xt.lat_ms != null ? `${Number(xt.lat_ms).toFixed(1)}ms` : '-- ms';
+    renderCluster(el('xt-nodes'), 'xt', xt.nodes || [], xt.seq || 0, 'ok');
+
+    const imuEl = el('xt-imu');
+    const outEl = el('xt-out');
+    imuEl.textContent = `IMU ${xt.imu || 0}/3`;
+    outEl.textContent = `OUT ${xt.out || 0}/3`;
+    imuEl.classList.toggle('degraded', (xt.imu || 0) < 3);
+    outEl.classList.toggle('degraded', (xt.out || 0) < 3);
+
+    // Bottom-right CLI logs (last 4 lines)
+    if (Array.isArray(st.logs) && st.logs.length > 0) {
+      const cli = el('cli-box');
+      const slice = st.logs.slice(-4);
+      cli.innerHTML = slice
+        .map((line) => `<div class="cli-line ${classifyLog(line)}">${escapeHtml(line)}</div>`)
+        .join('');
+    }
+  }
+
+  // Optional static preview mode (?preview=1) for offline visual inspection
+  if (qs.get('preview') === '1') {
+    applyState({
+      paused: false,
+      use_gcs: true,
+      rf_up: true,
+      sim: { ias_kt: 372, alt_ft: 9042, roll_deg: -23, pitch_deg: 11 },
+      stick: { roll: -0.16, pitch: 0.14, throttle: 0.95 },
+      maneuver: { mission_seq: 13, mode: 'BARREL', dir: 'LEFT', phase: 'EXEC' },
+      ft: {
+        leader: '1', seq: 596, missions: 13,
+        nodes: [
+          { id: '1', role: 'leader', note: '' },
+          { id: '2', role: 'follower', note: '' },
+          { id: '3', role: 'offline', note: 'restart' }
+        ]
+      },
+      xt: {
+        leader: '3', seq: 1433, lat_ms: 3.8, imu: 3, out: 3,
+        nodes: [
+          { id: '3', role: 'leader', note: '' },
+          { id: '2', role: 'follower', note: '' },
+          { id: '1', role: 'offline', note: 'bit-flip' }
+        ]
+      },
+      toast: {
+        active: true,
+        kind: 'warn',
+        title: 'CHAOS: Cosmic Ray Bit-Flip on xt-1',
+        detail: ''
+      },
+      logs: [
+        'Z[19:09:58] >>> [FT->RF->XT] m=2 BARREL LEFT (ft-1 :35)',
+        'Z[19:10:00] [CHAOS] >>> COSMIC RAY BIT-FLIP (SIGUSR1 -> apply WASM RAM) on Xt node 1 <<<',
+        'Z[19:10:00] [XT-FC] SYNC CAUGHT :629 — quorum agree=[2, 3], outlier=[1] isolated & restarting',
+        'Z[19:10:01] FT[L=1 :42 m=2] RF=UP | XT[L=3 :656 3.80ms imu=3/3 out=3/3] | BARREL/EXEC | alt=8998ft ias=375kt'
+      ]
+    });
+    return;
+  }
+
+  // Live SSE stream with automatic reconnect + auto-reload when HUD build changes
+  let seenVersion = null;
+  function connect() {
+    const es = new EventSource('/events');
+    es.addEventListener('version', (ev) => {
+      if (seenVersion !== null && ev.data !== seenVersion) {
+        es.close();
+        window.location.reload();
+        return;
+      }
+      seenVersion = ev.data;
+    });
+    es.onmessage = (ev) => {
+      try {
+        applyState(JSON.parse(ev.data));
+      } catch (_) {}
+    };
+    es.onerror = () => {
+      es.close();
+      setTimeout(connect, 1000);
+    };
+  }
+  connect();
+})();
+</script>
+</body>
+</html>

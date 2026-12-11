@@ -1,7 +1,7 @@
 import test from 'tape'
 import { engines } from './fixtures/engine.js'
 
-test('restarted follower enters repair on established append even when repairRequired is false', t => {
+test('restarted follower enters repair on runActive append even when repairRequired is false', t => {
   const f = engines()
   try {
     f.until(() => f.leader()?.engine.admitted.size === 3)
