@@ -53,12 +53,21 @@ with Gate and Supervisor in the parent.
 - Repair uses the leader's quorum-approved RAM image and the locally agreed DB1
   image at committed `repair_begin`. An excluded leader restarts. The target does
   not vote. Keep private DB1 copies and RAM snapshots valid during transfer,
-  validate installation, and preserve run, member nonce, checkpoint, and expiry
-  checks. Retries retain the original total deadline. Retention can require repair again.
+  validate installation (reporting `REPAIR_FAILED` on digest or installation
+  mismatches), warn and retry on malformed donor replies, and preserve run,
+  member nonce, checkpoint, and expiry checks. Retries retain the original total
+  deadline. Retention can require repair again.
 - Preserve distinct public append, peer RPC, outcome, and repair timeout behavior.
   Restart fences leave Procs inert with watchdogs and cleanup available. Gate
   coordinates shutdown after both Procs agree. Dropping a result future stops
   waiting while admitted work continues. Timeouts do not undo effects.
+- Preserve error-code boundaries (`ARGUMENT_ILLEGAL` for public APIs, constructors,
+  and env vars; `RPC_ILLEGAL` at receive boundaries; `RAFT_ILLEGAL` and
+  `MONSTER_ILLEGAL` for internal invariants) and best-effort fatal `ERR` replies
+  from owners to Gate. Keep queues, mailboxes, buffers, and retries strictly
+  bounded (`XT_*` / `XT_NET_*` env overrides); Gate rejects or fatals on
+  saturation rather than exceeding mailbox capacity, and RAM staging checks
+  guest memory size before allocating.
 
 ## Development
 
