@@ -557,7 +557,7 @@ impl Engine {
         } = reply
         else {
             return Err(Error::new(
-                Code::MonsterIllegal,
+                Code::RpcIllegal,
                 "repair RAM pin result is illegal",
             ));
         };

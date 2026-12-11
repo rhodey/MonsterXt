@@ -447,7 +447,7 @@ impl<G: Guest> Apply<G> {
                 if digest_checkpoint(&run, seq, &self.module_hash, &installed)? != checkpoint_digest
                 {
                     return Err(Error::new(
-                        Code::MonsterCorrupt,
+                        Code::RepairFailed,
                         "installed checkpoint digest differs",
                     ));
                 }

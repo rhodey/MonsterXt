@@ -30,7 +30,7 @@ class ProtocolStore {
   }
 
   install(bytes, run, seq, expectedHash) {
-    util.validate(util.schemas.digest, expectedHash, 'DB1 digest')
+    util.validate(util.schemas.digest, expectedHash, 'DB1 digest', Err.MONSTER_ILLEGAL)
     const next = new SQLiteLog(this.opts)
     const election = { ...this.log.elec }
     try {

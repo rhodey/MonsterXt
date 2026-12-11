@@ -222,7 +222,7 @@ class MonsterApply extends EventEmitter {
         ? this.guest.memoryHash()
         : util.hash(this.guest.snapshot())
       if (!utilm.digestCheckpoint(run, seq, this.moduleHash, ramHash).equals(message.checkpointDigest)) {
-        throw new Err.ErrorWithCode('installed checkpoint digest differs', Err.MONSTER_CORRUPT)
+        throw new Err.ErrorWithCode('installed checkpoint digest differs', Err.REPAIR_FAILED)
       }
       this._run = run
       this._seq = seq
@@ -290,6 +290,7 @@ class MonsterApply extends EventEmitter {
         this._ack(message, result)
       } catch (err) {
         this._throwIfStopped()
+        if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }
         throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ')
       } finally {
         if (this._work === work) { this._work = null }

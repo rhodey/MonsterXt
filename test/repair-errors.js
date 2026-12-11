@@ -120,24 +120,23 @@ test('repair hardening: applyControl guards, pumpLeader guards, and RepairTarget
     leader.stopped = false
     leader.repair = null
 
-    // 3. RepairTarget rejects negative seq on repair_request ACK and negative/mismatched seq on repair_status ACK.
+    // 3. RepairTarget warns with RPC_ILLEGAL and retries (without crashing Proc) on negative/mismatched seq.
     const targetNode = f.nodes.get('c')
     const run = leader.run
     const digest = Buffer.alloc(16, 1)
+    const warnings = []
+    targetNode.engine.warn = err => warnings.push(err)
     f.queue.length = 0
     f.input('c', engine => engine.repairTarget.start('a', { run }))
     const req1 = f.queue.find(item => item.from === 'c' && item.message.type === 'repair_request')
     t.ok(req1, 'target sends repair_request')
-    t.throws(
-      () => {
-        f.input('c', engine => engine.receive('a', {
-          from: 'a', type: 'ack', cid: req1.message.cid, run, term: leader.term, seq: -1n, ready: false,
-        }))
-        f.flush()
-      },
-      err => err.code === Err.RPC_ILLEGAL,
-      'RepairTarget rejects negative seq on repair_request ACK',
-    )
+    f.queue.length = 0
+    f.input('c', engine => engine.receive('a', {
+      from: 'a', type: 'ack', cid: req1.message.cid, run, term: leader.term, seq: -1n, ready: false,
+    }))
+    t.equal(targetNode.engine.fatalError, null, 'negative seq on repair_request ACK does not crash target')
+    t.equal(warnings.at(-1)?.code, Err.RPC_ILLEGAL, 'negative seq warns with RPC_ILLEGAL')
+    t.ok(targetNode.engine.repairTarget.active?.retry !== null, 'negative seq schedules retry')
     targetNode.engine.repairTarget.close()
     f.queue.length = 0
     f.input('c', engine => engine.repairTarget.start('a', { run }))
@@ -148,17 +147,15 @@ test('repair hardening: applyControl guards, pumpLeader guards, and RepairTarget
     }))
     const statusReq = f.queue.find(item => item.from === 'c' && item.message.type === 'repair_status')
     t.ok(statusReq, 'target sends repair_status after valid repair_request ACK')
-    t.throws(
-      () => {
-        f.input('c', engine => engine.receive('a', {
-          from: 'a', type: 'ack', cid: statusReq.message.cid, run, term: leader.term,
-          seq: 6n, ready: true, checkpointDigest: digest, db1Hash: digest,
-          db1Pages: 1, repairPages: 1, ramSize: 0,
-        }))
-      },
-      err => err.code === Err.RPC_ILLEGAL,
-      'RepairTarget rejects mismatched seq on repair_status ACK',
-    )
+    warnings.length = 0
+    f.input('c', engine => engine.receive('a', {
+      from: 'a', type: 'ack', cid: statusReq.message.cid, run, term: leader.term,
+      seq: 6n, ready: true, checkpointDigest: digest, db1Hash: digest,
+      db1Pages: 1, repairPages: 1, ramSize: 0,
+    }))
+    t.equal(targetNode.engine.fatalError, null, 'mismatched seq on repair_status ACK does not crash target')
+    t.equal(warnings.at(-1)?.code, Err.RPC_ILLEGAL, 'mismatched seq warns with RPC_ILLEGAL')
+    t.ok(targetNode.engine.repairTarget.active?.retry !== null, 'mismatched seq schedules retry')
   } finally { f.close() }
   t.end()
 })

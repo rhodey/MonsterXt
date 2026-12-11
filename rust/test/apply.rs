@@ -242,8 +242,8 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
 #[test]
 fn installation_checks_final_memory_and_module_identity() {
     for (bad_swap, module_hash, expected) in [
-        (true, [7; 16], Code::MonsterCorrupt),
-        (false, [8; 16], Code::MonsterCorrupt),
+        (true, [7; 16], Code::RepairFailed),
+        (false, [8; 16], Code::RepairFailed),
     ] {
         let mut target = owner(Counter {
             bad_swap,

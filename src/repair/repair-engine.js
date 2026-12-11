@@ -177,12 +177,15 @@ class RepairEngine extends MonsterEngine {
     util.validate(util.schemas.hash, reply.ramHash, 'repair RAM hash')
     util.validate(util.schemas.hash, reply.moduleHash, 'repair module hash')
     if (
-      reply.run !== this.run ||
-      reply.seq !== repair.seq ||
+      typeof reply.run !== 'string' ||
+      typeof reply.seq !== 'bigint' ||
       !Number.isSafeInteger(reply.size) ||
       reply.size < 0
     ) {
-      throw failure('repair RAM pin result is illegal', Err.MONSTER_ILLEGAL)
+      throw failure('repair RAM pin result is illegal', Err.RPC_ILLEGAL)
+    }
+    if (reply.run !== this.run || reply.seq !== repair.seq) {
+      throw failure('repair RAM pin result differs', Err.MONSTER_ILLEGAL)
     }
     repair.image = {
       checkpointDigest: digestCheckpoint(this.run, repair.seq, reply.moduleHash, reply.ramHash),

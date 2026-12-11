@@ -233,6 +233,23 @@ impl Engine {
         error: Option<Error>,
         reply: Option<Rpc>,
     ) -> Result<()> {
+        match self.target_response_inner(ctx, id, op, error, reply) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == Some(Code::RpcIllegal) => {
+                self.warn(ctx, err);
+                self.retry_target(ctx, id, op)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    fn target_response_inner(
+        &mut self,
+        ctx: &mut Context<'_>,
+        id: u64,
+        op: TargetOp,
+        error: Option<Error>,
+        reply: Option<Rpc>,
+    ) -> Result<()> {
         let Some(target) = self.repair.target.as_mut().filter(|target| target.id == id) else {
             return Ok(());
         };

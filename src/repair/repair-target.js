@@ -70,11 +70,16 @@ class RepairTarget {
           attempt.retry = engine.executor.after(engine.retryms, () => this.request(message, complete))
           return
         }
-        if (reply.run !== attempt.run) {
-          engine.fatal(new Err.ErrorWithCode('repair run differs', Err.REPAIR_NO_REPL))
-          return
+        try {
+          complete(reply)
+        } catch (error) {
+          if (error?.code === Err.RPC_ILLEGAL) {
+            engine.warn(error)
+            attempt.retry = engine.executor.after(engine.retryms, () => this.request(message, complete))
+            return
+          }
+          throw error
         }
-        complete(reply)
       })
     attempt.requests.add(cid)
   }

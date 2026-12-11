@@ -398,10 +398,17 @@ fn repair_begin_while_cmd_is_pending_is_corrupt() {
     );
 }
 #[test]
-fn target_rejects_negative_and_mismatched_repair_seq() {
+fn target_warns_and_retries_on_negative_and_mismatched_repair_seq() {
     use monsterxt::rpc::ReplyFields;
-    // Negative seq on repair_request ACK
+    use std::{cell::RefCell, rc::Rc};
+
+    // Negative seq on repair_request ACK warns with RpcIllegal and retries without crashing Proc.
     let mut p = Protocol::new(&["a", "b", "c"], Options::default());
+    let warnings = Rc::new(RefCell::new(Vec::new()));
+    let w = warnings.clone();
+    p.procs[0]
+        .diagnostics
+        .on_warn(move |err| w.borrow_mut().push(err.code));
     let run = run_id("b");
     let out = p.peer(
         "b",
@@ -432,13 +439,21 @@ fn target_rejects_negative_and_mismatched_repair_seq() {
             },
         },
     );
-    assert_eq!(
-        p.procs[0].fatal_error().and_then(|e| e.code),
-        Some(Code::RpcIllegal)
+    assert!(p.procs.iter().all(|proc| proc.is_open() && proc.fatal_error().is_none()));
+    assert_eq!(warnings.borrow().last().copied(), Some(Some(Code::RpcIllegal)));
+    let retry_out = p.at(p.now + 200);
+    assert!(
+        rpc(&retry_out, "b", "repair_request").cid().is_some(),
+        "negative seq schedules bounded retry"
     );
 
-    // Mismatched seq between repair_request ACK and repair_status ACK
+    // Mismatched seq between repair_request ACK and repair_status ACK warns and retries cleanly.
     let mut p2 = Protocol::new(&["a", "b", "c"], Options::default());
+    let warnings2 = Rc::new(RefCell::new(Vec::new()));
+    let w2 = warnings2.clone();
+    p2.procs[0]
+        .diagnostics
+        .on_warn(move |err| w2.borrow_mut().push(err.code));
     let out2 = p2.peer(
         "b",
         Some(run.clone()),
@@ -487,8 +502,11 @@ fn target_rejects_negative_and_mismatched_repair_seq() {
             },
         },
     );
-    assert_eq!(
-        p2.procs[0].fatal_error().and_then(|e| e.code),
-        Some(Code::RpcIllegal)
+    assert!(p2.procs.iter().all(|proc| proc.is_open() && proc.fatal_error().is_none()));
+    assert_eq!(warnings2.borrow().last().copied(), Some(Some(Code::RpcIllegal)));
+    let retry_status = p2.at(p2.now + 200);
+    assert!(
+        rpc(&retry_status, "b", "repair_status").cid().is_some(),
+        "mismatched seq schedules bounded status retry"
     );
 }
