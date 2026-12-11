@@ -1,6 +1,6 @@
 # MonsterXt
 
-[MonsterXt](https://github.com/rhodey/MonsterXt) for Rust lives here.
+MonsterXt lives [here](https://github.com/rhodey/MonsterXt).
 
 MonsterXt is architected around 4 processes: Gate, Proc A/B, Apply and `send` and `localSend` for IPC.
 
