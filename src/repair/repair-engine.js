@@ -37,7 +37,7 @@ class RepairEngine extends MonsterEngine {
     this.term = this.log.elec.term
     this.votedFor = this.log.elec.votedFor
     this.appliedSeq = this.commitSeq = seq
-    this.commitTerm = this.entry(seq)?.term ?? 0n
+    this.commitTerm = this.log.termAt(seq) ?? 0n
     this.pendingApply = this.pendingCommand = null
     this.repairState = Err.REPAIR_NONE
     this.ready = true

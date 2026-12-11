@@ -61,7 +61,7 @@ class RaftEngine {
     this.term = this.log.elec.term
     this.votedFor = this.log.elec.votedFor
     this.commitSeq = this.store.load().applied_seq
-    this.commitTerm = this.commitSeq >= 0n ? (this.entry(this.commitSeq)?.term ?? -1n) : -1n
+    this.commitTerm = this.commitSeq >= 0n ? (this.log.termAt(this.commitSeq) ?? -1n) : -1n
     this.appliedSeq = this.commitSeq
     this.requests = new Map()
     this.replication = new Map()
@@ -454,11 +454,11 @@ class RaftEngine {
     if (seq <= this.commitSeq) {
       return
     }
-    const record = this.entry(seq)
-    if (!record) {
+    const term = this.log.termAt(seq)
+    if (term === null) {
       throw failure(`check commit ${seq} not found`, Err.LOG_CORRUPT)
     }
-    if (record.term !== this.term) {
+    if (term !== this.term) {
       return
     }
     this.advanceCommit(seq)
@@ -585,8 +585,8 @@ class RaftEngine {
       this.warn(failure(`replication wants forgotten ${requiredSeq} have ${this.log.begin}`, Err.REPL_FORGOT))
       return
     }
-    const previous = seqP < 0n ? null : this.entry(seqP)
-    if (seqP >= 0n && !previous) {
+    const termP = seqP < 0n ? -1n : this.log.termAt(seqP)
+    if (seqP >= 0n && termP === null) {
       throw failure(`replication predecessor ${seqP} not found`, Err.LOG_CORRUPT)
     }
     const data = []
@@ -617,7 +617,7 @@ class RaftEngine {
       type: 'append',
       term,
       seqP,
-      termP: previous?.term ?? -1n,
+      termP,
       commitSeq: this.commitSeq,
       data,
       repairRequired: false,
@@ -747,8 +747,8 @@ class RaftEngine {
           this.rpcError(from, cid, err)
           return
         }
-        const prev = this.entry(seqP)
-        if ((seqP >= 0n && !prev) || (seqP < 0n ? -1n : prev.term) !== termP) {
+        const prev = this.log.termAt(seqP)
+        if ((seqP >= 0n && prev === null) || (seqP < 0n ? -1n : prev) !== termP) {
           this.rpcError(from, cid, failure(`predecessor mismatch at ${seqP}`, Err.REPL_BACKTRACK), {
             logSeq: this.seq
           })
@@ -786,12 +786,12 @@ class RaftEngine {
 
   advanceCommit(seq) {
     if (seq <= this.commitSeq) return
-    const record = this.entry(seq)
-    if (!record) {
+    const term = this.log.termAt(seq)
+    if (term === null) {
       throw failure(`advance commit ${seq} not found`, Err.LOG_CORRUPT)
     }
     this.commitSeq = seq
-    this.commitTerm = record.term
+    this.commitTerm = term
     this.event('commit', { seq })
     this.executor.enqueue(() => this.applyNextReady())
   }

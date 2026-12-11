@@ -434,12 +434,7 @@ impl Engine {
         self.voted_for = store.log.election.voted_for.clone();
         self.applied_seq = seq;
         self.commit_seq = seq;
-        self.commit_term = store
-            .log
-            .range(seq, seq, 1)?
-            .into_iter()
-            .next()
-            .map_or(0, |row| row.term);
+        self.commit_term = store.log.term_at(seq)?.unwrap_or(0);
         self.pending_apply = None;
         self.pending_command = None;
         self.repair_state = 0;

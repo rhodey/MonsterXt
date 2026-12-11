@@ -333,15 +333,33 @@ fn log_is_private_exclusive_and_tracks_entry_terms() -> Result<()> {
     )?;
     a.db()?.execute_batch("COMMIT")?;
     assert_eq!(a.term, 6);
+    assert_eq!(a.term_at(-1)?, None);
+    assert_eq!(a.term_at(0)?, Some(0));
+    assert_eq!(a.term_at(5)?, Some(5));
+    assert_eq!(a.term_at(6)?, Some(6));
+    assert_eq!(a.term_at(7)?, None);
     assert_eq!(a.iter(0)?.collect::<Result<Vec<_>>>()?.len(), 7);
     assert_eq!(a.sizes(0, 3)?, [0, 1, 1]);
     a.db()?.execute("DELETE FROM raft_log WHERE seq=2", [])?;
+    assert_eq!(a.term_at(2)?, None);
     assert_eq!(a.range(1, 4, 4).unwrap_err().code, Some(Code::LogCorrupt));
     assert_eq!(a.sizes(1, 4).unwrap_err().code, Some(Code::LogCorrupt));
     assert_eq!(a.sizes(2, 4).unwrap_err().code, Some(Code::LogCorrupt));
     a.trim(1)?;
     assert_eq!(a.seq, 1);
     assert_eq!(a.term, 1);
+    assert_eq!(a.term_at(0)?, Some(0));
+    assert_eq!(a.term_at(1)?, Some(1));
+    assert_eq!(a.term_at(2)?, None);
+    a.append(
+        &LogEntry {
+            term: 9,
+            entry: vec![9],
+        },
+        None,
+    )?;
+    assert_eq!(a.term_at(1)?, Some(1));
+    assert_eq!(a.term_at(2)?, Some(9));
     a.election(3, Some("B".into()))?;
     a.close()?;
     a.open(|_| Ok(()))?;

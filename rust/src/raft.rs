@@ -377,10 +377,11 @@ impl Engine {
         if seq <= self.commit_seq {
             return Ok(());
         }
-        let record = self
-            .entry(ctx, seq)?
-            .ok_or_else(|| Error::new(Code::LogCorrupt, format!("check commit {seq} not found")))?;
-        if record.term != self.term {
+        let term =
+            ctx.store.log.term_at(seq)?.ok_or_else(|| {
+                Error::new(Code::LogCorrupt, format!("check commit {seq} not found"))
+            })?;
+        if term != self.term {
             return Ok(());
         }
         self.advance_commit(ctx, seq)?;
@@ -570,17 +571,16 @@ impl Engine {
             );
             return Ok(());
         }
-        let previous = if seq_p < 0 {
-            None
+        let term_p = if seq_p < 0 {
+            -1
         } else {
-            Some(self.entry(ctx, seq_p)?.ok_or_else(|| {
+            ctx.store.log.term_at(seq_p)?.ok_or_else(|| {
                 Error::new(
                     Code::LogCorrupt,
                     format!("replication predecessor {seq_p} not found"),
                 )
-            })?)
+            })?
         };
-        let term_p = previous.map_or(-1, |row| row.term);
         let mut bytes = 0usize;
         let mut rows = 0usize;
         for size in ctx.store.log.sizes(begin, self.opts.rpc_max)? {
@@ -934,14 +934,11 @@ impl Engine {
                     self.rpc_error(ctx, from, cid, error, None);
                     return Ok(());
                 }
-                let previous = self.entry(ctx, seq_p)?;
+                let previous = ctx.store.log.term_at(seq_p)?;
                 let have_term = if seq_p < 0 {
                     -1
                 } else {
-                    match &previous {
-                        Some(row) => row.term,
-                        None => -2,
-                    }
+                    previous.unwrap_or(-2)
                 };
                 if (seq_p >= 0 && previous.is_none()) || have_term != term_p {
                     self.rpc_error(
@@ -1006,11 +1003,11 @@ impl Engine {
     }
     fn advance_commit(&mut self, ctx: &mut Context<'_>, seq: i64) -> Result<()> {
         if seq > self.commit_seq {
-            let record = self.entry(ctx, seq)?.ok_or_else(|| {
+            let term = ctx.store.log.term_at(seq)?.ok_or_else(|| {
                 Error::new(Code::LogCorrupt, format!("advance commit {seq} not found"))
             })?;
             self.commit_seq = seq;
-            self.commit_term = record.term;
+            self.commit_term = term;
             self.event(
                 ctx,
                 Event::Commit {
