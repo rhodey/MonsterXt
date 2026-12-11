@@ -31,7 +31,11 @@ impl Default for RepairOptions {
 }
 impl RepairOptions {
     pub fn validate(&self) -> Result<()> {
-        if self.pages == 0 || self.timeout == 0 || self.timeout > i64::MAX as u64 {
+        if self.pages == 0
+            || self.pages > 0xffff_fffe
+            || self.timeout == 0
+            || self.timeout > i64::MAX as u64
+        {
             Err(Error::new(
                 Code::ArgumentIllegal,
                 "repair options must be positive",

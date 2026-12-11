@@ -389,3 +389,73 @@ fn log_overflow_and_missing_trailing_range_are_bounded() -> Result<()> {
     assert!(!restored.is_open());
     Ok(())
 }
+
+#[test]
+fn protocol_local_and_repair_validators_enforce_boundaries() {
+    use monsterxt::{
+        local::{Input, OrderedInput},
+        protocol::{ApplyFailure, ApplyReply, Event, State, Status},
+        repair::types::RepairOptions,
+    };
+
+    let cid = "0123456789abcdef0123456789abcdef".to_owned();
+    let nodes = vec!["a".into(), "b".into(), "c".into()];
+
+    let bad_apply = OrderedInput {
+        cid,
+        tick_count: 1,
+        timems: 10,
+        input: Input::ApplyResult {
+            reply: ApplyReply::Failure(ApplyFailure {
+                cid: "short".into(),
+                tick_count: 1,
+                error: Error::new(Code::ApplyError, "fail"),
+            }),
+        },
+    };
+    assert_eq!(bad_apply.validate().unwrap_err().code, Some(Code::RpcIllegal));
+
+    assert_eq!(
+        RepairOptions {
+            pages: u32::MAX,
+            timeout: 1_000,
+        }
+        .validate()
+        .unwrap_err()
+        .code,
+        Some(Code::ArgumentIllegal)
+    );
+
+    let status = Status {
+        state: State::Leader,
+        leader: Some("a".into()),
+        term: 1,
+        seq: 2,
+        commit_seq: 2,
+        followers: vec!["b".into(), "c".into()],
+        run: Some("0000000000000001".into()),
+    };
+    let overlap = Event::Sync {
+        status: status.clone(),
+        cmd_seq: 1,
+        sync_seq: 2,
+        quorum: true,
+        agree: vec!["a".into(), "b".into()],
+        disagree: vec!["b".into()],
+        values: None,
+    };
+    assert_eq!(overlap.validate(&nodes, "a").unwrap_err().code, Some(Code::RpcIllegal));
+    let bogus_no_quorum = Event::Sync {
+        status,
+        cmd_seq: 1,
+        sync_seq: 2,
+        quorum: false,
+        agree: vec!["a".into()],
+        disagree: vec!["b".into(), "c".into()],
+        values: None,
+    };
+    assert_eq!(
+        bogus_no_quorum.validate(&nodes, "a").unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+}

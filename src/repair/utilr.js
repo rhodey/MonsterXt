@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import * as Err from '../error.js'
-import { schemas, validate } from '../util.js'
+import { schemas, validate, asBuffer } from '../util.js'
 
 const requestSchema = z.looseObject({ type: z.string(), cid: schemas.cid })
 const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
@@ -55,6 +55,7 @@ function normalizeRepairOptions(opts = {}) {
   if (
     !Number.isSafeInteger(repairPages) ||
     repairPages < 1 ||
+    repairPages > 0xffff_fffe ||
     !Number.isSafeInteger(repairTimeout) ||
     repairTimeout < 1
   ) {
@@ -65,7 +66,8 @@ function normalizeRepairOptions(opts = {}) {
 
 function validateRepairInstallResult(message, request) {
   validate(installResultSchema, message, 'DB1 install ACK')
-  if (message.run !== request.run || message.seq !== request.seq || !message.digest.equals(request.digest)) {
+  if (message.run !== request.run || message.seq !== request.seq ||
+      !asBuffer(message.digest).equals(asBuffer(request.digest))) {
     throw new Err.ErrorWithCode('DB1 install completion does not match request', Err.MONSTER_ILLEGAL)
   }
 }

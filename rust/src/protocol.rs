@@ -120,6 +120,12 @@ impl Event {
             } if *cmd_seq >= 0 && *sync_seq >= 0 => {
                 validate_members(agree, nodes, None, Code::RpcIllegal)?;
                 validate_members(disagree, nodes, None, Code::RpcIllegal)?;
+                if (!*quorum && !agree.is_empty()) || agree.iter().any(|id| disagree.contains(id)) {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "sync event decision is illegal",
+                    ));
+                }
                 if !*quorum && values.is_some() {
                     return Err(Error::new(
                         Code::RpcIllegal,

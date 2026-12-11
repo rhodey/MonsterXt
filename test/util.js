@@ -1,8 +1,10 @@
 import test from 'tape'
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { oneShot, raftSchemas, schemas, validate } from '../src/util.js'
+import { oneShot, raftSchemas, schemas, validate, CMD_CHK_BYTES } from '../src/util.js'
 import { readMeta } from '../src/utils.js'
+import * as utilm from '../src/utilm.js'
+import * as utilr from '../src/repair/utilr.js'
 import * as Err from '../src/error.js'
 
 test('oneShot preserves its first resolution', async (t) => {
@@ -74,5 +76,32 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   } finally {
     db.close()
   }
+
+  // validateEvent rejects prototype keys and invalid sync decisions.
+  const nodes = ['a', 'b', 'c']
+  const status = {
+    state: 'leader', leader: 'a', term: 1n, seq: 2n,
+    commitSeq: 2n, followers: ['b', 'c'], run: '0000000000000001',
+  }
+  t.throws(() => utilm.validateEvent({ type: 'toString', status }, nodes, 'a'),
+    (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => utilm.validateEvent({
+    type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: true,
+    agree: ['a', 'b'], disagree: ['b'], values: [Buffer.alloc(0)],
+  }, nodes, 'a'), (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => utilm.validateEvent({
+    type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: false,
+    agree: ['a'], disagree: ['b', 'c'], values: null,
+  }, nodes, 'a'), (err) => err.code === Err.RPC_ILLEGAL)
+
+  // validateRepairInstallResult handles plain Uint8Array digests and normalizeRepairOptions caps repairPages.
+  const digest = new Uint8Array(CMD_CHK_BYTES).fill(7)
+  const req = { run: '0000000000000001', seq: 1n, digest: Buffer.from(digest) }
+  t.doesNotThrow(() => utilr.validateRepairInstallResult({ run: req.run, seq: 1n, digest }, req))
+  t.throws(() => utilr.validateRepairInstallResult({
+    run: req.run, seq: 1n, digest: new Uint8Array(CMD_CHK_BYTES).fill(8),
+  }, req), (err) => err.code === Err.MONSTER_ILLEGAL)
+  t.throws(() => utilr.normalizeRepairOptions({ repairPages: 0xffff_ffff }),
+    (err) => err.code === Err.ARGUMENT_ILLEGAL)
   t.end()
 })
