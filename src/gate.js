@@ -212,6 +212,9 @@ class Gate extends EventEmitter {
     if (!this.isOpen) { throw this._shutdownError ?? nodeClosed() }
     if (this._drainWork !== null) { throw new Err.ErrorWithCode('node draining', Err.DRAINING) }
     if (!Buffer.isBuffer(data)) { throw illegal('data must be buffer') }
+    if (utilm.commandBytes([data], this.nodes.length) > wire.maxFrameBytes()) {
+      throw illegal('command items are illegal')
+    }
     const result = await this._clientApiCall('append', { items: [data] })
     return [result.run, result.cmdSeq, result.results[0][1]]
   }
@@ -226,6 +229,9 @@ class Gate extends EventEmitter {
       if (!Object.hasOwn(items, i) || !Buffer.isBuffer(items[i])) {
         throw illegal('data must be non-empty array of buffers')
       }
+    }
+    if (utilm.commandBytes(items, this.nodes.length) > wire.maxFrameBytes()) {
+      throw illegal('command items are illegal')
     }
     const result = await this._clientApiCall('append', { items })
     return [result.run, result.cmdSeq, result.results.map(([, value]) => value)]

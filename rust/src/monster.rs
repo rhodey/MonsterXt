@@ -3,7 +3,7 @@ use crate::wire::Digest;
 use crate::{
     engine::*,
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
+    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State, command_bytes},
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage, wire,
 };
@@ -14,12 +14,6 @@ pub(crate) const REPAIR_NONE: i64 = 0;
 const REPAIR_NO_REPL: i64 = Code::RepairNoRepl.number();
 const REPAIR_NO_QUORUM: i64 = Code::RepairNoQuorum.number();
 const REPAIR_OUTSIDE: i64 = Code::RepairOutside.number();
-fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
-    items.iter().fold(
-        64usize.saturating_add(9usize.saturating_mul(nodes)),
-        |total, item| total.saturating_add(item.len()).saturating_add(5),
-    )
-}
 
 impl Engine {
     fn repair_error(&self, state: Option<i64>) -> Error {
@@ -748,7 +742,7 @@ impl Engine {
         let validation = self.available().and_then(|()| {
             if command_bytes(&request.items, self.nodes.len()) > max_bytes {
                 Err(Error::new(
-                    Code::ArgumentIllegal,
+                    Code::RpcIllegal,
                     "command items are illegal",
                 ))
             } else if self.state != State::Leader && self.leader.is_none() {

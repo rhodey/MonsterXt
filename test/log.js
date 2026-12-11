@@ -76,7 +76,7 @@ test('append and trim validate arguments', (t) => {
       t.fail(`${label} should throw`)
     } catch (err) {
       t.match(err.message, message, `${label} explains the invalid argument`)
-      t.equal(err.code, ARGUMENT_ILLEGAL, `${label} has ARGUMENT_ILLEGAL code`)
+      t.equal(err.code, RAFT_ILLEGAL, `${label} has RAFT_ILLEGAL code`)
       t.equal(err.sqlCode, null, `${label} has no SQLite code`)
     }
   }
@@ -108,7 +108,7 @@ test('append and trim validate arguments', (t) => {
     log.trim(-2n)
     t.fail('invalid trim sequence should throw')
   } catch (err) {
-    t.equal(err.code, ARGUMENT_ILLEGAL, 'caller sequence has ARGUMENT_ILLEGAL code')
+    t.equal(err.code, RAFT_ILLEGAL, 'caller sequence has RAFT_ILLEGAL code')
     t.equal(err.sqlCode, null, 'caller sequence has no SQLite code')
   }
   t.end()
@@ -136,10 +136,10 @@ test('append prevalidates every record before writing', (t) => {
   log._statements.insert.run = (...args) => { writes++; return insert(...args) }
   try {
     for (const [name, record] of cases) {
-      t.throws(() => log.append(record), (err) => err.code === ARGUMENT_ILLEGAL,
+      t.throws(() => log.append(record), (err) => err.code === RAFT_ILLEGAL,
         `append rejects ${name}`)
       t.throws(() => log.appendBatch([toEntry('valid'), record]),
-        (err) => err.code === ARGUMENT_ILLEGAL, `batch rejects ${name}`)
+        (err) => err.code === RAFT_ILLEGAL, `batch rejects ${name}`)
     }
   } finally {
     delete log.db.exec

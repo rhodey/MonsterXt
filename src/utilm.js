@@ -122,10 +122,13 @@ function validateSyncEntry(node, entry) {
   }
   return { agree: entry.agree, disagree: entry.disagree }
 }
-function validateCommandResult(msg, count) {
+const commandBytes = (items, nodes) =>
+  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
+
+function validateCommandResult(msg, count, lengthCode = Err.MONSTER_ILLEGAL) {
   validate(monsterSchemas.commandResult, msg, 'command result')
   if (msg.results.length !== count)
-    throw new Err.ErrorWithCode('command result count is illegal', Err.MONSTER_ILLEGAL)
+    throw new Err.ErrorWithCode('command result count is illegal', lengthCode)
   return msg
 }
 const validateOutcomeRequestMsg = (msg) => validate(monsterSchemas.outcomeRequest, msg, 'outcome request')
@@ -215,7 +218,7 @@ function parseProcRequest(message, id, nodes) {
 export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
-  parseOutput, validateEvent, validateCommandResult, decodeEntry,
+  parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
   asBuffer, digestCheckpoint, digestCmd, digestEntry, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg, validateCmdEntry, validateSyncEntry,
   normalizeKeepOptions,

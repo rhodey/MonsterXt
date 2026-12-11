@@ -397,6 +397,12 @@ pub fn validate_members(
         Ok(())
     }
 }
+pub(crate) fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
+    items.iter().fold(
+        64usize.saturating_add(9usize.saturating_mul(nodes)),
+        |total, item| total.saturating_add(item.len()).saturating_add(5),
+    )
+}
 pub fn membership(
     id: &str,
     nodes: Vec<String>,

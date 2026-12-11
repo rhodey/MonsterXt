@@ -1241,3 +1241,23 @@ test('Gate appendBatch rejects sparse arrays', async (t) => {
   }
   t.end()
 })
+
+test('Gate rejects oversized commands with ARGUMENT_ILLEGAL before local IPC', async (t) => {
+  let sent = 0
+  const h = harness({
+    local({ message }) {
+      if (message.type === 'append') { sent++ }
+      return false
+    },
+  })
+  try {
+    await h.gate.open()
+    const large = Buffer.alloc(1)
+    Object.defineProperty(large, 'byteLength', { value: 999_999_000 })
+    await assert.rejects(h.gate.append(large), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch([large]), { code: Err.ARGUMENT_ILLEGAL })
+    t.equal(sent, 0, 'oversized command is rejected at Gate without sending IPC')
+    t.ok(h.gate.isOpen, 'rejected oversized command leaves Gate open')
+  } finally { await h.gate.close() }
+  t.end()
+})

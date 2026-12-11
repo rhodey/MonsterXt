@@ -1181,3 +1181,38 @@ async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn gate_rejects_oversized_append_with_argument_illegal_and_internal_codes_stay_classified() {
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            let oversized = Bytes::from(vec![0u8; 64 * 1024 * 1024]);
+            assert_eq!(
+                h.gate.append(oversized.clone()).await.unwrap_err().code,
+                Some(Code::ArgumentIllegal)
+            );
+            assert_eq!(
+                h.gate
+                    .append_batch(vec![oversized])
+                    .await
+                    .unwrap_err()
+                    .code,
+                Some(Code::ArgumentIllegal)
+            );
+            assert!(h.gate.is_open());
+            assert!(h.local.try_recv().is_err());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+
+    assert_eq!(
+        monsterxt::random::Random::new([0; 16]).unwrap_err().code,
+        Some(Code::MonsterIllegal)
+    );
+    let mut rng = monsterxt::random::Random::new([1; 16]).unwrap();
+    assert_eq!(rng.int(5, 2).unwrap_err().code, Some(Code::MonsterIllegal));
+}
