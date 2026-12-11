@@ -591,6 +591,7 @@ fn spawnFlightBridge(
     io: std.Io,
     bridge_bin: []const u8,
     cfg: Config,
+    resume_live: bool,
 ) !sys.pid_t {
     var hz_s: [16]u8 = undefined;
     const hz = try std.fmt.bufPrint(&hz_s, "{d}", .{cfg.hz});
@@ -607,7 +608,9 @@ fn spawnFlightBridge(
         try argv.append(alloc, "--xt");
         try argv.append(alloc, spec);
     }
-    if (!cfg.teleport) {
+    if (resume_live) {
+        try argv.append(alloc, "--resume");
+    } else if (!cfg.teleport) {
         try argv.append(alloc, "--no-teleport");
     }
     try argv.append(alloc, "--time");
@@ -790,8 +793,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).
+    var bridge_slot: ?usize = null;
     if (!cfg.no_xplane) {
-        const pid = try spawnFlightBridge(alloc, io, bridge_bin, cfg);
+        const pid = try spawnFlightBridge(alloc, io, bridge_bin, cfg, false);
+        bridge_slot = spawned.items.len;
         try spawned.append(alloc, pid);
     }
 
@@ -940,6 +945,7 @@ pub fn main(init: std.process.Init) !void {
     var chaos_busy_until_ms: u64 = 0;
     var bridge_ready_sent = false;
     var last_ready_send_ms: u64 = 0;
+    var next_bridge_spawn_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [3]posix.pollfd = undefined;
@@ -947,7 +953,7 @@ pub fn main(init: std.process.Init) !void {
 
     while (!sys.stop_requested.load(.acquire)) {
         const now = sys.nowMs();
-        if (cfg.seconds > 0 and (now - start_ms) >= cfg.seconds * 1000) break;
+        if (cfg.seconds > 0 and (now -| start_ms) >= cfg.seconds * 1000) break;
 
         pollfds[0] = .{ .fd = dir_udp, .events = posix.POLL.IN, .revents = 0 };
         pollfds[1] = .{ .fd = ft_udp, .events = posix.POLL.IN, .revents = 0 };
@@ -959,6 +965,30 @@ pub fn main(init: std.process.Init) !void {
         _ = posix.poll(pollfds[0..nfds], 10) catch 0;
         const t = sys.nowMs();
         hud.tick();
+
+        // 0. Supervise flight-bridge: if it ever exits unexpectedly, respawn immediately in --resume mode
+        //    so X-Plane never loses control or gets stuck with override_joystick=1.
+        if (bridge_slot) |bslot| {
+            const bpid = spawned.items[bslot];
+            if (bpid > 0 and sys.reapNonBlock(bpid)) {
+                spawned.items[bslot] = 0;
+                next_bridge_spawn_ms = t +| 250;
+                logCallout("[demo] flight-bridge exited unexpectedly (pid={d}) — respawning", .{bpid});
+            }
+            if (spawned.items[bslot] == 0 and t >= next_bridge_spawn_ms) {
+                const resume_live = ever_unpaused or bridge_ready_sent;
+                if (spawnFlightBridge(alloc, io, bridge_bin, cfg, resume_live)) |new_pid| {
+                    spawned.items[bslot] = new_pid;
+                    logLine("[demo] flight-bridge respawned (pid={d}, resume={s})", .{
+                        new_pid,
+                        if (resume_live) "true" else "false",
+                    });
+                } else |err| {
+                    next_bridge_spawn_ms = t +| 1000;
+                    logLine("[demo] flight-bridge respawn failed: {any}", .{err});
+                }
+            }
+        }
 
         // 1. Restore expired IMU corruption, leader-only RF drop, & RF blackout timers.
         if (corrupt_imu_node != null and t >= corrupt_imu_until_ms) {
@@ -1166,13 +1196,13 @@ pub fn main(init: std.process.Init) !void {
                         .crc32 = out.crc32,
                     });
                     if (vote.crc_bad) {
-                        if (t - last_out_crc_log_ms >= 2000) {
+                        if ((t -| last_out_crc_log_ms) >= 2000) {
                             last_out_crc_log_ms = t;
                             logLine("[XT-FC] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped (2/3 majority flying)", .{ from, m.seq });
                         }
                         continue;
                     }
-                    if (vote.disagreed and t - last_out_disagree_log_ms >= 2000) {
+                    if (vote.disagreed and (t -| last_out_disagree_log_ms) >= 2000) {
                         last_out_disagree_log_ms = t;
                         logLine("[XT-FC] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)", .{ from, m.seq });
                     }
@@ -1262,7 +1292,7 @@ pub fn main(init: std.process.Init) !void {
                 const kind_s = m.kind orelse "?";
                 const detail_s = m.detail orelse "";
                 if (std.mem.eql(u8, kind_s, "imu_crc_bad")) {
-                    if (t - last_imu_crc_log_ms < 2000) continue;
+                    if ((t -| last_imu_crc_log_ms) < 2000) continue;
                     last_imu_crc_log_ms = t;
                 }
                 logLine("[XT-FC] FAULT xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
@@ -1273,7 +1303,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 4. Synthesize 30 Hz IMU frames in headless --no-xplane mode.
-        if (cfg.no_xplane and (t - last_synth_ms) >= synth_period_ms) {
+        if (cfg.no_xplane and (t -| last_synth_ms) >= synth_period_ms) {
             last_synth_ms = t;
             synth_tick += 1;
             const dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
@@ -1293,14 +1323,14 @@ pub fn main(init: std.process.Init) !void {
                 logLine("[demo] Clusters ready — {s}auto-unpausing X-Plane", .{
                     if (cfg.teleport) "teleported to SF Bay (9000ft / 350kt), " else "",
                 });
-            } else if (sim.paused and !ever_unpaused and (t - last_ready_send_ms) >= 1000) {
+            } else if (sim.paused and !ever_unpaused and (t -| last_ready_send_ms) >= 1000) {
                 last_ready_send_ms = t;
                 sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"ready_to_fly\"}}", .{});
             }
         }
 
         // 5. Log stale control notice when flight-bridge centers stick during election.
-        const control_fresh = if (last_control_ms) |at| (t - at) < 500 else false;
+        const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
             xt_leader.clear();
@@ -1308,7 +1338,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (sim.paused) {
-            if (t - last_print_ms >= 1000) {
+            if ((t -| last_print_ms) >= 1000) {
                 last_print_ms = t;
                 logLine(
                     "PAUSED | FT[leader={s}] XT[leader={s}] | {s}",
@@ -1320,7 +1350,7 @@ pub fn main(init: std.process.Init) !void {
                 );
                 hud_dirty = true;
             }
-            if (hud_dirty or (t - last_hud_push_ms) >= 100) {
+            if (hud_dirty or (t -| last_hud_push_ms) >= 100) {
                 last_hud_push_ms = t;
                 hud_dirty = false;
                 publishHudSnapshot(&hud, .{
@@ -1351,7 +1381,7 @@ pub fn main(init: std.process.Init) !void {
         ever_unpaused = true;
 
         // 6. Periodic 1.5s black-box downlink: Xt -> Radio -> Ft SQLite.
-        if (cfg.use_gcs and rf_up and control_fresh and (t - last_ft_black_box_ms) >= 1500 and !ft_leader.isEmpty()) {
+        if (cfg.use_gcs and rf_up and control_fresh and (t -| last_ft_black_box_ms) >= 1500 and !ft_leader.isEmpty()) {
             if (last_control) |out| {
                 last_ft_black_box_ms = t;
                 sendFtRecordBlackBox(
@@ -1367,7 +1397,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (ft_maneuver_inflight_ms) |at| {
-            if (t - at >= 1000) ft_maneuver_inflight_ms = null;
+            if ((t -| at) >= 1000) ft_maneuver_inflight_ms = null;
         }
 
         // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
@@ -1382,7 +1412,7 @@ pub fn main(init: std.process.Init) !void {
                         break :blk t;
                     };
                     const idle_wait_ms: u64 = if (need_dive) 2500 else 6000;
-                    if ((t - idle_start) >= idle_wait_ms and ft_maneuver_inflight_ms == null) {
+                    if ((t -| idle_start) >= idle_wait_ms and ft_maneuver_inflight_ms == null) {
                         const nav = sfBayNav(sim);
                         const rim_override = !need_dive and (if (nav) |n| n.rim_turn_needed else false);
                         const slot = show_idx % SHOW_SEQUENCE.len;
@@ -1709,7 +1739,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 9. Compact 1-line console status every 500ms.
-        if (t - last_print_ms >= 500) {
+        if ((t -| last_print_ms) >= 500) {
             last_print_ms = t;
             const rf_tag: []const u8 = if (rf_up) "UP" else "DOWN";
             if (last_control) |out| {
@@ -1752,7 +1782,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 10. Push live HUD state snapshot over SSE (~10 Hz or immediately on discrete events).
-        if (hud_dirty or (t - last_hud_push_ms) >= 100) {
+        if (hud_dirty or (t -| last_hud_push_ms) >= 100) {
             last_hud_push_ms = t;
             hud_dirty = false;
             publishHudSnapshot(&hud, .{

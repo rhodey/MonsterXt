@@ -31,19 +31,36 @@ pub fn installStopSignals() void {
     posix.sigaction(.PIPE, &ign, null);
 }
 
-/// Monotonic milliseconds (never jumps backward).
+var last_monotonic_ms = std.atomic.Value(u64).init(0);
+
+/// Strictly non-decreasing monotonic milliseconds (never jumps backward or returns 0 on error).
 pub fn nowMs() u64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+    const clock_id = if (@hasField(c.CLOCK, "MONOTONIC_RAW"))
+        c.CLOCK.MONOTONIC_RAW
+    else
+        c.CLOCK.MONOTONIC;
+    var ts: c.timespec = .{ .sec = 0, .nsec = 0 };
+    const prev = last_monotonic_ms.load(.monotonic);
+    if (c.clock_gettime(clock_id, &ts) != 0) return prev;
     const sec: u64 = @intCast(@max(ts.sec, 0));
     const nsec: u64 = @intCast(@max(ts.nsec, 0));
-    return sec * 1000 + nsec / 1_000_000;
+    const sample = sec *| 1000 +| nsec / 1_000_000;
+    if (sample <= prev) return prev;
+    var cur = prev;
+    while (sample > cur) {
+        if (last_monotonic_ms.cmpxchgWeak(cur, sample, .monotonic, .monotonic)) |observed| {
+            cur = observed;
+        } else {
+            return sample;
+        }
+    }
+    return cur;
 }
 
 /// Wall-clock UTC epoch seconds.
 pub fn nowUtcSec() u64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
+    var ts: c.timespec = .{ .sec = 0, .nsec = 0 };
+    if (c.clock_gettime(c.CLOCK.REALTIME, &ts) != 0) return 0;
     return @intCast(@max(ts.sec, 0));
 }
 
@@ -320,4 +337,14 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
 
     try posix.tcsetattr(fd, .NOW, tio);
     return fd;
+}
+
+test "nowMs is strictly non-decreasing" {
+    var prev = nowMs();
+    try std.testing.expect(prev > 0);
+    for (0..1000) |_| {
+        const cur = nowMs();
+        try std.testing.expect(cur >= prev);
+        prev = cur;
+    }
 }
