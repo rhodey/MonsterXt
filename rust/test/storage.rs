@@ -190,5 +190,10 @@ fn metadata_classifies_corruption_instead_of_runtime_failure() -> Result<()> {
         read_meta(store.db()?).unwrap_err().code,
         Some(Code::MonsterCorrupt)
     );
+    let empty = rusqlite::Connection::open_in_memory()?;
+    assert_eq!(
+        read_meta(&empty).unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
     Ok(())
 }

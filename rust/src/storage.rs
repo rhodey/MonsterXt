@@ -157,6 +157,13 @@ pub fn create_meta(db: &Connection) -> Result<()> {
     Ok(())
 }
 pub fn read_meta(db: &Connection) -> Result<Meta> {
+    let table: Option<String> = db
+        .prepare_cached("SELECT type FROM sqlite_schema WHERE name='monsterft_meta'")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    if table.as_deref() != Some("table") {
+        return Err(Error::new(Code::MonsterCorrupt, "meta table is missing"));
+    }
     let mut stmt=db.prepare_cached("SELECT id,run,applied_seq,applied_entry_hash,applied_local_digest,pending_cmd_seq,repair_state FROM monsterft_meta")?;
     let mut rows = stmt.query([])?;
     let row = rows

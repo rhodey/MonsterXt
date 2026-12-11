@@ -43,7 +43,7 @@ const schemas = {
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
-  tickCount: z.bigint().min(0n),
+  tickCount: z.bigint().min(0n).max(MAX_INT),
   timems: z.number().int().min(0),
   buffer: z.custom(Buffer.isBuffer),
   bytes: z.custom((value) => value instanceof Uint8Array),
@@ -92,8 +92,10 @@ const raftSchemas = {
       .array(z.looseObject({ term: schemas.term, entry: schemas.buffer }))
       .min(1)
       .optional(),
-    replCancelled: z.boolean().optional()
-  })
+    replCancelled: z.boolean().optional(),
+  }).refine((msg) => msg.data === undefined
+    ? msg.replCancelled !== undefined : msg.replCancelled === undefined,
+  { path: ['replCancelled'] }),
 }
 const peerSchema = z.looseObject({
   from: schemas.id,

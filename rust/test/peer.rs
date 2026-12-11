@@ -69,4 +69,25 @@ fn peer_frames_accept_reordered_protobuf_fields_and_reject_zero_cid_or_run() {
     let mut bad_run = standard;
     bad_run.extend_from_slice(&[0x21, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert!(peer::decode(&bad_run).is_err());
+
+    // peer::encode must reject empty member names with RpcIllegal.
+    let valid_env = monsterxt::rpc::RpcEnvelope {
+        from: "a".into(),
+        run: Some("0000000000000001".into()),
+        rpc: monsterxt::rpc::Rpc::Ack {
+            cid: 1,
+            term: 1,
+            fields: Default::default(),
+        },
+    };
+    assert_eq!(
+        peer::encode("", valid_env.clone()).unwrap_err().code,
+        Some(monsterxt::error::Code::RpcIllegal)
+    );
+    let mut empty_from = valid_env;
+    empty_from.from.clear();
+    assert_eq!(
+        peer::encode("b", empty_from).unwrap_err().code,
+        Some(monsterxt::error::Code::RpcIllegal)
+    );
 }

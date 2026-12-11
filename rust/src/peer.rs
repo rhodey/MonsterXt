@@ -321,6 +321,9 @@ fn body(rpc: Rpc) -> Result<Body> {
 
 /// Each Proc independently encodes the exact bytes gated for transport.
 pub fn encode(to: &str, message: RpcEnvelope) -> Result<Vec<u8>> {
+    if to.is_empty() || message.from.is_empty() {
+        return Err(illegal("member name"));
+    }
     let cid = message.rpc.cid();
     if cid == Some(0) {
         return Err(illegal("cid"));

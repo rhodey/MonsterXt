@@ -53,6 +53,10 @@ function bodyName(message) {
 }
 
 function encodePeer({ to, message }) {
+  if (typeof to !== 'string' || to.length === 0 ||
+      typeof message?.from !== 'string' || message.from.length === 0) {
+    illegal('invalid peer envelope')
+  }
   const name = bodyName(message)
   const bodyCase = bodyCases.get(name)
   if (!bodyCase) illegal('unknown peer RPC')
@@ -81,9 +85,13 @@ function encodePeer({ to, message }) {
 // Gate only reads the destination of its own agreed payloads.
 function peerDestination(payload) {
   if (payload[0] !== 0x0a) return null
-  const reader = new BinaryReader(payload)
-  reader.tag()
-  return reader.string()
+  try {
+    const reader = new BinaryReader(payload)
+    reader.tag()
+    return reader.string()
+  } catch {
+    illegal('invalid peer destination')
+  }
 }
 
 function isGatePeer(payload) {
@@ -91,6 +99,10 @@ function isGatePeer(payload) {
 }
 
 function encodeGatePeer({ to, message }) {
+  if (typeof to !== 'string' || to.length === 0 ||
+      typeof message?.from !== 'string' || message.from.length === 0) {
+    illegal('invalid gate peer envelope')
+  }
   const bodyCase = gateBodyCases.get(message.type)
   if (!bodyCase) illegal('unknown gate peer RPC')
   const peer = create(GatePeerSchema, {
@@ -118,7 +130,13 @@ function decodeGatePeer(payload) {
   const type = GatePeerSchema.field[body.case].name
   const message = { type, from, run: bigIntToNonce64(peer.run) }
   const { $typeName, ...fields } = body.value
-  if (type === 'sample') {
+  if (type === 'clock_req' && typeof fields.t1 !== 'bigint') {
+    illegal('clock_req t1 is illegal')
+  } else if (type === 'clock_res' &&
+      (typeof fields.t1 !== 'bigint' || typeof fields.t2 !== 'bigint' || typeof fields.t3 !== 'bigint')) {
+    illegal('clock_res timestamps are illegal')
+  } else if (type === 'sample') {
+    if (typeof fields.timestamp !== 'bigint') illegal('sample timestamp is illegal')
     fields.data = asBuffer(fields.data)
   }
   return { to, message: Object.assign(message, fields) }
