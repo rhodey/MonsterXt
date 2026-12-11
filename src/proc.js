@@ -87,6 +87,13 @@ class MonsterProc extends EventEmitter {
     }
   }
 
+  _sendBestEffort(message) {
+    try {
+      const work = this._localSend('gate', wire.encodeFrame(message))
+      Promise.resolve(work).catch(() => {})
+    } catch {}
+  }
+
   _ack(message, fields={}) {
     this._send({ type: 'ack', cid: message.cid, ...fields })
   }
@@ -195,6 +202,9 @@ class MonsterProc extends EventEmitter {
     this._outputs = null
     this._localEvents = null
     if (fatalError && repairError === null) {
+      if (isCid(message.cid)) {
+        this._sendBestEffort({ type: 'err', cid: message.cid, ...wire.errorToWire(fatalError, false) })
+      }
       this._fatal(fatalError)
       return
     }
@@ -262,7 +272,7 @@ class MonsterProc extends EventEmitter {
       this._outputs = null
       this._localEvents = null
       if (isCid(message?.cid)) {
-        this._send({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
+        this._sendBestEffort({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
       }
       this._fatal(err)
     }

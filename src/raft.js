@@ -456,7 +456,7 @@ class RaftEngine {
     }
     const record = this.entry(seq)
     if (!record) {
-      throw failure(`check commit ${seq} not found`, Err.RAFT_ILLEGAL)
+      throw failure(`check commit ${seq} not found`, Err.LOG_CORRUPT)
     }
     if (record.term !== this.term) {
       return
@@ -587,7 +587,7 @@ class RaftEngine {
     }
     const previous = seqP < 0n ? null : this.entry(seqP)
     if (seqP >= 0n && !previous) {
-      throw failure(`replication predecessor ${seqP} not found`, Err.RAFT_ILLEGAL)
+      throw failure(`replication predecessor ${seqP} not found`, Err.LOG_CORRUPT)
     }
     const data = []
     let bytes = 0
@@ -601,7 +601,7 @@ class RaftEngine {
       rows++
     }
     if (rows === 0) {
-      throw failure('replication page is missing', Err.RAFT_ILLEGAL)
+      throw failure('replication page is missing', Err.LOG_CORRUPT)
     }
     for (const record of this.log.iter(begin, { iterStepSize: rows })) {
       data.push(record)
@@ -610,7 +610,7 @@ class RaftEngine {
       }
     }
     if (data.length === 0) {
-      throw failure('replication page is missing', Err.RAFT_ILLEGAL)
+      throw failure('replication page is missing', Err.LOG_CORRUPT)
     }
     const term = this.term
     const msg = {
@@ -788,7 +788,7 @@ class RaftEngine {
     if (seq <= this.commitSeq) return
     const record = this.entry(seq)
     if (!record) {
-      throw failure(`advance commit ${seq} not found`, Err.RAFT_ILLEGAL)
+      throw failure(`advance commit ${seq} not found`, Err.LOG_CORRUPT)
     }
     this.commitSeq = seq
     this.commitTerm = record.term

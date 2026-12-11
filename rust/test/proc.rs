@@ -275,3 +275,40 @@ fn failed_checkpoint_install_reports_specific_error_before_closing() {
         matches!(replies.borrow().last(),Some(LocalReply::Ack{cid:id,..}) if id==&cid("close"))
     );
 }
+
+#[test]
+fn best_effort_err_send_failure_does_not_mask_original_fatal_error() {
+    let fail_send = Rc::new(RefCell::new(false));
+    let flag = fail_send.clone();
+    let mut proc = Proc::new(
+        ProcRole::A,
+        "a",
+        vec!["a".into(), "b".into(), "c".into()],
+        Box::new(move |_to, _frame| {
+            if *flag.borrow() {
+                return Err(monsterxt::error::Error::new(
+                    Code::SendError,
+                    "transport closed",
+                ));
+            }
+            Ok(())
+        }),
+        Options::default(),
+    )
+    .unwrap();
+    for request in [
+        StartupRequest::Hello {
+            cid: cid("hello"),
+            seed: [1; 16],
+        },
+        StartupRequest::Open { cid: cid("open") },
+    ] {
+        proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
+        assert!(!proc.is_stopped(), "{:?}", proc.fatal_error());
+    }
+    start(&mut proc);
+    *fail_send.borrow_mut() = true;
+    input(&mut proc, 1, 2, Input::Tick);
+    assert!(proc.is_stopped());
+    assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+}

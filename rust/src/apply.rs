@@ -519,8 +519,11 @@ impl<G: Guest> Apply<G> {
                 continue;
             }
             let request = match parse_request(&incoming.frame) {
-                Ok(request) => request,
-                Err(error) => {
+                ( _, Ok(request) ) => request,
+                ( correlation, Err(error) ) => {
+                    if let Some((cid, tick_count)) = correlation {
+                        let _ = send_reply(&mut send, error_reply(cid, tick_count, error.clone()));
+                    }
                     let _ = self.fail::<()>(error);
                     break;
                 }
@@ -601,7 +604,7 @@ impl<G: Guest> Apply<G> {
                                     if incoming.from!="gate" {
                                         if !stop.is_stopped(){emit_warning(&stop,&diagnostics,&mut control_failure,&Error::new(Code::RpcIllegal,"Apply sender must be gate"));}continue;
                                     }
-                                    let parsed=parse_request(&incoming.frame);
+                                    let (correlation, parsed) = parse_request(&incoming.frame);
                                     let result=match parsed {
                                         Ok(Request::Startup(StartupRequest::Close{cid}))=>{stop.stop();closes.push(cid);Ok(())},
                                         Ok(_) if stop.is_stopped()=>Ok(()),
@@ -616,7 +619,12 @@ impl<G: Guest> Apply<G> {
                                             let (cid,tick)=request.correlation();let error=illegal("Apply is already executing");
                                             let _=send_reply(&mut send,error_reply(cid,tick,error.clone()));Err(error)
                                         },
-                                        Err(error)=>Err(error),
+                                        Err(error)=>{
+                                            if let Some((cid,tick))=correlation {
+                                                let _=send_reply(&mut send,error_reply(cid,tick,error.clone()));
+                                            }
+                                            Err(error)
+                                        },
                                     };
                                     if let Err(error)=result {control_fatal(&stop,&diagnostics,&mut control_failure,error);}
                                 },
@@ -722,33 +730,52 @@ impl Request {
         }
     }
 }
-fn parse_request(frame: &[u8]) -> Result<Request> {
-    let mut value: Value = wire::decode_frame(frame)?;
+fn parse_request(frame: &[u8]) -> (Option<(String, Option<i64>)>, Result<Request>) {
+    let mut value: Value = match wire::decode_frame(frame) {
+        Ok(value) => value,
+        Err(error) => return (None, Err(error)),
+    };
     if local::field(&value, "to").and_then(Value::as_str) == Some("apply") {
-        value = local::field(&value, "message")
-            .cloned()
-            .ok_or_else(|| Error::new(Code::RpcIllegal, "Apply envelope is illegal"))?;
+        value = match local::field(&value, "message").cloned() {
+            Some(message) => message,
+            None => {
+                return (
+                    None,
+                    Err(Error::new(Code::RpcIllegal, "Apply envelope is illegal")),
+                );
+            }
+        };
     }
-    let kind = local::kind(&value)?;
-    if kind == "execute" {
-        let execute: Execute = local::decode_value(value)?;
-        execute.validate()?;
-        return Ok(Request::Execute(execute));
-    }
-    if kind.starts_with("repair_") {
-        let request: RepairApplyRequest = local::decode_value(value)?;
+    let correlation = local::field(&value, "cid")
+        .and_then(Value::as_str)
+        .filter(|cid| crate::repair::types::is_cid(cid))
+        .map(|cid| {
+            let tick = local::field(&value, "tickCount").and_then(Value::as_i64);
+            (cid.to_owned(), tick)
+        });
+    let parsed = (|| -> Result<Request> {
+        let kind = local::kind(&value)?;
+        if kind == "execute" {
+            let execute: Execute = local::decode_value(value)?;
+            execute.validate()?;
+            return Ok(Request::Execute(execute));
+        }
+        if kind.starts_with("repair_") {
+            let request: RepairApplyRequest = local::decode_value(value)?;
+            request.validate()?;
+            return Ok(Request::Repair(request));
+        }
+        let request: StartupRequest = local::decode_value(value)?;
         request.validate()?;
-        return Ok(Request::Repair(request));
-    }
-    let request: StartupRequest = local::decode_value(value)?;
-    request.validate()?;
-    Ok(Request::Startup(request))
+        Ok(Request::Startup(request))
+    })();
+    (correlation, parsed)
 }
 fn error_reply(cid: String, tick_count: Option<i64>, error: Error) -> LocalReply {
     LocalReply::Err {
         cid,
         tick_count,
-        error,
+        error: error.without_stack(),
     }
 }
 fn send_reply(send: &mut SendFrame, reply: impl serde::Serialize) -> Result<()> {

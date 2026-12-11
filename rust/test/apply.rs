@@ -633,4 +633,38 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
         let err = apply.run(rx, send).await.unwrap_err();
         assert!(err.message.contains("bad sender warn boom"));
     });
+
+    // Malformed request with a valid cid sends best-effort LocalReply::Err before failing.
+    run(async {
+        use monsterxt::{local::SendFrame, wire};
+        let apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
+        let replies = Rc::new(RefCell::new(Vec::<LocalReply>::new()));
+        let seen = replies.clone();
+        let send: SendFrame = Box::new(move |_, frame| {
+            seen.borrow_mut().push(wire::decode_frame(&frame)?);
+            Ok(())
+        });
+        let (tx, rx) = mpsc::channel(2);
+        let bad_cid = "0123456789abcdef0123456789abcdef";
+        let malformed = monsterxt::Value::Map(vec![
+            ("type".into(), "bogus_op".into()),
+            ("cid".into(), bad_cid.into()),
+        ]);
+        tx.send(Received {
+            from: "gate".into(),
+            frame: wire::encode_frame(&malformed).unwrap(),
+        })
+        .await
+        .unwrap();
+        let err = apply.run(rx, send).await.unwrap_err();
+        assert_eq!(err.code, Some(Code::RpcIllegal));
+        assert!(matches!(
+            replies.borrow().as_slice(),
+            [LocalReply::Err {
+                cid,
+                error,
+                ..
+            }] if cid == bad_cid && error.code == Some(Code::RpcIllegal) && error.stack.is_none()
+        ));
+    });
 }

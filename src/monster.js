@@ -491,7 +491,7 @@ class MonsterEngine extends RaftEngine {
           }
           utilm.validateCmdEntry(this, entry, seq)
           if (this.pendingCommand !== null) {
-            throw failure('CMD entry while another CMD is pending', Err.MONSTER_ILLEGAL)
+            throw failure('CMD entry while another CMD is pending', Err.MONSTER_CORRUPT)
           }
           this.execute(seq, hash, entry)
           return

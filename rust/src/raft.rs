@@ -378,7 +378,7 @@ impl Engine {
             return Ok(());
         }
         let record = self.entry(ctx, seq)?.ok_or_else(|| {
-            Error::new(Code::RaftIllegal, format!("check commit {seq} not found"))
+            Error::new(Code::LogCorrupt, format!("check commit {seq} not found"))
         })?;
         if record.term != self.term {
             return Ok(());
@@ -575,7 +575,7 @@ impl Engine {
         } else {
             Some(self.entry(ctx, seq_p)?.ok_or_else(|| {
                 Error::new(
-                    Code::RaftIllegal,
+                    Code::LogCorrupt,
                     format!("replication predecessor {seq_p} not found"),
                 )
             })?)
@@ -593,7 +593,7 @@ impl Engine {
             rows += 1;
         }
         if rows == 0 {
-            return Err(Error::new(Code::RaftIllegal, "replication page is missing"));
+            return Err(Error::new(Code::LogCorrupt, "replication page is missing"));
         }
         let data: Vec<_> = ctx
             .store
@@ -606,7 +606,7 @@ impl Engine {
             })
             .collect();
         if data.is_empty() {
-            return Err(Error::new(Code::RaftIllegal, "replication page is missing"));
+            return Err(Error::new(Code::LogCorrupt, "replication page is missing"));
         }
         let matched = seq_p
             .checked_add(data.len() as i64)
@@ -1007,7 +1007,7 @@ impl Engine {
     fn advance_commit(&mut self, ctx: &mut Context<'_>, seq: i64) -> Result<()> {
         if seq > self.commit_seq {
             let record = self.entry(ctx, seq)?.ok_or_else(|| {
-                Error::new(Code::RaftIllegal, format!("advance commit {seq} not found"))
+                Error::new(Code::LogCorrupt, format!("advance commit {seq} not found"))
             })?;
             self.commit_seq = seq;
             self.commit_term = record.term;
