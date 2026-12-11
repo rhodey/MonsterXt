@@ -7,6 +7,7 @@ export interface Guest {
   /** Called with the CMD sequence and zero-based item position. The returned bytes belong to Apply. */
   step(input: Buffer, seq: bigint, idx: number): MaybePromise<Buffer>
   snapshot(): Buffer
+  memorySize?(): number
   swap(image: Buffer): void
 }
 
