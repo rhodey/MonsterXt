@@ -950,3 +950,124 @@ test('Supervisor retains a drain failure after forced cleanup and does not repla
   } finally { await pending.supervisor.close() }
   t.end()
 })
+
+test('Supervisor handles drain/close ordering, avoids duplicate diagnostics, and restarts on direct Gate stop', async (t) => {
+  // 1. close(true) waits for pending drainCmd(), while close(false) preempts it.
+  {
+    const held = []
+    const h = harness({
+      local(run, to, message, reply) {
+        if (message.type !== 'drain') { return false }
+        held.push(() => {
+          const out = wire.encodePayload({
+            to: 'gate', message: { type: 'ack', clientId: message.clientId },
+          })
+          reply(to, {
+            type: 'ack', cid: message.cid, tickCount: message.tickCount,
+            outputs: completionOutputs(to, [out]),
+          })
+        })
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      const run = h.runs[0]
+      const draining = h.supervisor.drainCmd()
+      await until(() => held.length === 2, 'drain in flight')
+      const graceful = h.supervisor.close(true)
+      await pause(15)
+      t.equal(run.cleaned, 0, 'close(true) waits for pending drain')
+      t.ok([...run.children.values()].every((child) => !exited(child)))
+      for (const reply of held) { reply() }
+      await Promise.all([draining, graceful])
+      t.equal(run.gateClosed, 1)
+      t.equal(run.cleaned, 1)
+      t.equal(h.closes, 1)
+      t.deepEqual(h.errors, [])
+    } finally { await h.supervisor.close() }
+  }
+  {
+    const held = []
+    const h = harness({
+      local(run, to, message) {
+        if (message.type !== 'drain') { return false }
+        held.push(to)
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      const run = h.runs[0]
+      const draining = h.supervisor.drainCmd().catch((err) => err)
+      await until(() => held.length === 2, 'drain in flight for forced preempt')
+      await h.supervisor.close(false)
+      t.equal((await draining).code, Err.NODE_NOT_OPEN, 'close(false) preempts pending drain')
+      t.equal(run.cleaned, 1)
+      t.equal(h.closes, 1)
+      t.deepEqual(h.errors, [])
+    } finally { await h.supervisor.close() }
+  }
+
+  // 2. Failed drain + failed cleanup emits cleanup error only once, and close(true) owner error is not emitted.
+  {
+    const h = harness({
+      local(run, to, message, reply) {
+        if (message.type !== 'drain') { return false }
+        const out = wire.encodePayload({
+          to: 'gate', message: {
+            type: 'err', clientId: message.clientId,
+            error: { msg: 'cannot drain', code: Err.NOT_LEADER },
+          },
+        })
+        reply(to, {
+          type: 'ack', cid: message.cid, tickCount: message.tickCount,
+          outputs: completionOutputs(to, [out]),
+        })
+        return true
+      },
+      cleanup() { throw new Error('cleanup failed after drain') },
+    })
+    try {
+      await h.supervisor.open()
+      const err = await h.supervisor.drainCmd().catch((e) => e)
+      t.equal(err.code, Err.NOT_LEADER)
+      await pause(10)
+      t.equal(h.errors.length, 1, 'cleanup failure after failed drain is emitted once')
+      t.match(h.errors[0].message, /cleanup failed after drain/)
+    } finally { await h.supervisor.close().catch(() => {}) }
+  }
+  {
+    const h = harness({
+      local(run, to, message, reply) {
+        if (message.type !== 'close' || to !== 'apply') { return false }
+        reply(to, {
+          type: 'err', cid: message.cid,
+          error: wire.errorToWire(new Err.ErrorWithCode('owner close error', Err.SQLITE_ERROR, 10)),
+        })
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      const err = await h.supervisor.close(true).catch((e) => e)
+      t.equal(err.code, Err.SQLITE_ERROR)
+      t.deepEqual(h.errors, [], 'graceful Gate close failure is not emitted as Supervisor diagnostic')
+    } finally { await h.supervisor.close().catch(() => {}) }
+  }
+
+  // 3. Direct gate.stop() restarts the supervised group.
+  {
+    const h = harness()
+    try {
+      await h.supervisor.open()
+      const first = h.runs[0]
+      first.gate.stop()
+      await until(() => h.opens.length === 2, 'replacement after direct Gate stop')
+      t.ok([...first.children.values()].every(exited))
+      t.equal(first.cleaned, 1)
+      t.deepEqual(h.errors, [])
+    } finally { await h.supervisor.close() }
+  }
+  t.end()
+})

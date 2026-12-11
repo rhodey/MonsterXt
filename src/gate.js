@@ -75,6 +75,7 @@ class Gate extends EventEmitter {
     this._closeWork = null
     this._drainWork = null
     this._shutdownError = null
+    this._stoppedWait = oneShot()
     this._requests = new Map()
     this._clients = new Map()
     this._eventWaiters = new Set()
@@ -287,6 +288,7 @@ class Gate extends EventEmitter {
     this._open = false
     this._opening = false
     this._shutdownError = err
+    this._stoppedWait.resolve(err)
     clearTimeout(this._tickTimer)
     this._tickTimer = null
     this._clock.reset()
