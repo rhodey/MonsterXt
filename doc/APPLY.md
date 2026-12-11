@@ -112,4 +112,6 @@ Handles Gate's startup, execution, repair, and shutdown requests.
 ### findings
 
 - **Accepted:** execution-error reporting is best effort and does not delay
-  fatal shutdown for an acknowledgment.
+  fatal shutdown for an acknowledgment. Waiting for Gate could stall teardown
+  if local IPC is already broken, and Supervisor restart plus the leader's
+  decision/append timeout still recover cleanly if the error frame is lost.

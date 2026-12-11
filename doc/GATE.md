@@ -183,7 +183,7 @@ Coordinates checked DB1 and guest RAM installation into the target’s live owne
 
 ### findings
 
-- **Accepted recovery model:** partial installation across owners requires a member restart; there is no durable completion record.
+no findings
 
 ## `_runInput`
 

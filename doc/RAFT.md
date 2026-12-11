@@ -202,7 +202,7 @@ Advances commitment at a matching local log head (`seq` and `term`) on a one-way
 
 ### findings
 
-- **Accepted:** a lost announcement can delay Apply until a later data append or periodic heartbeat carries the commit position.
+no findings
 
 ## `receive`
 

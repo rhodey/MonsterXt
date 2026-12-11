@@ -25,7 +25,7 @@ Hashes the command context, final RAM hash, and all ordered result bytes.
 
 ### findings
 
-- **Accepted agreement contract:** all result bytes, including application error codes, must match across members.
+no findings
 
 ## `normalizeKeepOptions`
 

@@ -18,7 +18,7 @@ Reads the destination of an agreed peer payload for Gate to forward.
 
 ### findings
 
-- Gate reads field 1 first on locally generated output. Both local Procs run the same encoder.
+no findings
 
 ## `isGatePeer`, `encodeGatePeer`, and `decodeGatePeer`
 
