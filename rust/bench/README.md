@@ -21,7 +21,9 @@ python3 bench/local.py --batch-sizes 1 16 32 64 128 256 512 1024 2048 4096 8192 
 ```
 
 The runner builds the release binaries and starts a fresh three-member cluster
-for each trial. See `python3 bench/local.py --help` for options.
+for each trial. Commands are always submitted at the elected leader; keep the
+same leader member across every trial in a pass (retry any trial that elects a
+different leader). See `python3 bench/local.py --help` for options.
 
 ## Results
 
