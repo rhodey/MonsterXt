@@ -161,6 +161,24 @@ pub fn encode_command_input_with_crc(
     buf
 }
 
+pub fn command_crc32(
+    mode: u32,
+    mission_seq: u64,
+    target_alt_ft: f32,
+    target_ias_kt: f32,
+    param_deg: f32,
+) -> u32 {
+    let buf = encode_command_input_with_crc(
+        mode,
+        mission_seq,
+        target_alt_ft,
+        target_ias_kt,
+        param_deg,
+        0,
+    );
+    crc32(&buf[0..28])
+}
+
 #[cfg(test)]
 pub fn encode_command_input(
     mode: u32,

@@ -838,26 +838,21 @@
     // MonsterFt Cluster
     const ftBox = el('ft-box');
     const rfBar = el('rf-bar');
-    if (st.use_gcs === false) {
-      ftBox.classList.add('hidden');
-      rfBar.classList.add('hidden');
-    } else {
-      ftBox.classList.remove('hidden');
-      rfBar.classList.remove('hidden');
-      const ft = st.ft || {};
-      el('ft-meta').textContent = `m=${ft.missions || 0}`;
-      renderCluster(el('ft-nodes'), 'ft', ft.nodes || [], ft.seq || 0, 'ok');
+    ftBox.classList.remove('hidden');
+    rfBar.classList.remove('hidden');
+    const ft = st.ft || {};
+    el('ft-meta').textContent = `m=${ft.missions || 0}`;
+    renderCluster(el('ft-nodes'), 'ft', ft.nodes || [], ft.seq || 0, 'ok');
 
-      // RF Link
-      if (st.rf_up !== false) {
-        el('rf-dot').className = 'dot leader';
-        el('rf-state').textContent = 'UP';
-        el('rf-sub').textContent = 'GCS ⇄ FC';
-      } else {
-        el('rf-dot').className = 'dot offline';
-        el('rf-state').textContent = 'DOWN';
-        el('rf-sub').textContent = st.rf_queued ? 'QUEUED · AUTO' : 'AUTONOMOUS';
-      }
+    // RF Link
+    if (st.rf_up !== false) {
+      el('rf-dot').className = 'dot leader';
+      el('rf-state').textContent = 'UP';
+      el('rf-sub').textContent = 'GCS ⇄ FC';
+    } else {
+      el('rf-dot').className = 'dot offline';
+      el('rf-state').textContent = 'DOWN';
+      el('rf-sub').textContent = st.rf_queued ? 'QUEUED · AUTO' : 'AUTONOMOUS';
     }
 
     // MonsterXt Cluster
@@ -886,7 +881,6 @@
   if (qs.get('preview') === '1') {
     applyState({
       paused: false,
-      use_gcs: true,
       rf_up: true,
       sim: { ias_kt: 372, alt_ft: 9042, roll_deg: -23, pitch_deg: 11 },
       stick: { roll: -0.16, pitch: 0.14, throttle: 0.95 },

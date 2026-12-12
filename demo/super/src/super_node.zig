@@ -117,7 +117,7 @@ const SuperNode = struct {
 
     // Cached peripheral state served on embedded-style POLL_REQ from the child.
     latest_imu_json: ?[]u8 = null,
-    pending_rf_cmd_json: ?[]u8 = null,
+    rf_cmd_queue: std.ArrayList([]u8) = .empty,
     ft_cmd_queue: std.ArrayList([]u8) = .empty,
 
     // Fault switchboard timers.
@@ -152,7 +152,8 @@ const SuperNode = struct {
         self.inbounds.deinit(self.alloc);
 
         if (self.latest_imu_json) |s| self.alloc.free(s);
-        if (self.pending_rf_cmd_json) |s| self.alloc.free(s);
+        for (self.rf_cmd_queue.items) |s| self.alloc.free(s);
+        self.rf_cmd_queue.deinit(self.alloc);
         for (self.ft_cmd_queue.items) |s| self.alloc.free(s);
         self.ft_cmd_queue.deinit(self.alloc);
 
@@ -596,15 +597,14 @@ const SuperNode = struct {
                 } else {
                     self.reply_scratch.appendSlice(self.alloc, "null") catch return;
                 }
-                self.reply_scratch.appendSlice(self.alloc, ",\"rf_cmd\":") catch return;
-                if (self.pending_rf_cmd_json) |cmd| {
+                self.reply_scratch.appendSlice(self.alloc, ",\"rf_cmds\":[") catch return;
+                for (self.rf_cmd_queue.items, 0..) |cmd, i| {
+                    if (i > 0) self.reply_scratch.append(self.alloc, ',') catch return;
                     self.reply_scratch.appendSlice(self.alloc, cmd) catch return;
                     self.alloc.free(cmd);
-                    self.pending_rf_cmd_json = null;
-                } else {
-                    self.reply_scratch.appendSlice(self.alloc, "null") catch return;
                 }
-                self.reply_scratch.append(self.alloc, '}') catch return;
+                self.rf_cmd_queue.clearRetainingCapacity();
+                self.reply_scratch.appendSlice(self.alloc, "]}") catch return;
             },
             .ft => {
                 // Drain queued Ground Control commands into PollFtReply JSON.
@@ -685,9 +685,13 @@ const SuperNode = struct {
             return;
         }
         if (std.mem.eql(u8, msg.type, "command")) {
+            if (self.rf_cmd_queue.items.len >= 32) {
+                self.alloc.free(self.rf_cmd_queue.orderedRemove(0));
+            }
             const copy = self.alloc.dupe(u8, raw) catch return;
-            if (self.pending_rf_cmd_json) |old| self.alloc.free(old);
-            self.pending_rf_cmd_json = copy;
+            self.rf_cmd_queue.append(self.alloc, copy) catch {
+                self.alloc.free(copy);
+            };
             return;
         }
         if (std.mem.eql(u8, msg.type, "issue_maneuver") or

@@ -173,6 +173,8 @@ pub enum FtToSim {
         target_alt_ft: f32,
         target_ias_kt: f32,
         param_deg: f32,
+        #[serde(default)]
+        crc32: u32,
     },
     BlackBoxStats {
         from: String,
@@ -194,7 +196,7 @@ pub struct PollXtReply {
     #[serde(default)]
     pub imu: Option<ImuFrame>,
     #[serde(default)]
-    pub rf_cmd: Option<RfCommand>,
+    pub rf_cmds: Vec<RfCommand>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,4 +231,25 @@ pub struct WorkerPids {
     pub ipc_dir: String,
     pub ipc_prefix: String,
     pub workers: std::collections::BTreeMap<String, u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autopilot::{command_crc32, encode_command_input_with_crc, verify_command_crc};
+
+    #[test]
+    fn sealed_command_crc32_and_poll_xt_rf_cmds_roundtrip() {
+        let crc = command_crc32(2, 7, 9000.0, 350.0, 25.0);
+        let wire = encode_command_input_with_crc(2, 7, 9000.0, 350.0, 25.0, crc);
+        assert!(verify_command_crc(&wire));
+
+        let reply: PollXtReply = serde_json::from_str(
+            r#"{"imu":null,"rf_cmds":[{"mode":2,"mission_seq":7,"target_alt_ft":9000.0,"target_ias_kt":350.0,"param_deg":25.0,"crc32":123}]}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.rf_cmds.len(), 1);
+        assert_eq!(reply.rf_cmds[0].mission_seq, 7);
+        assert_eq!(reply.rf_cmds[0].crc32, 123);
+    }
 }

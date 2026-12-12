@@ -1065,19 +1065,21 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 let Ok(reply) = link.poll::<PollXtReply>().await else {
                     break;
                 };
-                if let Some(rf) = reply.rf_cmd
+                if !reply.rf_cmds.is_empty()
                     && let Some(gate) = p_gate.borrow().as_ref()
                 {
-                    let cmd = encode_command_input_with_crc(
-                        rf.mode,
-                        rf.mission_seq,
-                        rf.target_alt_ft,
-                        rf.target_ias_kt,
-                        rf.param_deg,
-                        rf.crc32,
-                    );
-                    let wire = encode_rf_cmd_sample(&cmd);
-                    let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                    for rf in reply.rf_cmds {
+                        let cmd = encode_command_input_with_crc(
+                            rf.mode,
+                            rf.mission_seq,
+                            rf.target_alt_ft,
+                            rf.target_ias_kt,
+                            rf.param_deg,
+                            rf.crc32,
+                        );
+                        let wire = encode_rf_cmd_sample(&cmd);
+                        let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                    }
                 }
                 if let Some(imu) = reply.imu
                     && imu.tick != last_tick

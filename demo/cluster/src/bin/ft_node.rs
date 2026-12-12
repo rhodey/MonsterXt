@@ -13,12 +13,13 @@ use monsterft::{
         tcpcluster::{TcpCluster, TcpOptions, TcpPeer},
     },
     proc::{Options as ProcOptions, Proc},
-    protocol::State,
+    protocol::{Outcome, State},
     rusqlite::{Connection, params},
     storage::ProcRole,
     supervisor::{ChildSpec, Setup, Supervisor, SupervisorOptions},
 };
 use monsterxt_demo_cluster::{
+    autopilot::command_crc32,
     protocol::{FtToSim, PollFtReply, SimToFt, WorkerPids},
     superlink::SuperLink,
 };
@@ -177,6 +178,7 @@ enum DbResult {
         target_alt_ft: f32,
         target_ias_kt: f32,
         param_deg: f32,
+        crc32: u32,
     },
     Stats {
         missions: i64,
@@ -250,12 +252,20 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
                 [],
                 |row| row.get(0),
             )?;
+            let crc32 = command_crc32(
+                mode,
+                mission_seq as u64,
+                target_alt_ft,
+                target_ias_kt,
+                param_deg,
+            );
             DbResult::Maneuver {
                 mission_seq: mission_seq as u64,
                 mode,
                 target_alt_ft,
                 target_ias_kt,
                 param_deg,
+                crc32,
             }
         }
         SimToFt::RecordBlackBox {
@@ -845,21 +855,7 @@ fn submit_ft_command(gate: Gate, payload: Bytes, sink: EventSink, node: String) 
             && let Ok(parsed) = serde_json::from_str::<DbResult>(text)
         {
             match parsed {
-                DbResult::Maneuver {
-                    mission_seq,
-                    mode,
-                    target_alt_ft,
-                    target_ias_kt,
-                    param_deg,
-                } => sink.emit(&FtToSim::ManeuverCommitted {
-                    from: node,
-                    ft_seq,
-                    mission_seq,
-                    mode,
-                    target_alt_ft,
-                    target_ias_kt,
-                    param_deg,
-                }),
+                DbResult::Maneuver { .. } => {}
                 DbResult::Stats {
                     missions,
                     black_box_rows,
@@ -1022,6 +1018,43 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     seq: st.seq,
                     followers: st.followers.clone(),
                 });
+            }
+        });
+
+        let s_sync = open_sink.clone();
+        let node_sync = open_id.clone();
+        let _ = gate.on(EventKind::Sync, move |event| {
+            if let GateEvent::Sync {
+                cmd_seq,
+                quorum: true,
+                outcomes: Some(outcomes),
+                ..
+            } = event
+            {
+                for outcome in outcomes {
+                    if let Outcome::Fulfilled(val) = outcome
+                        && let Some(text) = val.as_str()
+                        && let Ok(DbResult::Maneuver {
+                            mission_seq,
+                            mode,
+                            target_alt_ft,
+                            target_ias_kt,
+                            param_deg,
+                            crc32,
+                        }) = serde_json::from_str::<DbResult>(text)
+                    {
+                        s_sync.emit(&FtToSim::ManeuverCommitted {
+                            from: node_sync.clone(),
+                            ft_seq: *cmd_seq,
+                            mission_seq,
+                            mode,
+                            target_alt_ft,
+                            target_ias_kt,
+                            param_deg,
+                            crc32,
+                        });
+                    }
+                }
             }
         });
     })?;
