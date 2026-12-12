@@ -11,7 +11,7 @@ use std::{cell::RefCell, rc::Rc};
 use tokio::sync::{mpsc, oneshot};
 
 const RUN: &str = "1111111111111111";
-const CID: &str = "22222222222222222222222222222222";
+const CID: u64 = 2;
 #[derive(Default)]
 struct Counter {
     ram: [u8; 8],
@@ -51,7 +51,7 @@ impl Guest for Counter {
 }
 fn execute(seq: i64, tick: i64, items: Vec<Bytes>) -> Execute {
     Execute {
-        cid: CID.into(),
+        cid: CID,
         tick_count: tick,
         run: RUN.into(),
         seq,
@@ -151,7 +151,7 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
             .unwrap();
         let pin = donor
             .repair(Repair::RepairRamPin {
-                cid: CID.into(),
+                cid: CID,
                 run: RUN.into(),
                 seq: 3,
             })
@@ -169,7 +169,7 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
             .unwrap();
         let read = donor
             .repair(Repair::RepairRamRead {
-                cid: CID.into(),
+                cid: CID,
                 run: RUN.into(),
                 seq: 3,
                 offset: 0,
@@ -191,7 +191,7 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
         for offset in [0, 4] {
             target
                 .repair(Repair::RepairRamStage {
-                    cid: CID.into(),
+                    cid: CID,
                     run: RUN.into(),
                     seq: 3,
                     checkpoint_digest: monsterxt::protocol::digest_checkpoint(
@@ -206,7 +206,7 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
         }
         target
             .repair(Repair::RepairRamInstall {
-                cid: CID.into(),
+                cid: CID,
                 run: RUN.into(),
                 seq: 3,
                 checkpoint_digest: monsterxt::protocol::digest_checkpoint(RUN, 3, &[7; 16], &hash)
@@ -221,7 +221,7 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
         assert_eq!(&*calls.borrow(), &[(4, 0)]);
         donor
             .repair(Repair::RepairRamRelease {
-                cid: CID.into(),
+                cid: CID,
                 run: RUN.into(),
                 seq: 3,
             })
@@ -229,7 +229,7 @@ fn checkpoint_remains_frozen_and_install_continues_at_the_next_cmd_seq() {
         assert!(
             donor
                 .repair(Repair::RepairRamRead {
-                    cid: CID.into(),
+                    cid: CID,
                     run: RUN.into(),
                     seq: 3,
                     offset: 0,
@@ -253,7 +253,7 @@ fn installation_checks_final_memory_and_module_identity() {
         let hash = wire::hash(&data);
         target
             .repair(Repair::RepairRamStage {
-                cid: CID.into(),
+                cid: CID,
                 run: RUN.into(),
                 seq: 3,
                 checkpoint_digest: monsterxt::protocol::digest_checkpoint(
@@ -271,7 +271,7 @@ fn installation_checks_final_memory_and_module_identity() {
         assert_eq!(
             target
                 .repair(Repair::RepairRamInstall {
-                    cid: CID.into(),
+                    cid: CID,
                     run: RUN.into(),
                     seq: 3,
                     checkpoint_digest: monsterxt::protocol::digest_checkpoint(
@@ -307,7 +307,7 @@ fn frozen_reads_and_release_are_serviced_while_step_waits() {
                     .unwrap();
                 apply
                     .repair(Repair::RepairRamPin {
-                        cid: CID.into(),
+                        cid: CID,
                         run: RUN.into(),
                         seq: 3,
                     })
@@ -345,7 +345,7 @@ fn frozen_reads_and_release_are_serviced_while_step_waits() {
                 tx.send(Received {
                     from: "gate".into(),
                     frame: wire::encode_frame(&Repair::RepairRamRead {
-                        cid: CID.into(),
+                        cid: CID,
                         run: RUN.into(),
                         seq: 3,
                         offset: 0,
@@ -372,7 +372,7 @@ fn frozen_reads_and_release_are_serviced_while_step_waits() {
                 tx.send(Received {
                     from: "gate".into(),
                     frame: wire::encode_frame(&Repair::RepairRamRelease {
-                        cid: CID.into(),
+                        cid: CID,
                         run: RUN.into(),
                         seq: 3,
                     })
@@ -393,7 +393,7 @@ fn frozen_reads_and_release_are_serviced_while_step_waits() {
                 assert_eq!(hash, wire::hash(&7u64.to_le_bytes()));
                 tx.send(Received {
                     from: "gate".into(),
-                    frame: wire::encode_frame(&StartupRequest::Close { cid: CID.into() }).unwrap(),
+                    frame: wire::encode_frame(&StartupRequest::Close { cid: CID }).unwrap(),
                 })
                 .await
                 .unwrap();
@@ -430,7 +430,7 @@ fn empty_memory_can_be_staged_installed_and_stepped() {
         let hash = wire::hash(&[]);
         apply
             .repair(Repair::RepairRamStage {
-                cid: CID.into(),
+                cid: CID,
                 run: RUN.into(),
                 seq: 3,
                 checkpoint_digest: monsterxt::protocol::digest_checkpoint(RUN, 3, &[7; 16], &hash)
@@ -442,7 +442,7 @@ fn empty_memory_can_be_staged_installed_and_stepped() {
             .unwrap();
         apply
             .repair(Repair::RepairRamInstall {
-                cid: CID.into(),
+                cid: CID,
                 run: RUN.into(),
                 seq: 3,
                 checkpoint_digest: monsterxt::protocol::digest_checkpoint(RUN, 3, &[7; 16], &hash)
@@ -539,7 +539,7 @@ fn repair_ram_stage_rejects_mismatched_size_before_allocating() {
     apply.open().unwrap();
     let err = apply
         .repair(Repair::RepairRamStage {
-            cid: CID.into(),
+            cid: CID,
             run: RUN.into(),
             seq: 1,
             checkpoint_digest: [1; 16].into(),
@@ -559,7 +559,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
     donor.open().unwrap();
     let pin = donor
         .repair(Repair::RepairRamPin {
-            cid: CID.into(),
+            cid: CID,
             run: RUN.into(),
             seq: 2,
         })
@@ -567,7 +567,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
     assert!(matches!(pin, LocalReply::Ack { .. }));
     let wrong_run = donor
         .repair(Repair::RepairRamPin {
-            cid: CID.into(),
+            cid: CID,
             run: "bbbbbbbbbbbbbbbb".into(),
             seq: 3,
         })
@@ -582,7 +582,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
     let digest_b = [0x22; 16].into();
     target
         .repair(Repair::RepairRamStage {
-            cid: CID.into(),
+            cid: CID,
             run: RUN.into(),
             seq: 3,
             checkpoint_digest: digest_a,
@@ -593,7 +593,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
         .unwrap();
     target
         .repair(Repair::RepairRamStage {
-            cid: CID.into(),
+            cid: CID,
             run: RUN.into(),
             seq: 3,
             checkpoint_digest: digest_a,
@@ -604,7 +604,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
         .unwrap();
     let bad_cont = target
         .repair(Repair::RepairRamStage {
-            cid: CID.into(),
+            cid: CID,
             run: RUN.into(),
             seq: 3,
             checkpoint_digest: digest_b,
@@ -645,7 +645,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
             Ok(())
         });
         let (tx, rx) = mpsc::channel(2);
-        let bad_cid = "0123456789abcdef0123456789abcdef";
+        let bad_cid = 22u64;
         let malformed = monsterxt::Value::Map(vec![
             ("type".into(), "bogus_op".into()),
             ("cid".into(), bad_cid.into()),
@@ -664,7 +664,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
                 cid,
                 error,
                 ..
-            }] if cid == bad_cid && error.code == Some(Code::RpcIllegal) && error.stack.is_none()
+            }] if *cid == bad_cid && error.code == Some(Code::RpcIllegal) && error.stack.is_none()
         ));
     });
 }

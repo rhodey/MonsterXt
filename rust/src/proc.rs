@@ -7,11 +7,7 @@ use crate::{
     executor::Executor,
     local::{self, Input, LocalReply, OrderedInput, Received, SendFrame, StartupRequest},
     protocol,
-    repair::{
-        db1::RepairDb1,
-        engine::RepairTask,
-        types::{RepairInstall, is_cid},
-    },
+    repair::{db1::RepairDb1, engine::RepairTask, types::RepairInstall},
     rpc::{Diagnostic, GateNotice, Output, OutputMessage},
     startup::{Startup, StartupAction},
     storage::{ProcRole, ProtocolStore},
@@ -196,11 +192,11 @@ impl Proc {
     }
 
     fn startup_request(&mut self, request: StartupRequest) -> Result<()> {
-        if !is_cid(request.cid()) {
+        if request.cid() < 1 {
             return Err(Error::new(Code::RpcIllegal, "Proc request cid is illegal"));
         }
         if matches!(request, StartupRequest::Close { .. }) {
-            let cid = request.cid().to_owned();
+            let cid = request.cid();
             let reply = match self.close() {
                 Ok(()) => LocalReply::ack(cid),
                 Err(error) => LocalReply::Err {
@@ -258,11 +254,11 @@ impl Proc {
             },
             Input::Tick => Task::Tick,
             Input::Append { client_id, items } => Task::Submit {
-                client_id: client_id.clone(),
+                client_id: *client_id,
                 items: items.clone(),
             },
             Input::Drain { client_id } => Task::Drain {
-                client_id: client_id.clone(),
+                client_id: *client_id,
             },
             Input::ApplyResult { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.
@@ -281,7 +277,7 @@ impl Proc {
                         let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
                             Error::new(Code::RpcIllegal, "Proc apply_result reply is illegal")
                         })?;
-                        if !crate::repair::types::is_cid(&cid) {
+                        if cid < 1 {
                             return Err(Error::new(
                                 Code::RpcIllegal,
                                 "Proc apply_result reply is illegal",
@@ -309,7 +305,7 @@ impl Proc {
                         let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
                             Error::new(Code::RpcIllegal, "Proc apply_result reply is illegal")
                         })?;
-                        if !crate::repair::types::is_cid(&cid) {
+                        if cid < 1 {
                             return Err(Error::new(
                                 Code::RpcIllegal,
                                 "Proc apply_result reply is illegal",
@@ -529,9 +525,8 @@ impl Proc {
         let processed = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let value: Value = wire::decode_frame(&frame)?;
             request_cid = local::field(&value, "cid")
-                .and_then(Value::as_str)
-                .filter(|cid| is_cid(cid))
-                .map(str::to_owned);
+                .and_then(Value::as_u64)
+                .filter(|cid| *cid >= 1);
             let kind = local::kind(&value)?;
             if matches!(kind, "hello" | "open" | "close") {
                 return self.startup_request(local::decode_value(value)?);
@@ -594,7 +589,7 @@ impl Proc {
             .install(&image, &request.run, request.seq, &request.digest)?;
         engine.reload_installed(&self.store, &request.run, request.seq)?;
         self.watchdog = Some(tokio::time::Instant::now() + self.options.local_timeout);
-        let mut reply = LocalReply::ack(&request.cid);
+        let mut reply = LocalReply::ack(request.cid);
         if let LocalReply::Ack {
             run, seq, digest, ..
         } = &mut reply

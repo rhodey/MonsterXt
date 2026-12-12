@@ -71,8 +71,8 @@ pub(crate) struct Target {
     pages: Vec<Bytes>,
     page: usize,
     offset: usize,
-    stage: Option<(String, usize, usize)>,
-    install_cid: Option<String>,
+    stage: Option<(u64, usize, usize)>,
+    install_cid: Option<u64>,
 }
 impl Target {
     fn bounds(&self, op: TargetOp) -> (usize, usize) {
@@ -329,10 +329,10 @@ impl Engine {
         }
     }
     fn stage_ram(&mut self, ctx: &mut Context<'_>, data: Bytes) {
+        let cid = self.next_local_cid();
         let target = self.repair.target.as_mut().unwrap();
         let inventory = target.inventory.as_ref().unwrap();
-        let cid = self.random.cid();
-        target.stage = Some((cid.clone(), target.offset, data.len()));
+        target.stage = Some((cid, target.offset, data.len()));
         let req = RepairApplyRequest::RepairRamStage {
             cid,
             run: target.run.clone(),
@@ -372,9 +372,11 @@ impl Engine {
         if target.offset < inventory.ram_size {
             return self.target_request(ctx, id, TargetOp::Ram);
         }
+        let cid = self.next_local_cid();
+        let target = self.repair.target.as_mut().unwrap();
+        let inventory = target.inventory.as_ref().unwrap();
         target.phase = TargetPhase::Install;
-        let cid = self.random.cid();
-        target.install_cid = Some(cid.clone());
+        target.install_cid = Some(cid);
         ctx.outputs.push(Output {
             to: "gate".into(),
             message: OutputMessage::Repair(Value::Map(vec![
@@ -394,13 +396,13 @@ impl Engine {
         });
         Ok(())
     }
-    fn installing(&mut self, cid: &str, run: &str, seq: i64, now: u64) -> Result<&mut Target> {
+    fn installing(&mut self, cid: u64, run: &str, seq: i64, now: u64) -> Result<&mut Target> {
         self.repair
             .target
             .as_mut()
             .filter(|target| {
                 target.phase == TargetPhase::Install
-                    && target.install_cid.as_deref() == Some(cid)
+                    && target.install_cid == Some(cid)
                     && target.run == run
                     && target.seq == Some(seq)
                     && now < target.deadline
@@ -413,7 +415,7 @@ impl Engine {
             })
     }
     pub fn accept_install(&mut self, request: &RepairInstall, now: u64) -> Result<Bytes> {
-        let target = self.installing(&request.cid, &request.run, request.seq, now)?;
+        let target = self.installing(request.cid, &request.run, request.seq, now)?;
         let bytes = std::mem::take(&mut target.pages).concat();
         Ok(bytes.into())
     }
@@ -447,7 +449,7 @@ impl Engine {
         ctx: &mut Context<'_>,
         reply: RepairIdentity,
     ) -> Result<()> {
-        let target = self.installing(&reply.cid, &reply.run, reply.seq, ctx.executor.timems())?;
+        let target = self.installing(reply.cid, &reply.run, reply.seq, ctx.executor.timems())?;
         target.phase = TargetPhase::Confirm;
         let id = target.id;
         self.ram_hash = reply.ram_hash;

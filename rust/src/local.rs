@@ -3,7 +3,7 @@ use crate::wire::Digest;
 use crate::{
     error::{Code, Error, Result},
     protocol::{ApplyCompletion, Hash, Seed, WasmId},
-    repair::types::{RepairInput, RepairSettings, is_cid},
+    repair::types::{RepairInput, RepairSettings},
     storage::Receipt,
 };
 use bytes::Bytes;
@@ -20,7 +20,7 @@ pub struct Received {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StartupRequest {
     Hello {
-        cid: String,
+        cid: u64,
         #[serde(
             serialize_with = "serde_bytes::serialize",
             deserialize_with = "crate::binary::hash"
@@ -28,20 +28,20 @@ pub enum StartupRequest {
         seed: Seed,
     },
     Open {
-        cid: String,
+        cid: u64,
     },
     Close {
-        cid: String,
+        cid: u64,
     },
 }
 impl StartupRequest {
-    pub fn cid(&self) -> &str {
+    pub fn cid(&self) -> u64 {
         match self {
-            Self::Hello { cid, .. } | Self::Open { cid } | Self::Close { cid } => cid,
+            Self::Hello { cid, .. } | Self::Open { cid } | Self::Close { cid } => *cid,
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if !is_cid(self.cid()) || matches!(self, Self::Hello { seed, .. } if *seed == [0; 16]) {
+        if self.cid() < 1 || matches!(self, Self::Hello { seed, .. } if *seed == [0; 16]) {
             Err(Error::new(Code::RpcIllegal, "startup fields are illegal"))
         } else {
             Ok(())
@@ -63,13 +63,13 @@ pub enum Input {
     },
     Append {
         #[serde(rename = "clientId")]
-        client_id: String,
+        client_id: u64,
         #[serde(deserialize_with = "crate::binary::many")]
         items: Vec<Bytes>,
     },
     Drain {
         #[serde(rename = "clientId")]
-        client_id: String,
+        client_id: u64,
     },
     ApplyResult {
         #[serde(deserialize_with = "crate::binary::bytes")]
@@ -81,7 +81,7 @@ pub enum Input {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderedInput {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     pub timems: u64,
     #[serde(flatten)]
@@ -89,7 +89,7 @@ pub struct OrderedInput {
 }
 impl OrderedInput {
     pub fn validate(&self) -> Result<()> {
-        if !is_cid(&self.cid) || self.tick_count < 0 || self.timems > i64::MAX as u64 {
+        if self.cid < 1 || self.tick_count < 0 || self.timems > i64::MAX as u64 {
             return Err(Error::new(
                 Code::RpcIllegal,
                 "Proc input fields are illegal",
@@ -97,10 +97,10 @@ impl OrderedInput {
         }
         match &self.input {
             Input::Repair(r) => r.validate(),
-            Input::Append { client_id, items } if !is_cid(client_id) || items.is_empty() => Err(
+            Input::Append { client_id, items } if *client_id < 1 || items.is_empty() => Err(
                 Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
             ),
-            Input::Drain { client_id } if !is_cid(client_id) => Err(Error::new(
+            Input::Drain { client_id } if *client_id < 1 => Err(Error::new(
                 Code::RpcIllegal,
                 "Proc drain clientId is illegal",
             )),
@@ -113,7 +113,7 @@ impl OrderedInput {
 #[allow(clippy::large_enum_variant)] // Flat optional ACK fields match the local wire contract.
 pub enum LocalReply {
     Ack {
-        cid: String,
+        cid: u64,
         #[serde(rename = "tickCount", default, skip_serializing_if = "Option::is_none")]
         tick_count: Option<i64>,
         #[serde(
@@ -168,7 +168,7 @@ pub enum LocalReply {
         data: Option<Bytes>,
     },
     Err {
-        cid: String,
+        cid: u64,
         #[serde(rename = "tickCount", default, skip_serializing_if = "Option::is_none")]
         tick_count: Option<i64>,
         #[serde(flatten)]
@@ -176,9 +176,9 @@ pub enum LocalReply {
     },
 }
 impl LocalReply {
-    pub fn ack(cid: impl Into<String>) -> Self {
+    pub fn ack(cid: u64) -> Self {
         Self::Ack {
-            cid: cid.into(),
+            cid,
             tick_count: None,
             outputs: None,
             receipt: None,
@@ -195,9 +195,9 @@ impl LocalReply {
             data: None,
         }
     }
-    pub fn cid(&self) -> &str {
+    pub fn cid(&self) -> u64 {
         match self {
-            Self::Ack { cid, .. } | Self::Err { cid, .. } => cid,
+            Self::Ack { cid, .. } | Self::Err { cid, .. } => *cid,
         }
     }
     pub fn completion(c: ApplyCompletion) -> Self {
@@ -218,12 +218,66 @@ impl LocalReply {
         reply
     }
 }
+fn optional_cid<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional u64 cid")
+        }
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bytes<E>(self, _: &[u8]) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
 #[derive(Deserialize)]
 pub(crate) struct LocalEnvelope<'a> {
     #[serde(rename = "type", default)]
     pub kind: Option<&'a str>,
-    #[serde(default)]
-    pub cid: Option<&'a str>,
+    #[serde(default, deserialize_with = "optional_cid")]
+    pub cid: Option<u64>,
 }
 
 #[derive(Deserialize)]

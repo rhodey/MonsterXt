@@ -15,8 +15,8 @@ use std::{cell::RefCell, rc::Rc};
 pub const MODULE: [u8; 16] = [3; 16];
 pub const RAM: [u8; 16] = [4; 16];
 pub type Outputs = Vec<Envelope<Value>>;
-pub fn nonce(id: &str) -> String {
-    format!("{:032x}", u128::from_be_bytes(wire::hash(id.as_bytes())))
+pub fn nonce(id: &str) -> u64 {
+    u64::from_be_bytes(wire::hash(id.as_bytes())[..8].try_into().unwrap()).max(1)
 }
 pub fn run_id(id: &str) -> String {
     format!(
@@ -276,7 +276,7 @@ impl Protocol {
         };
         let done = self.input(Input::ApplyResult {
             frame: wire::encode_frame(&LocalReply::completion(ApplyCompletion {
-                cid: execute.cid.clone(),
+                cid: execute.cid,
                 tick_count: execute.tick_count,
                 receipt,
                 outcomes,

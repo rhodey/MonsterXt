@@ -52,11 +52,11 @@ pub(crate) struct RepairState {
     pub target: Option<Target>,
     pub installed: Option<(String, String, i64, String)>,
     pub report: Option<Report>,
-    pub ram_pin: Option<(String, i64)>,
+    pub ram_pin: Option<(u64, i64)>,
     capture: Option<(String, i64)>,
     retired: BTreeMap<String, BTreeSet<String>>,
     completed: BTreeMap<String, (String, i64)>,
-    reads: BTreeMap<String, RamRead>,
+    reads: BTreeMap<u64, RamRead>,
 }
 impl RepairState {
     pub fn blocks_commands(&self) -> bool {
@@ -146,8 +146,8 @@ impl Engine {
                 return Ok(());
             }
             self.repair.capture = Some((run.clone(), seq));
-            let cid = self.random.cid();
-            self.repair.ram_pin = Some((cid.clone(), seq));
+            let cid = self.next_local_cid();
+            self.repair.ram_pin = Some((cid, seq));
             self.send_apply(ctx, RepairApplyRequest::RepairRamPin { cid, run, seq });
         } else if let Some(leader) = self.leader.clone() {
             self.repair.report = Some(Report {
@@ -314,7 +314,7 @@ impl Engine {
         if let Some(seq) = donor.seq {
             let run = self.run.clone().expect("active run");
             ctx.repair1.release(&run, seq);
-            let cid = self.random.cid();
+            let cid = self.next_local_cid();
             self.send_apply(ctx, RepairApplyRequest::RepairRamRelease { cid, run, seq });
             if installed {
                 self.repair
@@ -494,10 +494,10 @@ impl Engine {
                                 "RAM repair group is too large",
                             ));
                         }
-                        let cid = self.random.cid();
+                        let cid = self.next_local_cid();
                         let run = self.run.clone().expect("active run");
                         self.repair.reads.insert(
-                            cid.clone(),
+                            cid,
                             RamRead {
                                 from: from.into(),
                                 cid: remote_cid.expect("repair_read has cid"),
@@ -529,7 +529,7 @@ impl Engine {
             .repair
             .ram_pin
             .as_ref()
-            .filter(|(cid, _)| cid == reply.cid())
+            .filter(|(cid, _)| *cid == reply.cid())
         else {
             return Ok(());
         };
@@ -574,7 +574,7 @@ impl Engine {
         self.apply_ready(ctx)
     }
     fn ram_read_result(&mut self, ctx: &mut Context<'_>, reply: LocalReply) -> Result<()> {
-        let Some(read) = self.repair.reads.remove(reply.cid()) else {
+        let Some(read) = self.repair.reads.remove(&reply.cid()) else {
             return Ok(());
         };
         match reply {

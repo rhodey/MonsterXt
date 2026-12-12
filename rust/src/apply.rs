@@ -300,7 +300,7 @@ impl<G: Guest> Apply<G> {
         };
         self.seq = request.seq;
         Ok(ApplyCompletion {
-            cid: request.cid.clone(),
+            cid: request.cid,
             tick_count: request.tick_count,
             receipt,
             outcomes,
@@ -530,13 +530,13 @@ impl<G: Guest> Apply<G> {
             };
             match request {
                 Request::Startup(request) => {
-                    let cid = request.cid().to_owned();
+                    let cid = request.cid();
                     let result = match request {
                         StartupRequest::Hello { seed, .. } => {
-                            self.hello(seed).map(|()| LocalReply::ack(&cid))
+                            self.hello(seed).map(|()| LocalReply::ack(cid))
                         }
                         StartupRequest::Open { .. } => self.open().map(|id| {
-                            let mut reply = LocalReply::ack(&cid);
+                            let mut reply = LocalReply::ack(cid);
                             if let LocalReply::Ack {
                                 module_hash,
                                 ram_hash,
@@ -548,9 +548,7 @@ impl<G: Guest> Apply<G> {
                             }
                             reply
                         }),
-                        StartupRequest::Close { .. } => {
-                            self.close().map(|()| LocalReply::ack(&cid))
-                        }
+                        StartupRequest::Close { .. } => self.close().map(|()| LocalReply::ack(cid)),
                     };
                     match result {
                         Ok(reply) => {
@@ -565,7 +563,7 @@ impl<G: Guest> Apply<G> {
                     }
                 }
                 Request::Repair(request) => {
-                    let cid = request.cid().to_owned();
+                    let cid = request.cid();
                     match self.repair(request) {
                         Ok(reply) => {
                             if let Err(error) = send_reply(&mut send, reply) {
@@ -578,7 +576,7 @@ impl<G: Guest> Apply<G> {
                     }
                 }
                 Request::Execute(request) => {
-                    let cid = request.cid.clone();
+                    let cid = request.cid;
                     let tick_count = request.tick_count;
                     let stop = self.stop.clone();
                     let diagnostics = self.diagnostics.clone();
@@ -609,7 +607,7 @@ impl<G: Guest> Apply<G> {
                                         Ok(Request::Startup(StartupRequest::Close{cid}))=>{stop.stop();closes.push(cid);Ok(())},
                                         Ok(_) if stop.is_stopped()=>Ok(()),
                                         Ok(Request::Repair(request))=>{
-                                            let cid=request.cid().to_owned();
+                                            let cid=request.cid();
                                             match frozen_request(&snapshot,request) {
                                                 Ok(reply)=>send_reply(&mut send,reply),
                                                 Err(error)=>{let _=send_reply(&mut send,error_reply(cid,None,error.clone()));Err(error)},
@@ -722,15 +720,15 @@ enum Request {
     Repair(RepairApplyRequest),
 }
 impl Request {
-    fn correlation(&self) -> (String, Option<i64>) {
+    fn correlation(&self) -> (u64, Option<i64>) {
         match self {
-            Self::Startup(r) => (r.cid().into(), None),
-            Self::Repair(r) => (r.cid().into(), None),
-            Self::Execute(r) => (r.cid.clone(), Some(r.tick_count)),
+            Self::Startup(r) => (r.cid(), None),
+            Self::Repair(r) => (r.cid(), None),
+            Self::Execute(r) => (r.cid, Some(r.tick_count)),
         }
     }
 }
-fn parse_request(frame: &[u8]) -> (Option<(String, Option<i64>)>, Result<Request>) {
+fn parse_request(frame: &[u8]) -> (Option<(u64, Option<i64>)>, Result<Request>) {
     let mut value: Value = match wire::decode_frame(frame) {
         Ok(value) => value,
         Err(error) => return (None, Err(error)),
@@ -747,11 +745,11 @@ fn parse_request(frame: &[u8]) -> (Option<(String, Option<i64>)>, Result<Request
         };
     }
     let correlation = local::field(&value, "cid")
-        .and_then(Value::as_str)
-        .filter(|cid| crate::repair::types::is_cid(cid))
+        .and_then(Value::as_u64)
+        .filter(|cid| *cid >= 1)
         .map(|cid| {
             let tick = local::field(&value, "tickCount").and_then(Value::as_i64);
-            (cid.to_owned(), tick)
+            (cid, tick)
         });
     let parsed = (|| -> Result<Request> {
         let kind = local::kind(&value)?;
@@ -771,7 +769,7 @@ fn parse_request(frame: &[u8]) -> (Option<(String, Option<i64>)>, Result<Request
     })();
     (correlation, parsed)
 }
-fn error_reply(cid: String, tick_count: Option<i64>, error: Error) -> LocalReply {
+fn error_reply(cid: u64, tick_count: Option<i64>, error: Error) -> LocalReply {
     LocalReply::Err {
         cid,
         tick_count,

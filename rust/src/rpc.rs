@@ -320,13 +320,13 @@ impl RpcEnvelope {
 pub enum ClientReply {
     Ack {
         #[serde(rename = "clientId")]
-        client_id: String,
+        client_id: u64,
         #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
         result: Option<CommandResult>,
     },
     Err {
         #[serde(rename = "clientId")]
-        client_id: String,
+        client_id: u64,
         #[serde(flatten)]
         error: Error,
     },

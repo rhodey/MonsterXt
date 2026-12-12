@@ -6,9 +6,6 @@ use crate::{
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-pub fn is_cid(cid: &str) -> bool {
-    cid.len() >= 32
-}
 pub fn is_run(run: &str) -> bool {
     run.len() == 16
         && run.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -79,24 +76,24 @@ pub struct PageGroup {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairApplyRequest {
     RepairRamPin {
-        cid: String,
+        cid: u64,
         run: String,
         seq: i64,
     },
     RepairRamRead {
-        cid: String,
+        cid: u64,
         run: String,
         seq: i64,
         offset: usize,
         length: usize,
     },
     RepairRamRelease {
-        cid: String,
+        cid: u64,
         run: String,
         seq: i64,
     },
     RepairRamStage {
-        cid: String,
+        cid: u64,
         run: String,
         seq: i64,
         #[serde(rename = "checkpointDigest")]
@@ -107,7 +104,7 @@ pub enum RepairApplyRequest {
         data: Bytes,
     },
     RepairRamInstall {
-        cid: String,
+        cid: u64,
         run: String,
         seq: i64,
         #[serde(rename = "checkpointDigest")]
@@ -115,21 +112,21 @@ pub enum RepairApplyRequest {
     },
 }
 impl RepairApplyRequest {
-    pub fn identity(&self) -> (&str, &str, i64) {
+    pub fn identity(&self) -> (u64, &str, i64) {
         match self {
             Self::RepairRamPin { cid, run, seq }
             | Self::RepairRamRead { cid, run, seq, .. }
             | Self::RepairRamRelease { cid, run, seq }
             | Self::RepairRamStage { cid, run, seq, .. }
-            | Self::RepairRamInstall { cid, run, seq, .. } => (cid, run, *seq),
+            | Self::RepairRamInstall { cid, run, seq, .. } => (*cid, run, *seq),
         }
     }
-    pub fn cid(&self) -> &str {
+    pub fn cid(&self) -> u64 {
         self.identity().0
     }
     pub fn validate(&self) -> Result<()> {
         let (cid, run, seq) = self.identity();
-        if !is_cid(cid)
+        if cid < 1
             || !is_run(run)
             || seq < 0
             || matches!(self, Self::RepairRamRead { length: 0, .. })
@@ -157,7 +154,7 @@ pub struct RepairIdentity {
         deserialize_with = "crate::binary::hash"
     )]
     pub ram_hash: Hash,
-    pub cid: String,
+    pub cid: u64,
     pub run: String,
     pub seq: i64,
 }
@@ -174,7 +171,7 @@ impl RepairInput {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::RepairInstallResult { reply } => {
-                if !is_cid(&reply.cid) || !is_run(&reply.run) || reply.seq < 0 {
+                if reply.cid < 1 || !is_run(&reply.run) || reply.seq < 0 {
                     return Err(Error::new(
                         Code::RpcIllegal,
                         "repair install completion is illegal",
@@ -186,7 +183,7 @@ impl RepairInput {
             | Self::RepairRamReleaseResult { reply }
             | Self::RepairRamStageResult { reply } => {
                 let decoded: crate::local::LocalReply = crate::local::decode_value(reply.clone())?;
-                if !is_cid(decoded.cid()) {
+                if decoded.cid() < 1 {
                     return Err(Error::new(Code::RpcIllegal, "repair reply cid is illegal"));
                 }
             }
@@ -197,14 +194,14 @@ impl RepairInput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairInstall {
-    pub cid: String,
+    pub cid: u64,
     pub run: String,
     pub seq: i64,
     pub digest: Digest,
 }
 impl RepairInstall {
     pub fn validate(&self) -> Result<()> {
-        if !is_cid(&self.cid) || !is_run(&self.run) || self.seq < 0 {
+        if self.cid < 1 || !is_run(&self.run) || self.seq < 0 {
             Err(Error::new(
                 Code::RpcIllegal,
                 "repair install fields are illegal",

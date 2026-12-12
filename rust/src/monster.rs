@@ -164,7 +164,7 @@ impl Engine {
         }
         true
     }
-    pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: String) -> Result<()> {
+    pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: u64) -> Result<()> {
         self.draining = true;
 
         self.drain_requests.push(client_id);
@@ -181,12 +181,12 @@ impl Engine {
         Ok(())
     }
     fn execute(&mut self, ctx: &mut Context<'_>, seq: i64, hash: Digest, items: Vec<Bytes>) {
-        let cid = self.random.cid();
+        let cid = self.next_local_cid();
         let run = self.run.clone().expect("active run");
         self.reports.clear();
         self.failed_reports.clear();
         self.pending_apply = Some(PendingApply {
-            cid: cid.clone(),
+            cid,
             run: run.clone(),
             seq,
             hash,
@@ -645,7 +645,7 @@ impl Engine {
     pub(crate) fn receive_apply_error(
         &mut self,
         ctx: &mut Context<'_>,
-        cid: String,
+        cid: u64,
         tick_count: i64,
         error: Error,
     ) -> Result<()> {
@@ -745,7 +745,7 @@ impl Engine {
     pub(crate) fn submit(
         &mut self,
         ctx: &mut Context<'_>,
-        client_id: String,
+        client_id: u64,
         items: Vec<Bytes>,
     ) -> Result<()> {
         let mut request = CommandRequest {

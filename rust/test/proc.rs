@@ -10,8 +10,12 @@ use monsterxt::{
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-fn cid(value: &str) -> String {
-    format!("{value:0<32}")
+fn cid(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 type Replies = Rc<RefCell<Vec<LocalReply>>>;
 fn owner(role: ProcRole) -> (Proc, Replies) {
@@ -117,7 +121,7 @@ fn duplicate_tick_is_terminal_and_cleanup_remains_available() {
         "gate",
     );
     assert!(
-        matches!(replies.borrow().last(),Some(LocalReply::Ack{cid:id,..}) if id==&cid("close"))
+        matches!(replies.borrow().last(),Some(LocalReply::Ack{cid:id,..}) if *id==cid("close"))
     );
 }
 #[test]
@@ -241,7 +245,7 @@ fn correlated_input_failure_reports_error_before_fatal_diagnostics() {
     assert_eq!(observed.len(), 1);
     assert_eq!(observed[0].0, Some(Code::MonsterIllegal));
     assert!(
-        matches!(&observed[0].1,Some(LocalReply::Err{cid:id,error,..}) if id==&cid("input-1")&&error.code==Some(Code::MonsterIllegal)&&error.stack.is_none())
+        matches!(&observed[0].1,Some(LocalReply::Err{cid:id,error,..}) if *id==cid("input-1")&&error.code==Some(Code::MonsterIllegal)&&error.stack.is_none())
     );
 }
 
@@ -265,14 +269,14 @@ fn failed_checkpoint_install_reports_specific_error_before_closing() {
     proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
     assert!(proc.is_stopped());
     assert!(
-        matches!(&*observed.borrow(),Some(LocalReply::Err{cid:id,error,..}) if id==&cid("install")&&error.code==Some(Code::MonsterIllegal))
+        matches!(&*observed.borrow(),Some(LocalReply::Err{cid:id,error,..}) if *id==cid("install")&&error.code==Some(Code::MonsterIllegal))
     );
     proc.on_receive(
         wire::encode_frame(&StartupRequest::Close { cid: cid("close") }).unwrap(),
         "gate",
     );
     assert!(
-        matches!(replies.borrow().last(),Some(LocalReply::Ack{cid:id,..}) if id==&cid("close"))
+        matches!(replies.borrow().last(),Some(LocalReply::Ack{cid:id,..}) if *id==cid("close"))
     );
 }
 

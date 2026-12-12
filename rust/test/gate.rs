@@ -80,7 +80,7 @@ impl Harness {
                     .unwrap()
             };
             let kind = field("type").as_str().unwrap();
-            let cid = field("cid").as_str().unwrap();
+            let cid = field("cid").as_u64().unwrap();
             if kind == "start" {
                 starts.push((to, wire::decode_frame::<OrderedInput>(&frame).unwrap()));
                 continue;
@@ -98,7 +98,7 @@ impl Harness {
         starts
     }
     fn complete(&self, to: &str, input: &OrderedInput, outputs: Vec<Bytes>) {
-        let mut reply = LocalReply::ack(&input.cid);
+        let mut reply = LocalReply::ack(input.cid);
         if let LocalReply::Ack {
             tick_count,
             outputs: out,
@@ -150,7 +150,7 @@ impl Harness {
         closing.await.unwrap();
     }
 }
-fn startup_reply(kind: &str, cid: &str) -> LocalReply {
+fn startup_reply(kind: &str, cid: u64) -> LocalReply {
     let mut reply = LocalReply::ack(cid);
     if let LocalReply::Ack {
         module_hash,
@@ -449,7 +449,7 @@ async fn explicit_close_failure_preserves_details_and_is_not_retried() {
                 let request: monsterxt::local::StartupRequest = wire::decode_frame(&frame).unwrap();
                 let reply = if index == 0 {
                     LocalReply::Err {
-                        cid: request.cid().into(),
+                        cid: request.cid(),
                         tick_count: None,
                         error: expected.clone(),
                     }
@@ -868,7 +868,7 @@ async fn apply_watchdog_inherits_twice_append_timeout_and_allows_override() {
                 h.trigger();
                 let requests = h.next_input().await;
                 let execute = monsterxt::protocol::Execute {
-                    cid: "execute0000000000000000000000000".into(),
+                    cid: 2,
                     tick_count: requests[0].1.tick_count,
                     run: "a".repeat(16),
                     seq: 1,
@@ -957,7 +957,7 @@ async fn malformed_successful_client_result_is_fatal_but_reported_error_is_soft(
                 };
                 let message = if malformed {
                     monsterxt::rpc::ClientReply::Ack {
-                        client_id: client_id.clone(),
+                        client_id: *client_id,
                         result: Some(monsterxt::protocol::CommandResult {
                             run: "a".repeat(16),
                             cmd_seq: 1,
@@ -966,7 +966,7 @@ async fn malformed_successful_client_result_is_fatal_but_reported_error_is_soft(
                     }
                 } else {
                     monsterxt::rpc::ClientReply::Err {
-                        client_id: client_id.clone(),
+                        client_id: *client_id,
                         error: Error::new(Code::AppendTimeout, "client wait expired"),
                     }
                 };
@@ -1004,7 +1004,7 @@ async fn installation_waits_for_both_db1_owners_then_validates_apply_before_orde
     LocalSet::new().run_until(async {
         for corrupt in [false,true] {
             let mut h=Harness::new();let driver=h.start();h.open().await;h.trigger();let input=h.next_input().await;
-            let cid="install00000000000000000000000000";let run="aaaaaaaaaaaaaaaa";
+            let cid: u64 = 20;let run="aaaaaaaaaaaaaaaa";
             let payload:Bytes=wire::encode_payload(&monsterxt::protocol::Envelope {to:"gate".to_string(),message:Value::Map(vec![
                 ("type".into(),"repair_install".into()),("cid".into(),cid.into()),("run".into(),run.into()),("seq".into(),7.into()),
                 ("db1Hash".into(),Value::Binary(vec![1;wire::cmd_bytes()])),("checkpointDigest".into(),Value::Binary(monsterxt::protocol::digest_checkpoint(run,7,&[2;16],&[3;16]).unwrap().as_slice().to_vec())),
@@ -1092,7 +1092,7 @@ async fn drain_cmd_rejects_when_ordered_queue_is_at_capacity_without_stopping_ga
             let draining = h.gate.drain_cmd();
             let drain_input = h.next_input().await;
             let client_id = match &drain_input[0].1.input {
-                Input::Drain { client_id } => client_id.clone(),
+                Input::Drain { client_id } => *client_id,
                 other => panic!("expected drain input, got {other:?}"),
             };
             let ack: Bytes = wire::encode_payload(&monsterxt::protocol::Envelope {
@@ -1152,9 +1152,9 @@ async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
                         .unwrap()
                 };
                 let kind = field("type").as_str().unwrap();
-                let cid = field("cid").as_str().unwrap();
+                let cid = field("cid").as_u64().unwrap();
                 if kind == "open" && to == "apply" {
-                    apply_open_cid = Some(cid.to_string());
+                    apply_open_cid = Some(cid);
                     break;
                 }
                 let mut reply = startup_reply(kind, cid);
@@ -1171,7 +1171,7 @@ async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
                 h.trigger();
             }
             tokio::task::yield_now().await;
-            let reply = startup_reply("open", apply_open_cid.as_deref().unwrap());
+            let reply = startup_reply("open", apply_open_cid.unwrap());
             h.gate
                 .on_receive(wire::encode_frame(&reply).unwrap(), Some("apply"))
                 .unwrap();

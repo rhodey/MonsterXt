@@ -7,8 +7,8 @@ use monsterxt::{
     storage::Receipt,
     wire,
 };
-fn cid() -> String {
-    "a".repeat(32)
+fn cid() -> u64 {
+    1
 }
 fn run() -> String {
     "a".repeat(16)
@@ -162,7 +162,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
     assert!(
         RepairApplyRequest::RepairRamRead {
             cid: cid(),
-            run: cid(),
+            run: "a".repeat(32),
             seq: 2,
             offset: 0,
             length: 0

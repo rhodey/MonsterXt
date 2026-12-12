@@ -129,7 +129,7 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   t.throws(() => new SQLiteLog({ iterStepSize: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
 
   // parseProcRequest independently verifies apply_result frames and rejects bit flips with FRAME_CORRUPT.
-  const cid = '0123456789abcdef0123456789abcdef'
+  const cid = 1n
   const goodFrame = wire.encodeFrame({ type: 'ack', cid, tickCount: 1n })
   const parsed = utilm.parseProcRequest({
     type: 'apply_result', cid, tickCount: 2n, timems: 10, frame: goodFrame,

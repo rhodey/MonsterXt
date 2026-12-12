@@ -93,22 +93,19 @@ fn setup(
     let local_send = Box::new(move |to: &str, frame: Bytes| -> Result<()> {
         let value: Value = wire::decode_frame(&frame)?;
         let kind = field(&value, "type").and_then(Value::as_str).unwrap();
-        let cid = field(&value, "cid").and_then(Value::as_str).unwrap();
+        let cid = field(&value, "cid").and_then(Value::as_u64).unwrap();
         logs.requests.borrow_mut().push(format!("{to}/{kind}"));
         let mut reply = LocalReply::ack(cid);
         if kind == "close" && close_fails {
             reply = LocalReply::Err {
-                cid: cid.into(),
+                cid,
                 tick_count: None,
                 error: Error::new(Code::SqliteError, "injected close failure"),
             };
         } else if let Some(tick) = field(&value, "tickCount").and_then(Value::as_i64) {
             let mut outputs = Vec::new();
             if kind == "drain" {
-                let client_id = field(&value, "clientId")
-                    .and_then(Value::as_str)
-                    .unwrap()
-                    .to_owned();
+                let client_id = field(&value, "clientId").and_then(Value::as_u64).unwrap();
                 let payload = wire::encode_payload(&Envelope {
                     to: "gate".into(),
                     message: if let Some(error) = logs.drain_error.borrow().clone() {

@@ -4,7 +4,7 @@ import * as Err from './error.js'
 import * as wire from './wire.js'
 import * as wirePeer from './wire-peer.js'
 import * as utilm from './utilm.js'
-import { oneShot, envPositiveInt } from './util.js'
+import { oneShot, envPositiveInt, MAX_UINT64 } from './util.js'
 import { FOLLOWER, LEADER } from './raft.js'
 import { RunClock, normalizeClockOptions } from './clock.js'
 
@@ -89,6 +89,8 @@ class Gate extends EventEmitter {
     this._seed = null
     this.run = null
     this._installWork = null
+    this._nextCid = 1n
+    this._nextClient = 1n
     this._clock = new RunClock({
       id: this.id,
       nodes: this.nodes,
@@ -182,12 +184,24 @@ class Gate extends EventEmitter {
     this._schedulePump()
   }
 
+  _nextLocalCid() {
+    const cid = this._nextCid
+    this._nextCid = cid === MAX_UINT64 ? 1n : cid + 2n
+    return cid
+  }
+
+  _nextClientId() {
+    const id = this._nextClient
+    this._nextClient = id === MAX_UINT64 ? 1n : id + 1n
+    return id
+  }
+
   _clientApiCall(type, fields = {}) {
     if (!this.isOpen) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
     if (this._queue.length >= this.mailboxCapacity || this._clients.size >= this.mailboxCapacity) {
       return Promise.reject(new Err.ErrorWithCode('Gate command capacity is exhausted', Err.SEND_ERROR))
     }
-    const clientId = crypto.randomUUID()
+    const clientId = this._nextClientId()
     return new Promise((resolve, reject) => {
       if (this._clients.has(clientId)) {
         reject(monsterIllegal('duplicate client id'))
@@ -323,7 +337,7 @@ class Gate extends EventEmitter {
     if (this._stopped && message.type !== 'close') {
       return Promise.reject(this._shutdownError ?? nodeClosed())
     }
-    const cid = message.cid ?? crypto.randomUUID()
+    const cid = message.cid ?? this._nextLocalCid()
     message = { ...message, cid }
     const key = `${to}:${cid}`
     return new Promise((resolve, reject) => {
@@ -512,7 +526,7 @@ class Gate extends EventEmitter {
       this.tickCount += 1n
       this.timems = Math.max(this.timems, Date.now())
       const input = {
-        cid: crypto.randomUUID(), tickCount: this.tickCount,
+        cid: this._nextLocalCid(), tickCount: this.tickCount,
         timems: this.timems, ...work.input,
       }
       this._runInput(input).then(() => {

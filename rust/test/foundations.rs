@@ -129,13 +129,14 @@ fn library_error_codes_keep_numeric_wire_values() -> Result<()> {
 fn random_reference_vector_and_full_state() -> Result<()> {
     let seed = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
     let mut random = Random::new(seed)?;
-    assert_eq!(random.cid(), "03000000000000000300030160000000");
+    assert_eq!(random.nonce(), "0300000000000000");
+    assert_eq!(random.nonce(), "0300030160000000");
     assert_eq!(random.int(0, u64::MAX)?, 2_360_170_716_294_286_339);
     assert_eq!(random.int(10, 20)?, 15);
     let mut a = Random::new(seed)?;
     let mut b = Random::new(seed)?;
     for _ in 0..1000 {
-        assert_eq!(a.cid(), b.cid());
+        assert_eq!(a.nonce(), b.nonce());
         assert_eq!(a.int(0, 101)?, b.int(0, 101)?);
     }
     assert!(Random::new([0; 16]).is_err());
@@ -143,7 +144,7 @@ fn random_reference_vector_and_full_state() -> Result<()> {
     assert_eq!(a.int(7, 7)?, 7);
     let mut changed = seed;
     changed[15] = 1;
-    assert_ne!(Random::new(seed)?.cid(), Random::new(changed)?.cid());
+    assert_ne!(Random::new(seed)?.nonce(), Random::new(changed)?.nonce());
     Ok(())
 }
 
@@ -416,17 +417,17 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         repair::types::RepairOptions,
     };
 
-    let cid = "0123456789abcdef0123456789abcdef".to_owned();
+    let cid = 2u64;
     let nodes = vec!["a".into(), "b".into(), "c".into()];
 
     let raw = wire::encode_frame(&monsterxt::local::LocalReply::Err {
-        cid: cid.clone(),
+        cid,
         tick_count: Some(1),
         error: Error::new(Code::ApplyError, "fail"),
     })
     .unwrap();
     let apply_input = OrderedInput {
-        cid,
+        cid: 1,
         tick_count: 1,
         timems: 10,
         input: Input::ApplyResult { frame: raw.clone() },

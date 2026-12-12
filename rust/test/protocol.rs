@@ -140,7 +140,7 @@ fn corrupted_apply_result_frame_and_mismatched_digest_fail_both_procs() {
     let local_digest =
         monsterxt::protocol::digest_cmd(&e.run, e.seq, &MODULE, &RAM, &outcomes).unwrap();
     let mut bad_frame = wire::encode_frame(&LocalReply::completion(ApplyCompletion {
-        cid: e.cid.clone(),
+        cid: e.cid,
         tick_count: e.tick_count,
         receipt: Receipt {
             seq: e.seq,

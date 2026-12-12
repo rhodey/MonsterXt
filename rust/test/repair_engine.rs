@@ -320,7 +320,7 @@ fn next_applied_command_invalidates_pending_report_retry() {
 fn repair_input_validate_rejects_malformed_reply_shape() {
     let bad = RepairInput::RepairRamPinResult {
         reply: Value::Map(vec![
-            ("cid".into(), "0123456789abcdef0123456789abcdef".into()),
+            ("cid".into(), 1u64.into()),
             ("type".into(), "bogus".into()),
         ]),
     };

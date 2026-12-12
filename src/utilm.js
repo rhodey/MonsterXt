@@ -67,7 +67,7 @@ const monsterSchemas = {
     cmdSeq: schemas.nonnegativeSeq,
     results: z.array(outcomeSchema)
   }),
-  forwarded: z.looseObject({ cid: schemas.rpcCid, term: schemas.term, items: z.array(schemas.bytes).min(1) }),
+  forwarded: z.looseObject({ cid: schemas.cid, term: schemas.term, items: z.array(schemas.bytes).min(1) }),
   outcomeRequest: z.looseObject({ cmdSeq: schemas.nonnegativeSeq }),
   outcomeReport: z.looseObject({ cmdSeq: schemas.nonnegativeSeq, digest: schemas.digest })
 }

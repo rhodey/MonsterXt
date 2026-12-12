@@ -237,6 +237,8 @@ impl Gate {
             queue: VecDeque::new(),
             current: None,
             clients: BTreeMap::new(),
+            next_cid: 1,
+            next_client_id: 1,
             tick_count: 0,
             timems: 0,
             tick_queued: false,
@@ -504,10 +506,34 @@ struct EventWait {
     reply: Reply<GateEvent>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Component {
+    ProcA,
+    ProcB,
+    Apply,
+}
+impl Component {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "procA" => Some(Self::ProcA),
+            "procB" => Some(Self::ProcB),
+            "apply" => Some(Self::Apply),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProcA => "procA",
+            Self::ProcB => "procB",
+            Self::Apply => "apply",
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Installation {
-    cid: String,
+    cid: u64,
     run: String,
     seq: i64,
     db1_hash: wire::Digest,
@@ -535,10 +561,12 @@ pub struct GateRunner {
     hello_settings: BTreeMap<String, (u64, Option<RepairSettings>)>,
     phase_wait: BTreeSet<String>,
     installation: Option<Installation>,
-    requests: BTreeMap<(String, String), Pending>,
+    requests: BTreeMap<(Component, u64), Pending>,
     queue: VecDeque<Input>,
     current: Option<Flight>,
-    clients: BTreeMap<String, Client>,
+    clients: BTreeMap<u64, Client>,
+    next_cid: u64,
+    next_client_id: u64,
     tick_count: i64,
     timems: u64,
     tick_queued: bool,
@@ -746,9 +774,9 @@ impl GateRunner {
                 }
                 self.draining = true;
                 self.drain_waiters.push(reply);
-                let client_id = random_id()?;
+                let client_id = self.next_client_id();
                 self.clients.insert(
-                    client_id.clone(),
+                    client_id,
                     Client {
                         items: 0,
                         reply: None,
@@ -776,14 +804,14 @@ impl GateRunner {
                     )));
                     return Ok(());
                 }
-                let client_id = random_id()?;
+                let client_id = self.next_client_id();
                 if self.clients.contains_key(&client_id) {
                     let _ =
                         reply.send(Err(Error::new(Code::MonsterIllegal, "duplicate client id")));
                     return Ok(());
                 }
                 self.clients.insert(
-                    client_id.clone(),
+                    client_id,
                     Client {
                         items: items.len(),
                         reply: Some(reply),
@@ -872,11 +900,21 @@ impl GateRunner {
         self.queue.push_back(input);
         Ok(())
     }
-    fn request(&mut self, to: &str, cid: String, purpose: Purpose, frame: Bytes) -> Result<()> {
+    fn next_local_cid(&mut self) -> u64 {
+        let cid = self.next_cid;
+        self.next_cid = if cid == u64::MAX { 1 } else { cid + 2 };
+        cid
+    }
+    fn next_client_id(&mut self) -> u64 {
+        let id = self.next_client_id;
+        self.next_client_id = if id == u64::MAX { 1 } else { id + 1 };
+        id
+    }
+    fn request(&mut self, to: Component, cid: u64, purpose: Purpose, frame: Bytes) -> Result<()> {
         if self.stopped() && !matches!(purpose, Purpose::Close) {
             return Err(self.error());
         }
-        let key = (to.to_owned(), cid);
+        let key = (to, cid);
         if self.requests.contains_key(&key) {
             return Err(Error::new(
                 Code::MonsterIllegal,
@@ -891,33 +929,42 @@ impl GateRunner {
             self.options.local_timeout
         };
         self.requests.insert(
-            key.clone(),
+            key,
             Pending {
                 purpose,
                 deadline: Instant::now() + timeout,
             },
         );
-        if let Err(error) = guarded(|| (self.local_send)(to, frame)) {
+        if let Err(error) = guarded(|| (self.local_send)(to.as_str(), frame)) {
             self.requests.remove(&key);
             return Err(error.with_code(Code::SendError).context("localSend "));
         }
         Ok(())
     }
     fn hello(&mut self, to: &str) -> Result<()> {
-        let cid = random_id()?;
+        let component = Component::from_name(to)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
+        let cid = self.next_local_cid();
         let frame = wire::encode_frame(&StartupRequest::Hello {
-            cid: cid.clone(),
+            cid,
             seed: self.seed,
         })?;
-        self.request(to, cid, Purpose::Hello, frame)
+        self.request(component, cid, Purpose::Hello, frame)
     }
     fn startup(&mut self, stage: Stage, targets: &[&str]) -> Result<()> {
         self.stage = stage;
         self.phase_wait = targets.iter().map(|s| (*s).to_owned()).collect();
         for to in targets {
-            let cid = random_id()?;
-            let message = StartupRequest::Open { cid: cid.clone() };
-            self.request(to, cid, Purpose::Startup, wire::encode_frame(&message)?)?;
+            let component = Component::from_name(to)
+                .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
+            let cid = self.next_local_cid();
+            let message = StartupRequest::Open { cid };
+            self.request(
+                component,
+                cid,
+                Purpose::Startup,
+                wire::encode_frame(&message)?,
+            )?;
         }
         Ok(())
     }
@@ -967,9 +1014,11 @@ impl GateRunner {
         }
         let owners: Vec<_> = self.hello_done.iter().cloned().collect();
         for to in owners {
-            let cid = random_id()?;
-            let frame = wire::encode_frame(&StartupRequest::Close { cid: cid.clone() })?;
-            if let Err(error) = self.request(&to, cid, Purpose::Close, frame) {
+            let component = Component::from_name(&to)
+                .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
+            let cid = self.next_local_cid();
+            let frame = wire::encode_frame(&StartupRequest::Close { cid })?;
+            if let Err(error) = self.request(component, cid, Purpose::Close, frame) {
                 self.close_error.get_or_insert(error);
             }
         }
@@ -1019,7 +1068,7 @@ impl GateRunner {
             .clients
             .iter()
             .filter(|(_, client)| client.deadline.is_some_and(|deadline| deadline <= now))
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| *id)
             .collect();
         for id in expired_clients {
             if let Some(client) = self.clients.remove(&id)
@@ -1032,7 +1081,7 @@ impl GateRunner {
             .requests
             .iter()
             .filter(|(_, p)| p.deadline <= now)
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| *k)
             .collect();
         for key in expired {
             let Some(request) = self.requests.remove(&key) else {
@@ -1044,10 +1093,10 @@ impl GateRunner {
                 } else {
                     Code::LocalTimeout
                 },
-                format!("{} request timeout", key.0),
+                format!("{} request timeout", key.0.as_str()),
             );
             match request.purpose {
-                Purpose::Hello if !self.stopped() => self.hello(&key.0)?,
+                Purpose::Hello if !self.stopped() => self.hello(key.0.as_str())?,
                 Purpose::Close => {
                     self.close_error.get_or_insert(error);
                     self.finish_close();
@@ -1101,7 +1150,7 @@ impl GateRunner {
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
         self.timems = self.timems.max(now);
         let input = OrderedInput {
-            cid: random_id()?,
+            cid: self.next_local_cid(),
             tick_count: self.tick_count,
             timems: self.timems,
             input,
@@ -1111,10 +1160,10 @@ impl GateRunner {
             input: input.clone(),
             outputs: [None, None],
         });
-        for to in PROCS {
+        for to in [Component::ProcA, Component::ProcB] {
             self.request(
                 to,
-                input.cid.clone(),
+                input.cid,
                 Purpose::Input(input.tick_count),
                 frame.clone(),
             )?;
@@ -1151,12 +1200,12 @@ impl GateRunner {
         Ok(())
     }
     fn receive_local(&mut self, frame: Bytes, from: String) -> Result<()> {
-        if !COMPONENTS.contains(&from.as_str()) {
+        let Some(component) = Component::from_name(&from) else {
             return self.warning(Error::new(
                 Code::RpcIllegal,
                 "local reply has invalid sender",
             ));
-        }
+        };
         if (self.stage == Stage::Idle && !self.stopped())
             || (self.stopped() && self.requests.is_empty())
         {
@@ -1172,10 +1221,9 @@ impl GateRunner {
         }
         let cid = envelope
             .cid
-            .filter(|s| is_cid(s))
-            .ok_or_else(|| Error::new(Code::RpcIllegal, "local reply cid is illegal"))?
-            .to_owned();
-        let key = (from.clone(), cid.clone());
+            .filter(|cid| *cid >= 1)
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "local reply cid is illegal"))?;
+        let key = (component, cid);
         let Some(pending) = self.requests.get(&key) else {
             return Ok(());
         };
@@ -1327,7 +1375,7 @@ impl GateRunner {
     fn begin_install(&mut self, value: Value) -> Result<()> {
         let install: Installation = local::decode_value(value)?;
         let request = RepairInstall {
-            cid: install.cid.clone(),
+            cid: install.cid,
             run: install.run.clone(),
             seq: install.seq,
             digest: install.db1_hash,
@@ -1339,13 +1387,8 @@ impl GateRunner {
         }
         let frame = wire::encode_frame(&message)?;
         self.installation = Some(install);
-        for role in PROCS {
-            self.request(
-                role,
-                request.cid.clone(),
-                Purpose::InstallProc,
-                frame.clone(),
-            )?;
+        for role in [Component::ProcA, Component::ProcB] {
+            self.request(role, request.cid, Purpose::InstallProc, frame.clone())?;
         }
         Ok(())
     }
@@ -1366,10 +1409,10 @@ impl GateRunner {
         if work.owners.len() < PROCS.len() {
             return Ok(());
         }
-        let cid = work.cid.clone();
+        let cid = work.cid;
         let message = Value::Map(vec![
             ("type".into(), "repair_ram_install".into()),
-            ("cid".into(), cid.clone().into()),
+            ("cid".into(), cid.into()),
             ("run".into(), work.run.clone().into()),
             ("seq".into(), work.seq.into()),
             (
@@ -1378,7 +1421,7 @@ impl GateRunner {
             ),
         ]);
         self.request(
-            "apply",
+            Component::Apply,
             cid,
             Purpose::InstallRam,
             wire::encode_frame(&message)?,
@@ -1483,9 +1526,9 @@ impl GateRunner {
             if kind.starts_with("repair_") {
                 let request: RepairApplyRequest = local::decode_value(envelope.message)?;
                 request.validate()?;
-                let cid = request.cid().to_owned();
+                let cid = request.cid();
                 return self.request(
-                    "apply",
+                    Component::Apply,
                     cid,
                     Purpose::RepairApply(request),
                     wire::frame_payload(&payload, &hash)?,
@@ -1497,8 +1540,8 @@ impl GateRunner {
             let request: Execute = local::decode_value(envelope.message)?;
             request.validate()?;
             self.request(
-                "apply",
-                request.cid.clone(),
+                Component::Apply,
+                request.cid,
                 Purpose::Apply(request),
                 wire::frame_payload(&payload, &hash)?,
             )
@@ -1579,10 +1622,9 @@ impl GateRunner {
 
     fn client_result(&mut self, value: Value) -> Result<()> {
         let client_id = local::field(&value, "clientId")
-            .and_then(Value::as_str)
-            .filter(|s| is_cid(s))
-            .ok_or_else(|| Error::new(Code::RpcIllegal, "client ack_err clientId is illegal"))?
-            .to_owned();
+            .and_then(Value::as_u64)
+            .filter(|id| *id >= 1)
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "client ack_err clientId is illegal"))?;
         let Some(client) = self.clients.get(&client_id) else {
             return Ok(());
         };
@@ -1720,11 +1762,6 @@ fn settle<T: Clone>(waiters: &mut Vec<Reply<T>>, result: Result<T>) {
 }
 fn leader_ready(status: &Status) -> bool {
     status.state == State::Leader || (status.state == State::Follower && status.leader.is_some())
-}
-pub(crate) fn random_id() -> Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|e| Error::new(Code::FsError, e.to_string()))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl Drop for GateRunner {

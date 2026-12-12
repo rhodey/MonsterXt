@@ -130,7 +130,7 @@ class RepairTarget {
     const attempt = this.active
     if (attempt.offset === attempt.ramSize) {
       if (attempt.ramSize > 0) { this.install(); return }
-      const cid = this.engine.random.cid()
+      const cid = this.engine.nextLocalCid()
       attempt.stage = { cid, start: 0, count: 0 }
       this.engine.output('apply', { type: 'repair_ram_stage', cid,
         run: attempt.run, seq: attempt.seq, checkpointDigest: attempt.checkpointDigest, size: 0, offset: 0, data: Buffer.alloc(0) })
@@ -142,7 +142,7 @@ class RepairTarget {
       if (reply.seq !== attempt.seq || reply.start !== start || !Buffer.isBuffer(reply.data) || reply.data.length !== count) {
         throw new Err.ErrorWithCode('RAM repair group is illegal', Err.RPC_ILLEGAL)
       }
-      const cid = this.engine.random.cid()
+      const cid = this.engine.nextLocalCid()
       attempt.stage = { cid, start, count }
       this.engine.output('apply', { type: 'repair_ram_stage', cid,
         run: attempt.run, seq: attempt.seq, checkpointDigest: attempt.checkpointDigest, size: attempt.ramSize, offset: start, data: reply.data })
@@ -168,7 +168,7 @@ class RepairTarget {
   install() {
     const attempt = this.active
     attempt.phase = PHASE_INSTALL
-    attempt.cid = this.engine.random.cid()
+    attempt.cid = this.engine.nextLocalCid()
     this.engine.output('gate', {
       type: 'repair_install', cid: attempt.cid, run: attempt.run, seq: attempt.seq,
       db1Hash: attempt.db1Hash,

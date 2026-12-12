@@ -128,7 +128,7 @@ class RepairEngine extends MonsterEngine {
         return true
       }
       this.captureDb1 = { run: this.run, seq }
-      const cid = this.random.cid()
+      const cid = this.nextLocalCid()
       this.ramPin = { cid, seq }
       this.output('apply', { type: 'repair_ram_pin', cid, run: this.run, seq, tickCount: this.tickCount })
     } else if (this.leader !== null) {
@@ -306,7 +306,7 @@ class RepairEngine extends MonsterEngine {
       this.proc._repair1.release(this.run, repair.seq)
       this.output('apply', {
         type: 'repair_ram_release',
-        cid: this.random.cid(),
+        cid: this.nextLocalCid(),
         run: this.run,
         seq: repair.seq,
         tickCount: this.tickCount
@@ -413,7 +413,7 @@ class RepairEngine extends MonsterEngine {
           } else {
             if (msg.count > this.repairOptions.repairPages * 4096)
               throw failure('RAM repair group is too large', Err.RPC_ILLEGAL)
-            const cid = this.random.cid()
+            const cid = this.nextLocalCid()
             this.ramReads.set(cid, { from, cid: msg.cid, seq: msg.seq, start: msg.start, count: msg.count })
             this.output('apply', {
               type: 'repair_ram_read',
@@ -433,7 +433,7 @@ class RepairEngine extends MonsterEngine {
       if (![Err.RPC_ILLEGAL, Err.NOT_LEADER, Err.REPAIR_BUSY, Err.REPAIR_FAILED].includes(err.code)) {
         throw err
       }
-      if (util.isRpcCid(msg.cid)) this.rpcError(from, msg.cid, err)
+      if (util.isCid(msg.cid)) this.rpcError(from, msg.cid, err)
       this.warn(err)
     }
     return true
