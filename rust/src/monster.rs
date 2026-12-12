@@ -225,25 +225,28 @@ impl Engine {
         else {
             return Err(Error::new(Code::MonsterCorrupt, "decision is not SYNC"));
         };
-        let command = self
-            .pending_command
-            .as_ref()
-            .filter(|c| c.seq == cmd_seq)
-            .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
-        let repair = if !quorum {
-            REPAIR_NO_QUORUM
-        } else if digest == command.digest {
-            REPAIR_NONE
-        } else {
-            REPAIR_OUTSIDE
+        let (pending_seq, repair) = {
+            let command = self
+                .pending_command
+                .as_ref()
+                .filter(|c| c.seq == cmd_seq)
+                .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
+            let repair = if !quorum {
+                REPAIR_NO_QUORUM
+            } else if digest == command.digest {
+                REPAIR_NONE
+            } else {
+                REPAIR_OUTSIDE
+            };
+            (command.seq, repair)
         };
+        self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL,applied_seq=?,applied_entry_hash=?,repair_state=? WHERE id=1 AND pending_cmd_seq=?",params![seq,hash.as_slice(),repair,pending_seq],"write CMD decision")?;
+        let command = self.pending_command.take().unwrap();
         let values = if repair == REPAIR_NONE {
-            command.values.clone()
+            command.values
         } else {
             None
         };
-        self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL,applied_seq=?,applied_entry_hash=?,repair_state=? WHERE id=1 AND pending_cmd_seq=?",params![seq,hash.as_slice(),repair,command.seq],"write CMD decision")?;
-        self.pending_command = None;
         self.applied_seq = seq;
         self.repair_state = repair;
         self.reports.clear();
@@ -278,18 +281,18 @@ impl Engine {
         }
     }
     fn announce_outcome(&mut self, ctx: &mut Context<'_>) {
-        let Some(command) = self.pending_command.clone() else {
+        let Some((seq, digest)) = self.pending_command.as_ref().map(|c| (c.seq, c.digest)) else {
             return;
         };
         if self.state == State::Leader {
-            self.remember_report(ctx, self.id.clone(), command.digest);
+            self.remember_report(ctx, self.id.clone(), digest);
         } else if let Some(leader) = &self.leader {
             self.send(
                 ctx,
                 leader.clone(),
                 Rpc::MonsterOutcome {
-                    cmd_seq: command.seq,
-                    digest: command.digest,
+                    cmd_seq: seq,
+                    digest,
                 },
             );
         }
@@ -395,7 +398,7 @@ impl Engine {
         };
         let mut command = self.leader_command.take().unwrap();
         if let Some(request) = &mut command.request {
-            self.reply(ctx, request, None, cmd_seq, command.outcomes.clone());
+            self.reply(ctx, request, None, cmd_seq, command.outcomes.take());
         }
         self.leader_command = Some(command);
         if let Some(command) = self.next_command() {
