@@ -4,18 +4,12 @@ This guide captures the complete workflow for compositing **X-Plane 12** and the
 
 ---
 
-## 1. Sync & Start the Demo on `mac2`
+## 1. Build, Sync & Start the Demo on `mac2`
 
-From `mac1` (in the `monsterxt` repo root), push freshly built binaries (`step.wasm`, `xt-node`, `ft-node`, `demo`, `super-node`, `flight-bridge`) and clear old `log.txt`:
-
-```bash
-./demo/sync-mac2.sh
-```
-
-With **X-Plane 12** open on `mac2`, launch the demo (teeing output to `log.txt`):
+From `mac1` (in the `monsterxt` repo root), with **X-Plane 12** open on `mac2`, build all demo binaries (`step.wasm`, `xt-node`, `ft-node`, `demo`, `super-node`, `flight-bridge`), clear old `log.txt` / `error.txt`, sync to `mac2`, and start the demo under `caffeinate -dimsu` (defaults to `--chaos`, teeing output to `log.txt` and logging anomalies to `error.txt`):
 
 ```bash
-ssh mac2 'cd ~/dev/nitro/monsterxt && ./demo/super/zig-out/bin/demo --chaos 2>&1 | tee log.txt'
+./demo/run-mac2.sh
 ```
 
 What happens automatically on boot:

@@ -50,7 +50,7 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 ```text
 demo/
   SUMMARY.md              # This document
-  sync-mac2.sh            # Syncs step.wasm + Rust & Zig binaries to mac2
+  run-mac2.sh             # Builds, syncs, and runs the demo on mac2 under caffeinate
   wasi/                   # WASI SDK fetch script (toolchain gitignored)
   autopilot/              # Pure C11 WASM autopilot (step.c -> target/step.wasm)
   cluster/                # Rust consensus engines (xt-node, ft-node) + autopilot.rs ABI/tests
@@ -114,10 +114,8 @@ All faults are triggered by `demo` over UDP (`corrupt_imu` / `corrupt_imu_crc` v
 # Optional: cross-compile super-node for Raspberry Pi Zero 2 W (ARM64 Linux)
 (cd demo/super && zig build -Dtarget=aarch64-linux-gnu -Doptimize=ReleaseSafe)
 
-# 4. Sync binaries to mac2 (where X-Plane 12 runs)
-./demo/sync-mac2.sh
-
-# 5. Fly live F-14 airshow + 9-fault chaos on mac2
+# 4. Build, sync, and launch live F-14 airshow + chaos on mac2 (under caffeinate)
+./demo/run-mac2.sh
 ssh mac2 "cd ~/dev/nitro/monsterxt && ./demo/super/zig-out/bin/demo --chaos"
 
 # Headless cluster smoke test (no X-Plane needed)

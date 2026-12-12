@@ -200,6 +200,7 @@ pub fn main(init: std.process.Init) !void {
 
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [3]posix.pollfd = undefined;
+    var last_loop_ms: u64 = sys.nowMs();
 
     while (!sys.stop_requested.load(.acquire)) {
         pollfds[0] = .{ .fd = xt_udp, .events = posix.POLL.IN, .revents = 0 };
@@ -207,6 +208,16 @@ pub fn main(init: std.process.Init) !void {
         pollfds[2] = .{ .fd = xp.fd, .events = posix.POLL.IN, .revents = 0 };
         _ = posix.poll(&pollfds, 10) catch 0;
         const t = sys.nowMs();
+        const loop_gap_ms = t -| last_loop_ms;
+        last_loop_ms = t;
+        if (loop_gap_ms >= 300) {
+            sendJson(
+                xt_udp,
+                cfg.director_addr,
+                "{{\"type\":\"bridge_stall\",\"stall_ms\":{d}}}",
+                .{loop_gap_ms},
+            );
+        }
 
         if (corrupt_node_len > 0 and t >= corrupt_until_ms) {
             corrupt_node_len = 0;

@@ -311,8 +311,8 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
         }
     };
 
-    let json = serde_json::to_string(&reply)
-        .map_err(|e| Error::new(Code::ApplyError, e.to_string()))?;
+    let json =
+        serde_json::to_string(&reply).map_err(|e| Error::new(Code::ApplyError, e.to_string()))?;
     Ok(Value::from(json))
 }
 
@@ -499,12 +499,17 @@ async fn setup_attempt(
     data_dir: PathBuf,
     cluster: ClusterMode,
     active_ipc_dir: Rc<RefCell<Option<PathBuf>>>,
+    sink: EventSink,
+    last_stop_at: Rc<Cell<Option<std::time::Instant>>>,
 ) -> Result<Setup> {
+    let setup_t0 = std::time::Instant::now();
     if let Some(prev) = active_ipc_dir.borrow_mut().take() {
         let _ = std::fs::remove_dir_all(&prev);
     }
     let prefix = format!("mft-demo-{id}-");
-    let directory = tempfile::Builder::new().prefix(&prefix).tempdir_in("/tmp")?;
+    let directory = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir_in("/tmp")?;
     *active_ipc_dir.borrow_mut() = Some(directory.path().to_path_buf());
 
     let mut entropy = [0u8; 8];
@@ -560,7 +565,12 @@ async fn setup_attempt(
             let mut child = ChildSpec::new(&self_exe)
                 .args(child_args)
                 .fd_mapping(lifetime.child_reader()?, 3);
-            for (index, fd) in child_descriptors.remove(role).unwrap().into_iter().enumerate() {
+            for (index, fd) in child_descriptors
+                .remove(role)
+                .unwrap()
+                .into_iter()
+                .enumerate()
+            {
                 child = child.fd_mapping(fd, 4 + index as i32);
             }
             children.push(child);
@@ -703,6 +713,9 @@ async fn setup_attempt(
     drop(failed);
 
     let stop_proxy = proxy_link.clone();
+    let stop_mark = last_stop_at.clone();
+    let cleanup_id = id.clone();
+    let cleanup_sink = sink.clone();
     let setup = Setup::new(gate, children)
         .ready(move |_| async move {
             for wait in readiness {
@@ -719,6 +732,7 @@ async fn setup_attempt(
             Err(err)
         })
         .stop(move || {
+            stop_mark.set(Some(std::time::Instant::now()));
             stopping.set(true);
             if let Some(ref link) = stop_proxy {
                 link.clear_peer_handler();
@@ -732,6 +746,7 @@ async fn setup_attempt(
             Ok(())
         })
         .cleanup(move || async move {
+            let cleanup_t0 = std::time::Instant::now();
             let mut fail = None;
             for p in pumps {
                 if let Err(err) = p.await {
@@ -757,14 +772,38 @@ async fn setup_attempt(
                 fail.get_or_insert_with(|| join_error(err));
             }
             drop(lifetime);
+            let drain_ms = cleanup_t0.elapsed().as_millis();
+            let ns_t0 = std::time::Instant::now();
             if let Err(err) = cleanup_namespace(&namespace) {
                 fail.get_or_insert_with(|| Error::from(err));
                 let _ = directory.keep();
             } else if let Err(err) = directory.close() {
                 fail.get_or_insert_with(|| Error::from(err));
             }
+            let ns_ms = ns_t0.elapsed().as_millis();
+            let total_ms = cleanup_t0.elapsed().as_millis();
+            if total_ms >= 500 || ns_ms >= 250 {
+                let detail = format!("cleanup={total_ms}ms (drain={drain_ms}ms ns={ns_ms}ms)");
+                eprintln!("[ft-{cleanup_id}/timing] {detail}");
+                cleanup_sink.emit(&FtToSim::Fault {
+                    from: cleanup_id,
+                    kind: "ft_slow_restart".into(),
+                    detail,
+                });
+            }
             fail.map_or(Ok(()), Err)
         });
+
+    let setup_ms = setup_t0.elapsed().as_millis();
+    if setup_ms >= 500 {
+        let detail = format!("setup_attempt={setup_ms}ms");
+        eprintln!("[ft-{id}/timing] {detail}");
+        sink.emit(&FtToSim::Fault {
+            from: id,
+            kind: "ft_slow_restart".into(),
+            detail,
+        });
+    }
 
     Ok(setup)
 }
@@ -908,11 +947,14 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
     let active_ipc_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
     let active_gate: Rc<RefCell<Option<Gate>>> = Rc::new(RefCell::new(None));
+    let last_stop_at: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
 
     let factory_id = id.clone();
     let factory_dir = data_dir.clone();
     let factory_cluster = cluster_mode.clone();
     let factory_ipc = active_ipc_dir.clone();
+    let factory_sink = sink.clone();
+    let factory_stop_at = last_stop_at.clone();
 
     let (supervisor, mut driver) = Supervisor::new(
         move || {
@@ -921,6 +963,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 factory_dir.clone(),
                 factory_cluster.clone(),
                 factory_ipc.clone(),
+                factory_sink.clone(),
+                factory_stop_at.clone(),
             )
         },
         SupervisorOptions {
@@ -945,7 +989,20 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let open_sink = sink.clone();
     let open_ipc = active_ipc_dir.clone();
     let open_super = super_link_opt.clone();
+    let open_stop_at = last_stop_at.clone();
     supervisor.on_open(move |gate| {
+        if let Some(stopped_at) = open_stop_at.take() {
+            let restart_ms = stopped_at.elapsed().as_millis();
+            if restart_ms >= 1000 {
+                let detail = format!("stop_to_open={restart_ms}ms");
+                eprintln!("[ft-{open_id}/timing] {detail}");
+                open_sink.emit(&FtToSim::Fault {
+                    from: open_id.clone(),
+                    kind: "ft_slow_restart".into(),
+                    detail,
+                });
+            }
+        }
         *open_gate_slot.borrow_mut() = Some(gate.clone());
         if let (Some(link), Some(dir)) = (&open_super, open_ipc.borrow().as_ref()) {
             link.publish_worker_pids(&read_worker_pids(dir));
@@ -1011,7 +1068,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 };
                 for cmd in reply.cmds {
                     if let Ok(bytes) = serde_json::to_vec(&cmd) {
-                        submit_ft_command(gate.clone(), Bytes::from(bytes), p_sink.clone(), p_id.clone());
+                        submit_ft_command(
+                            gate.clone(),
+                            Bytes::from(bytes),
+                            p_sink.clone(),
+                            p_id.clone(),
+                        );
                     }
                 }
             }

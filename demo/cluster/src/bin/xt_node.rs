@@ -337,8 +337,8 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
     let local_send: SendFrame = Box::new(move |_, frame| sender.send(frame).map_err(send_error));
 
     let wasm = std::fs::read(&args.wasm_path)?;
-    let program = Program::compile(&wasm)
-        .map_err(|e| Error::new(Code::ApplyError, e.to_string()))?;
+    let program =
+        Program::compile(&wasm).map_err(|e| Error::new(Code::ApplyError, e.to_string()))?;
     let module_hash = program.module_hash();
     let guest = FaultableGuest {
         inner: WasmGuest::new(program),
@@ -415,12 +415,17 @@ async fn setup_attempt(
     wasm_path: PathBuf,
     cluster: ClusterMode,
     active_ipc_dir: Rc<RefCell<Option<PathBuf>>>,
+    sink: EventSink,
+    last_stop_at: Rc<Cell<Option<Instant>>>,
 ) -> Result<Setup> {
+    let setup_t0 = Instant::now();
     if let Some(prev) = active_ipc_dir.borrow_mut().take() {
         let _ = std::fs::remove_dir_all(&prev);
     }
     let prefix = format!("mxt-demo-{id}-");
-    let directory = tempfile::Builder::new().prefix(&prefix).tempdir_in("/tmp")?;
+    let directory = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir_in("/tmp")?;
     *active_ipc_dir.borrow_mut() = Some(directory.path().to_path_buf());
 
     let mut entropy = [0u8; 8];
@@ -476,7 +481,12 @@ async fn setup_attempt(
             let mut child = ChildSpec::new(&self_exe)
                 .args(child_args)
                 .fd_mapping(lifetime.child_reader()?, 3);
-            for (index, fd) in child_descriptors.remove(role).unwrap().into_iter().enumerate() {
+            for (index, fd) in child_descriptors
+                .remove(role)
+                .unwrap()
+                .into_iter()
+                .enumerate()
+            {
                 child = child.fd_mapping(fd, 4 + index as i32);
             }
             children.push(child);
@@ -631,6 +641,9 @@ async fn setup_attempt(
     drop(failed);
 
     let stop_proxy = proxy_link.clone();
+    let stop_mark = last_stop_at.clone();
+    let cleanup_id = id.clone();
+    let cleanup_sink = sink.clone();
     let setup = Setup::new(gate, children)
         .ready(move |_| async move {
             for wait in readiness {
@@ -647,6 +660,7 @@ async fn setup_attempt(
             Err(err)
         })
         .stop(move || {
+            stop_mark.set(Some(Instant::now()));
             stopping.set(true);
             if let Some(ref link) = stop_proxy {
                 link.clear_peer_handler();
@@ -660,6 +674,7 @@ async fn setup_attempt(
             Ok(())
         })
         .cleanup(move || async move {
+            let cleanup_t0 = Instant::now();
             let mut fail = None;
             for p in pumps {
                 if let Err(err) = p.await {
@@ -685,14 +700,38 @@ async fn setup_attempt(
                 fail.get_or_insert_with(|| join_error(err));
             }
             drop(lifetime);
+            let drain_ms = cleanup_t0.elapsed().as_millis();
+            let ns_t0 = Instant::now();
             if let Err(err) = cleanup_namespace(&namespace) {
                 fail.get_or_insert_with(|| Error::from(err));
                 let _ = directory.keep();
             } else if let Err(err) = directory.close() {
                 fail.get_or_insert_with(|| Error::from(err));
             }
+            let ns_ms = ns_t0.elapsed().as_millis();
+            let total_ms = cleanup_t0.elapsed().as_millis();
+            if total_ms >= 500 || ns_ms >= 250 {
+                let detail = format!("cleanup={total_ms}ms (drain={drain_ms}ms ns={ns_ms}ms)");
+                eprintln!("[{cleanup_id}/timing] {detail}");
+                cleanup_sink.emit(&NodeToSim::Fault {
+                    from: cleanup_id,
+                    kind: "slow_restart".into(),
+                    detail,
+                });
+            }
             fail.map_or(Ok(()), Err)
         });
+
+    let setup_ms = setup_t0.elapsed().as_millis();
+    if setup_ms >= 500 {
+        let detail = format!("setup_attempt={setup_ms}ms");
+        eprintln!("[{id}/timing] {detail}");
+        sink.emit(&NodeToSim::Fault {
+            from: id,
+            kind: "slow_restart".into(),
+            detail,
+        });
+    }
 
     Ok(setup)
 }
@@ -798,11 +837,14 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let active_ipc_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
     let active_gate: Rc<RefCell<Option<Gate>>> = Rc::new(RefCell::new(None));
     let last_append_meta: Rc<Cell<(i64, u64, u32)>> = Rc::new(Cell::new((-1, 0, 0)));
+    let last_stop_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
     let factory_id = id.clone();
     let factory_wasm = wasm_path.clone();
     let factory_cluster = cluster_mode.clone();
     let factory_ipc = active_ipc_dir.clone();
+    let factory_sink = sink.clone();
+    let factory_stop_at = last_stop_at.clone();
 
     let (supervisor, mut driver) = Supervisor::new(
         move || {
@@ -811,6 +853,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 factory_wasm.clone(),
                 factory_cluster.clone(),
                 factory_ipc.clone(),
+                factory_sink.clone(),
+                factory_stop_at.clone(),
             )
         },
         SupervisorOptions::default(),
@@ -833,7 +877,20 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let open_ipc = active_ipc_dir.clone();
     let open_super = super_link_opt.clone();
     let open_tick_meta = last_append_meta.clone();
+    let open_stop_at = last_stop_at.clone();
     supervisor.on_open(move |gate| {
+        if let Some(stopped_at) = open_stop_at.take() {
+            let restart_ms = stopped_at.elapsed().as_millis();
+            if restart_ms >= 1000 {
+                let detail = format!("stop_to_open={restart_ms}ms");
+                eprintln!("[{open_id}/timing] {detail}");
+                open_sink.emit(&NodeToSim::Fault {
+                    from: open_id.clone(),
+                    kind: "slow_restart".into(),
+                    detail,
+                });
+            }
+        }
         *open_gate_slot.borrow_mut() = Some(gate.clone());
 
         if let (Some(link), Some(dir)) = (&open_super, open_ipc.borrow().as_ref()) {
@@ -941,11 +998,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     continue;
                 };
                 match msg {
-                    SimToNode::Imu {
-                        tick,
-                        dt_s,
-                        sample,
-                    } => {
+                    SimToNode::Imu { tick, dt_s, sample } => {
                         if let Some(gate) = rx_gate.borrow().as_ref() {
                             let wire = encode_imu_sample(tick, dt_s, &sample);
                             let _ = gate.sample(Bytes::copy_from_slice(&wire));
@@ -1048,7 +1101,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
         let mut last_stepped_tick: u64 = 0;
         let mut fresh_imu: BTreeMap<
             String,
-            (Instant, u64, f32, monsterxt_demo_cluster::autopilot::ImuSample),
+            (
+                Instant,
+                u64,
+                f32,
+                monsterxt_demo_cluster::autopilot::ImuSample,
+            ),
         > = BTreeMap::new();
 
         loop {
@@ -1126,7 +1184,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 if mseq <= last_append_seq {
                     continue;
                 }
-                let copies: Vec<[u8; COMMAND_INPUT_SIZE]> = per_node.into_values().take(3).collect();
+                let copies: Vec<[u8; COMMAND_INPUT_SIZE]> =
+                    per_node.into_values().take(3).collect();
                 if copies.is_empty() {
                     continue;
                 }
@@ -1148,11 +1207,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
             }
             last_stepped_tick = newest_tick;
 
-            let samples: Vec<_> = fresh_imu
-                .values()
-                .take(3)
-                .map(|(_, _, _, s)| *s)
-                .collect();
+            let samples: Vec<_> = fresh_imu.values().take(3).map(|(_, _, _, s)| *s).collect();
             let sample_count = samples.len() as u32;
             let input = encode_sensor_input(dt_s, &samples);
 

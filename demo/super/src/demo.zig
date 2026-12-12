@@ -302,6 +302,31 @@ fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
 }
 
 var hud_logs: hud_mod.LogRing = .{};
+var error_log_fd: ?sys.fd_t = null;
+
+fn openErrorLog() ?sys.fd_t {
+    return posix.openat(posix.AT.FDCWD, "error.txt", .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644) catch |err| {
+        std.debug.print("[demo] warning: could not open error.txt: {any}\n", .{err});
+        return null;
+    };
+}
+
+fn logError(comptime fmt: []const u8, args: anytype) void {
+    const fd = error_log_fd orelse return;
+    var date_buf: [10]u8 = undefined;
+    var ts_buf: [11]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "{s} {s} " ++ fmt ++ "\n", .{
+        sys.formatUtcDate(&date_buf),
+        sys.formatUtcTime(&ts_buf),
+    } ++ args) catch return;
+    _ = sys.fdWrite(fd, line);
+}
 
 fn setFollowerMask(mask: *[3]bool, list: []const []const u8) void {
     mask.* = .{ false, false, false };
@@ -781,6 +806,12 @@ pub fn main(init: std.process.Init) !void {
     defer sys.closeFd(ft_udp);
     const bridge_ctrl_addr = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_CTRL_PORT };
 
+    error_log_fd = openErrorLog();
+    defer if (error_log_fd) |efd| {
+        sys.closeFd(efd);
+        error_log_fd = null;
+    };
+
     // Remove stale SQLite/IPC temp dirs from earlier runs before spawning nodes,
     // and clean up our own temp dirs after stopping all children on exit.
     cleanupDemoTmpDirs(io);
@@ -946,6 +977,10 @@ pub fn main(init: std.process.Init) !void {
     var bridge_ready_sent = false;
     var last_ready_send_ms: u64 = 0;
     var next_bridge_spawn_ms: u64 = 0;
+    var last_loop_ms: u64 = sys.nowMs();
+    var blackout_alerted = false;
+    var blackout_since_ms: u64 = 0;
+    var last_low_alt_alert_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [3]posix.pollfd = undefined;
@@ -964,6 +999,15 @@ pub fn main(init: std.process.Init) !void {
         }
         _ = posix.poll(pollfds[0..nfds], 10) catch 0;
         const t = sys.nowMs();
+        const loop_gap_ms = t -| last_loop_ms;
+        last_loop_ms = t;
+        if (ever_unpaused and loop_gap_ms >= 300) {
+            logError("HOST_STALL demo loop stalled {d}ms (alt={d:.0}ft ias={d:.0}kt)", .{
+                loop_gap_ms,
+                sim.alt_ft,
+                sim.ias_kt,
+            });
+        }
         hud.tick();
 
         // 0. Supervise flight-bridge: if it ever exits unexpectedly, respawn immediately in --resume mode
@@ -973,6 +1017,7 @@ pub fn main(init: std.process.Init) !void {
             if (bpid > 0 and sys.reapNonBlock(bpid)) {
                 spawned.items[bslot] = 0;
                 next_bridge_spawn_ms = t +| 250;
+                logError("BRIDGE_EXIT flight-bridge exited unexpectedly (pid={d}, alt={d:.0}ft)", .{ bpid, sim.alt_ft });
                 logCallout("[demo] flight-bridge exited unexpectedly (pid={d}) — respawning", .{bpid});
             }
             if (spawned.items[bslot] == 0 and t >= next_bridge_spawn_ms) {
@@ -1115,7 +1160,14 @@ pub fn main(init: std.process.Init) !void {
                 ft_missions = m.missions;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
             } else if (std.mem.eql(u8, m.type, "fault")) {
-                logLine("[FT-GCS] FAULT ft-{s} kind={s}: {s}", .{ from, m.kind orelse "?", m.detail orelse "" });
+                const kind_s = m.kind orelse "?";
+                const detail_s = m.detail orelse "";
+                logLine("[FT-GCS] FAULT ft-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                if (std.mem.eql(u8, kind_s, "ft_slow_restart") or
+                    std.mem.indexOf(u8, detail_s, "startup timeout") != null)
+                {
+                    logError("FT_SLOW ft-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                }
             }
         }
 
@@ -1135,6 +1187,8 @@ pub fn main(init: std.process.Init) !void {
                 // actuator_voted fields (from flight-bridge 2-of-3 voter)
                 voters: u8 = 0,
                 applied: bool = false,
+                // bridge_stall field (from flight-bridge loop stall monitor)
+                stall_ms: u64 = 0,
                 // Xt message fields
                 from: ?[]const u8 = null,
                 state: ?[]const u8 = null,
@@ -1171,9 +1225,28 @@ pub fn main(init: std.process.Init) !void {
                 if (sim.paused) show_idle_since_ms = null;
                 continue;
             }
+            if (std.mem.eql(u8, m.type, "bridge_stall")) {
+                if (ever_unpaused and m.stall_ms >= 300) {
+                    logError("BRIDGE_STALL flight-bridge loop stalled {d}ms (alt={d:.0}ft ias={d:.0}kt)", .{
+                        m.stall_ms,
+                        sim.alt_ft,
+                        sim.ias_kt,
+                    });
+                }
+                continue;
+            }
             if (std.mem.eql(u8, m.type, "actuator_voted")) {
                 actuator_voters = m.voters;
                 if (m.applied) {
+                    if (blackout_alerted) {
+                        logError("XT_RECOVERED control resumed after {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1})", .{
+                            t -| blackout_since_ms,
+                            sim.alt_ft,
+                            sim.ias_kt,
+                            sim.pitch_deg,
+                        });
+                        blackout_alerted = false;
+                    }
                     controls_applied += 1;
                     last_control_ms = t;
                     stale_logged = false;
@@ -1229,6 +1302,13 @@ pub fn main(init: std.process.Init) !void {
                     if (cfg.no_xplane) {
                         if (vote.voters >= 2) actuator_voters = vote.voters;
                         if (vote.apply_now) {
+                            if (blackout_alerted) {
+                                logError("XT_RECOVERED control resumed after {d}ms (alt={d:.0}ft)", .{
+                                    t -| blackout_since_ms,
+                                    sim.alt_ft,
+                                });
+                                blackout_alerted = false;
+                            }
                             controls_applied += 1;
                             last_control_ms = t;
                             stale_logged = false;
@@ -1296,6 +1376,11 @@ pub fn main(init: std.process.Init) !void {
                     last_imu_crc_log_ms = t;
                 }
                 logLine("[XT-FC] FAULT xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                if (std.mem.eql(u8, kind_s, "slow_restart") or
+                    std.mem.indexOf(u8, detail_s, "startup timeout") != null)
+                {
+                    logError("XT_SLOW xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                }
                 if (cfg.use_gcs and rf_up and !ft_leader.isEmpty()) {
                     sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
                 }
@@ -1335,6 +1420,31 @@ pub fn main(init: std.process.Init) !void {
             stale_logged = true;
             xt_leader.clear();
             logLine("[XT-FC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects", .{});
+        }
+        if (!sim.paused) {
+            if (last_control_ms) |at| {
+                const gap_ms = t -| at;
+                if (gap_ms >= 2500 and !blackout_alerted) {
+                    blackout_alerted = true;
+                    blackout_since_ms = at;
+                    logError("XT_BLACKOUT no fresh control for {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1})", .{
+                        gap_ms,
+                        sim.alt_ft,
+                        sim.ias_kt,
+                        sim.pitch_deg,
+                        sim.roll_deg,
+                    });
+                }
+            }
+            if (ever_unpaused and controls_applied > 0 and sim.ias_kt > 50.0 and sim.alt_ft > 0.0 and sim.alt_ft < 2500.0 and (last_low_alt_alert_ms == 0 or (t -| last_low_alt_alert_ms) >= 30_000)) {
+                last_low_alt_alert_ms = t;
+                logError("LOW_ALT alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1}", .{
+                    sim.alt_ft,
+                    sim.ias_kt,
+                    sim.pitch_deg,
+                    sim.roll_deg,
+                });
+            }
         }
 
         if (sim.paused) {

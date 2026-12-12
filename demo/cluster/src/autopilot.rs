@@ -313,13 +313,8 @@ impl AutopilotWasm {
         target_ias_kt: f32,
         param_deg: f32,
     ) -> io::Result<ControlOutput> {
-        let bytes = encode_command_input(
-            mode,
-            mission_seq,
-            target_alt_ft,
-            target_ias_kt,
-            param_deg,
-        );
+        let bytes =
+            encode_command_input(mode, mission_seq, target_alt_ft, target_ias_kt, param_deg);
         self.step_raw(&bytes)
     }
 
@@ -459,7 +454,10 @@ mod tests {
                 break;
             }
         }
-        assert!(peak_thr >= 0.99, "expected loop peak throttle 1.0, got {peak_thr}");
+        assert!(
+            peak_thr >= 0.99,
+            "expected loop peak throttle 1.0, got {peak_thr}"
+        );
         assert_eq!(last.phase, PHASE_RECOVER);
         assert!(verify_control_output_crc(&last));
     }
@@ -680,12 +678,14 @@ mod tests {
         // PHASE_RECOVER once reaching the speed-scaled pull-out altitude (<= 8,000 ft at 320 kt).
         looping_high.pitch_deg = -68.0;
         looping_high.pitch_rate_dps = 0.0;
-        let diving = ap3
-            .step_sensor(0.05, &[looping_high])
-            .expect("dive exec");
+        let diving = ap3.step_sensor(0.05, &[looping_high]).expect("dive exec");
         assert_eq!(diving.mode, MODE_DIVE);
         assert_eq!(diving.phase, PHASE_EXEC);
-        assert!(diving.throttle <= 0.15, "expected dive idle throttle ramp, got {}", diving.throttle);
+        assert!(
+            diving.throttle <= 0.15,
+            "expected dive idle throttle ramp, got {}",
+            diving.throttle
+        );
 
         looping_high.alt_ft = 7950.0;
         let pullout = ap3
