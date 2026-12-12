@@ -17,7 +17,8 @@ Requests a donor operation with retries bounded by the active attempt.
 
 ### findings
 
-no findings
+- **Deferred: repair RPCs share the derived Raft `rpcTimeout`.**
+  Large single-frame repair RPCs (`repair_read_db1`, `repair_read_ram`) can time out and trigger retries on slower links or large images. Future work is to support overriding `rpcTimeout` or configuring a repair-specific RPC timeout.
 
 ## `status`
 

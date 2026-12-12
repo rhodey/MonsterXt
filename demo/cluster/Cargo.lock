@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "monsterft"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "bytes",
  "command-fds",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "monsterxt"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "command-fds",
