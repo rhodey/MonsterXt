@@ -19,7 +19,7 @@ const inputSchemas = {
   cluster_message: inputSchema.extend({ frame: schemas.buffer }),
   append: inputSchema.extend({ clientId: schemas.cid, items: z.array(schemas.buffer).min(1) }),
   drain: inputSchema.extend({ clientId: schemas.cid }),
-  apply_result: inputSchema.extend({ reply: applyReplySchema }),
+  apply_result: inputSchema.extend({ frame: schemas.buffer }),
   ...Object.fromEntries(Object.entries(utilr.repairInputSchemas).map(([type, schema]) =>
     [type, inputSchema.extend(schema.shape)])),
 }
@@ -201,9 +201,15 @@ function validateEvent(message, nodes, id) {
 }
 
 function parseProcRequest(message, id, nodes) {
-  const parsed = { message, clusterMessage: null, warning: null }
+  const parsed = { message, clusterMessage: null, warning: null, applyReply: null }
   if (!isInputType(message?.type)) { validateRequest(message); return parsed }
   validate(inputSchemas[message.type], message, 'Proc input')
+  if (message.type === 'apply_result') {
+    const payload = wire.verifyFrame(message.frame)
+    const reply = wire.decodePayload(payload)
+    parsed.applyReply = validate(applyReplySchema, reply, 'Proc apply_result')
+    return parsed
+  }
   if (message.type !== 'cluster_message') { return parsed }
   const payload = wire.verifyFrame(message.frame)
   try {

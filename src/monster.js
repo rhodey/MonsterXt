@@ -201,6 +201,7 @@ class MonsterEngine extends RaftEngine {
     this.failedReports.clear()
     this.pendingApply = {
       cid,
+      run: this.run,
       seq,
       hash,
       tickCount: this.tickCount,
@@ -537,7 +538,12 @@ class MonsterEngine extends RaftEngine {
       throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
     }
     util.validate(util.schemas.hash, reply.ramHash, 'Apply RAM hash')
-    this.ramHash = util.asBuffer(reply.ramHash)
+    const ramHash = util.asBuffer(reply.ramHash)
+    const expected = utilm.digestCmd(pending.run, receipt.seq, util.asBuffer(this.wasmId.moduleHash), ramHash, reply.outcomes)
+    if (!utilm.asBuffer(receipt.local_digest).equals(expected)) {
+      throw failure('Apply receipt digest does not match execution outcomes', Err.MONSTER_ILLEGAL)
+    }
+    this.ramHash = ramHash
     this.recordApply(receipt, reply.outcomes)
     this.appliedSeq = receipt.seq
     this.pendingApply = null

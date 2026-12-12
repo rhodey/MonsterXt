@@ -412,29 +412,29 @@ fn log_overflow_and_missing_trailing_range_are_bounded() -> Result<()> {
 fn protocol_local_and_repair_validators_enforce_boundaries() {
     use monsterxt::{
         local::{Input, OrderedInput},
-        protocol::{ApplyFailure, ApplyReply, Event, State, Status},
+        protocol::{Event, State, Status},
         repair::types::RepairOptions,
     };
 
     let cid = "0123456789abcdef0123456789abcdef".to_owned();
     let nodes = vec!["a".into(), "b".into(), "c".into()];
 
-    let bad_apply = OrderedInput {
+    let raw = wire::encode_frame(&monsterxt::local::LocalReply::Err {
+        cid: cid.clone(),
+        tick_count: Some(1),
+        error: Error::new(Code::ApplyError, "fail"),
+    })
+    .unwrap();
+    let apply_input = OrderedInput {
         cid,
         tick_count: 1,
         timems: 10,
-        input: Input::ApplyResult {
-            reply: ApplyReply::Failure(ApplyFailure {
-                cid: "short".into(),
-                tick_count: 1,
-                error: Error::new(Code::ApplyError, "fail"),
-            }),
-        },
+        input: Input::ApplyResult { frame: raw.clone() },
     };
-    assert_eq!(
-        bad_apply.validate().unwrap_err().code,
-        Some(Code::RpcIllegal)
-    );
+    apply_input.validate().unwrap();
+    let decoded: OrderedInput =
+        wire::decode_frame(&wire::encode_frame(&apply_input).unwrap()).unwrap();
+    assert!(matches!(decoded.input, Input::ApplyResult { frame } if frame == raw));
 
     assert_eq!(
         RepairOptions {

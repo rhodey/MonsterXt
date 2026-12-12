@@ -2,7 +2,7 @@
 use crate::wire::Digest;
 use crate::{
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, ApplyReply, Hash, Seed, WasmId},
+    protocol::{ApplyCompletion, Hash, Seed, WasmId},
     repair::types::{RepairInput, RepairSettings, is_cid},
     storage::Receipt,
 };
@@ -50,6 +50,7 @@ impl StartupRequest {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Input {
     Start {
         #[serde(rename = "wasmId")]
@@ -71,7 +72,8 @@ pub enum Input {
         client_id: String,
     },
     ApplyResult {
-        reply: ApplyReply,
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
     },
     #[serde(untagged)]
     Repair(RepairInput),
@@ -102,20 +104,6 @@ impl OrderedInput {
                 Code::RpcIllegal,
                 "Proc drain clientId is illegal",
             )),
-            Input::ApplyResult { reply } => {
-                let (cid, tick_count) = match reply {
-                    ApplyReply::Completion(completion) => (&completion.cid, completion.tick_count),
-                    ApplyReply::Failure(failure) => (&failure.cid, failure.tick_count),
-                };
-                if !is_cid(cid) || tick_count < 0 {
-                    Err(Error::new(
-                        Code::RpcIllegal,
-                        "Proc apply_result reply is illegal",
-                    ))
-                } else {
-                    Ok(())
-                }
-            }
             _ => Ok(()),
         }
     }
@@ -230,6 +218,27 @@ impl LocalReply {
         reply
     }
 }
+#[derive(Deserialize)]
+pub(crate) struct LocalEnvelope<'a> {
+    #[serde(rename = "type", default)]
+    pub kind: Option<&'a str>,
+    #[serde(default)]
+    pub cid: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ApplyHeader {
+    Ack {
+        #[serde(rename = "tickCount", default)]
+        tick_count: Option<i64>,
+    },
+    Err {
+        #[serde(rename = "tickCount", default)]
+        tick_count: Option<i64>,
+    },
+}
+
 pub(crate) fn field<'a>(value: &'a rmpv::Value, name: &str) -> Option<&'a rmpv::Value> {
     value
         .as_map()?

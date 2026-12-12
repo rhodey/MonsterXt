@@ -433,7 +433,9 @@ class Gate extends EventEmitter {
       this._request('apply', message, execute ? this.applyTimeout : this.localTimeout,
         wire.framePayload(payload, hash)).then((reply) => {
         if (this._stopped) { return }
-        this._enqueue({ type: execute ? 'apply_result' : `${message.type}_result`, reply })
+        this._enqueue(execute
+          ? { type: 'apply_result', frame: reply }
+          : { type: `${message.type}_result`, reply })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
       if (message.type === 'repair_install') {
@@ -558,8 +560,13 @@ class Gate extends EventEmitter {
       if (!request) { return }
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
-      if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
-        // Execution and repair ACK/ERR are replies for the ordered Proc input.
+      if (from === 'apply' && request.message.type === 'execute') {
+        // Execution ACK/ERR frame stays untouched so Procs independently verify Apply's checksum.
+        request.finish(null, utilm.asBuffer(frame))
+        return
+      }
+      if (from === 'apply' && request.message.type.startsWith('repair_')) {
+        // Repair ACK/ERR are replies for the ordered Proc input.
         request.finish(null, message)
         return
       }

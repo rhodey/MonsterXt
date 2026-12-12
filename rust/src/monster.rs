@@ -182,10 +182,12 @@ impl Engine {
     }
     fn execute(&mut self, ctx: &mut Context<'_>, seq: i64, hash: Digest, items: Vec<Bytes>) {
         let cid = self.random.cid();
+        let run = self.run.clone().expect("active run");
         self.reports.clear();
         self.failed_reports.clear();
         self.pending_apply = Some(PendingApply {
             cid: cid.clone(),
+            run: run.clone(),
             seq,
             hash,
             tick_count: ctx.tick_count,
@@ -197,7 +199,7 @@ impl Engine {
                 execute: Execute {
                     cid,
                     tick_count: ctx.tick_count,
-                    run: self.run.clone().expect("active run"),
+                    run,
                     seq,
                     entry_hash: hash,
                     items,
@@ -693,6 +695,19 @@ impl Engine {
             return Err(Error::new(
                 Code::MonsterIllegal,
                 "Apply outcome count does not match execution",
+            ));
+        }
+        let expected = crate::protocol::digest_cmd(
+            &pending.run,
+            reply.receipt.seq,
+            &self.module_hash,
+            &reply.ram_hash,
+            &reply.outcomes,
+        )?;
+        if reply.receipt.local_digest != expected {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply receipt digest does not match execution outcomes",
             ));
         }
         self.ram_hash = reply.ram_hash;

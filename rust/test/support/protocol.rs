@@ -5,9 +5,7 @@ use monsterxt::{
     Bytes, Code, Value, engine,
     local::{Input, LocalReply, OrderedInput, StartupRequest},
     proc::{Options, Proc},
-    protocol::{
-        self, ApplyCompletion, ApplyReply, Envelope, Event, Execute, Outcome, Status, WasmId,
-    },
+    protocol::{self, ApplyCompletion, Envelope, Event, Execute, Outcome, Status, WasmId},
     rpc::{self, ApplyRequest, ReplyFields, Rpc, RpcEnvelope},
     storage::{ProcRole, Receipt},
     wire,
@@ -277,13 +275,14 @@ impl Protocol {
             local_digest,
         };
         let done = self.input(Input::ApplyResult {
-            reply: ApplyReply::Completion(ApplyCompletion {
+            frame: wire::encode_frame(&LocalReply::completion(ApplyCompletion {
                 cid: execute.cid.clone(),
                 tick_count: execute.tick_count,
                 receipt,
                 outcomes,
                 ram_hash: RAM,
-            }),
+            }))
+            .unwrap(),
         });
         (execute, done)
     }

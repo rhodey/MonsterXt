@@ -8,10 +8,7 @@ use crate::{
     diagnostics::{Diagnostics, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
-    protocol::{
-        self, ApplyCompletion, ApplyFailure, ApplyReply, CommandResult, Envelope, Event, Execute,
-        Outcome, State, Status, WasmId,
-    },
+    protocol::{self, CommandResult, Envelope, Event, Execute, Outcome, State, Status, WasmId},
     repair::types::*,
     rpc::GateNotice,
     wire,
@@ -1165,13 +1162,16 @@ impl GateRunner {
         {
             return Ok(());
         }
-        let value: Value = wire::decode_frame(&frame)?;
-        let kind = local::kind(&value)?;
+        let payload = wire::verify_frame(&frame)?;
+        let envelope: local::LocalEnvelope<'_> = wire::decode_payload(payload)?;
+        let kind = envelope
+            .kind
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "message type is illegal"))?;
         if !matches!(kind, "ack" | "err") {
             return Err(Error::new(Code::RpcIllegal, "local reply type is illegal"));
         }
-        let cid = local::field(&value, "cid")
-            .and_then(Value::as_str)
+        let cid = envelope
+            .cid
             .filter(|s| is_cid(s))
             .ok_or_else(|| Error::new(Code::RpcIllegal, "local reply cid is illegal"))?
             .to_owned();
@@ -1180,132 +1180,147 @@ impl GateRunner {
             return Ok(());
         };
         let purpose = pending.purpose.clone();
-        let error: Option<Error> = if kind == "err" {
-            Some(local::decode_value(
-                local::field(&value, "error").unwrap_or(&value).clone(),
-            )?)
-        } else {
-            None
-        };
-        self.requests.remove(&key);
         if let Purpose::RepairApply(request) = &purpose {
+            let value: Value = wire::decode_payload(payload)?;
             let encoded: Value = wire::decode_payload(&wire::encode_payload(request)?)?;
             let result_type = format!("{}_result", local::kind(&encoded)?);
-            return self.enqueue(Input::Repair(local::decode_value(Value::Map(vec![
+            let input: RepairInput = local::decode_value(Value::Map(vec![
                 ("type".into(), result_type.into()),
                 ("reply".into(), value),
-            ]))?));
+            ]))?;
+            self.requests.remove(&key);
+            return self.enqueue(Input::Repair(input));
         }
-        if let Some(error) = error {
-            if let Purpose::Apply(request) = purpose {
-                let tick = local::field(&value, "tickCount")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| Error::new(Code::RpcIllegal, "Apply error tickCount missing"))?;
-                if tick != request.tick_count {
-                    return Err(Error::new(
-                        Code::MonsterIllegal,
-                        "Apply completion tickCount is illegal",
-                    ));
-                }
-                return self.enqueue(Input::ApplyResult {
-                    reply: ApplyReply::Failure(ApplyFailure {
-                        cid,
-                        tick_count: tick,
-                        error,
-                    }),
-                });
-            }
-            if matches!(purpose, Purpose::Close) {
-                self.close_error.get_or_insert(error);
-                self.finish_close();
-                return Ok(());
-            }
-            return Err(error);
-        }
-        match purpose {
-            Purpose::Hello => {
-                if PROCS.contains(&from.as_str()) {
-                    let timeout = local::field(&value, "appendTimeout")
-                        .and_then(Value::as_u64)
-                        .filter(|v| *v > 0)
-                        .ok_or_else(|| {
-                            Error::new(Code::RpcIllegal, "Proc hello appendTimeout missing")
-                        })?;
-                    let repair = local::field(&value, "repair")
-                        .map(|v| local::decode_value(v.clone()))
-                        .transpose()?;
-                    self.hello_settings.insert(from.clone(), (timeout, repair));
-                }
-                self.hello_done.insert(from);
-                if self.hello_done.len() == COMPONENTS.len() {
-                    let settings = self.hello_settings.get("procA").unwrap().clone();
-                    if self.hello_settings.values().any(|other| other != &settings) {
+        if let Purpose::Apply(request) = purpose {
+            let header: local::ApplyHeader =
+                wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
+            match header {
+                local::ApplyHeader::Ack { tick_count } => {
+                    if tick_count != Some(request.tick_count) {
                         return Err(Error::new(
-                            Code::LocalDisagree,
-                            "local startup settings disagree",
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
                         ));
                     }
-                    self.append_timeout = Duration::from_millis(settings.0);
-                    self.options
-                        .apply_timeout
-                        .get_or_insert(self.append_timeout.saturating_mul(2));
-                    self.startup(Stage::OpenProcs, &PROCS)?;
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyResult { frame });
                 }
-                Ok(())
-            }
-            Purpose::Startup => {
-                let wasm_id = if from == "apply" {
-                    Some(local::decode_value(value)?)
-                } else {
-                    None
-                };
-                self.startup_reply(&from, wasm_id)
-            }
-            Purpose::Input(tick) => {
-                let reply: LocalReply = local::decode_value(value)?;
-                let LocalReply::Ack {
-                    tick_count,
-                    outputs,
-                    ..
-                } = reply
-                else {
-                    unreachable!()
-                };
-                if tick_count != Some(tick)
-                    || outputs.is_none()
-                    || from != "procA"
-                        && outputs
-                            .as_ref()
-                            .unwrap()
-                            .iter()
-                            .any(|p| p.len() != wire::frame_bytes())
-                {
-                    return Err(Error::new(
-                        Code::MonsterIllegal,
-                        "Proc completion is illegal",
-                    ));
+                local::ApplyHeader::Err { tick_count } => {
+                    let tick = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick != request.tick_count {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyResult { frame });
                 }
-                self.input_reply(&from, outputs.unwrap())
             }
-            Purpose::Apply(request) => {
-                let completion: ApplyCompletion = local::decode_value(value)?;
-                if completion.tick_count != request.tick_count {
-                    return Err(Error::new(
-                        Code::MonsterIllegal,
-                        "Apply completion tickCount is illegal",
-                    ));
+        }
+        if matches!(purpose, Purpose::InstallProc | Purpose::InstallRam) {
+            let value: Value = wire::decode_payload(payload)?;
+            if kind == "err" {
+                let error: Error =
+                    local::decode_value(local::field(&value, "error").unwrap_or(&value).clone())?;
+                self.requests.remove(&key);
+                return Err(error);
+            }
+            self.requests.remove(&key);
+            return match purpose {
+                Purpose::InstallProc => self.install_proc_reply(&from, value),
+                Purpose::InstallRam => self.install_ram_reply(value),
+                _ => unreachable!(),
+            };
+        }
+        let reply: LocalReply =
+            wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
+        self.requests.remove(&key);
+        match reply {
+            LocalReply::Err { error, .. } => {
+                if matches!(purpose, Purpose::Close) {
+                    self.close_error.get_or_insert(error);
+                    self.finish_close();
+                    return Ok(());
                 }
-                self.enqueue(Input::ApplyResult {
-                    reply: completion.into(),
-                })
+                Err(error)
             }
-            Purpose::InstallProc => self.install_proc_reply(&from, value),
-            Purpose::InstallRam => self.install_ram_reply(value),
-            Purpose::RepairApply(_) => unreachable!(),
-            Purpose::Close => {
-                self.finish_close();
-                Ok(())
-            }
+            LocalReply::Ack {
+                tick_count,
+                outputs,
+                append_timeout,
+                repair,
+                module_hash,
+                ram_hash,
+                ..
+            } => match purpose {
+                Purpose::Hello => {
+                    if PROCS.contains(&from.as_str()) {
+                        let timeout = append_timeout.filter(|v| *v > 0).ok_or_else(|| {
+                            Error::new(Code::RpcIllegal, "Proc hello appendTimeout missing")
+                        })?;
+                        self.hello_settings.insert(from.clone(), (timeout, repair));
+                    }
+                    self.hello_done.insert(from);
+                    if self.hello_done.len() == COMPONENTS.len() {
+                        let settings = self.hello_settings.get("procA").unwrap().clone();
+                        if self.hello_settings.values().any(|other| other != &settings) {
+                            return Err(Error::new(
+                                Code::LocalDisagree,
+                                "local startup settings disagree",
+                            ));
+                        }
+                        self.append_timeout = Duration::from_millis(settings.0);
+                        self.options
+                            .apply_timeout
+                            .get_or_insert(self.append_timeout.saturating_mul(2));
+                        self.startup(Stage::OpenProcs, &PROCS)?;
+                    }
+                    Ok(())
+                }
+                Purpose::Startup => {
+                    let wasm_id = if from == "apply" {
+                        Some(WasmId {
+                            module_hash: module_hash.ok_or_else(|| {
+                                Error::new(Code::RpcIllegal, "Apply moduleHash missing")
+                            })?,
+                            ram_hash: ram_hash.ok_or_else(|| {
+                                Error::new(Code::RpcIllegal, "Apply ramHash missing")
+                            })?,
+                        })
+                    } else {
+                        None
+                    };
+                    self.startup_reply(&from, wasm_id)
+                }
+                Purpose::Input(tick) => {
+                    if tick_count != Some(tick)
+                        || outputs.is_none()
+                        || from != "procA"
+                            && outputs
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .any(|p| p.len() != wire::frame_bytes())
+                    {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Proc completion is illegal",
+                        ));
+                    }
+                    self.input_reply(&from, outputs.unwrap())
+                }
+                Purpose::Close => {
+                    self.finish_close();
+                    Ok(())
+                }
+                Purpose::Apply(_)
+                | Purpose::InstallProc
+                | Purpose::InstallRam
+                | Purpose::RepairApply(_) => unreachable!(),
+            },
         }
     }
 

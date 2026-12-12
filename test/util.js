@@ -6,6 +6,7 @@ import { SQLiteLog } from '../src/log.js'
 import { readMeta } from '../src/utils.js'
 import * as utilm from '../src/utilm.js'
 import * as utilr from '../src/repair/utilr.js'
+import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
 
 test('oneShot preserves its first resolution', async (t) => {
@@ -126,5 +127,18 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   const log = new SQLiteLog({ iterStepSize: undefined })
   t.equal(log.iterStepSize, 1024)
   t.throws(() => new SQLiteLog({ iterStepSize: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
+
+  // parseProcRequest independently verifies apply_result frames and rejects bit flips with FRAME_CORRUPT.
+  const cid = '0123456789abcdef0123456789abcdef'
+  const goodFrame = wire.encodeFrame({ type: 'ack', cid, tickCount: 1n })
+  const parsed = utilm.parseProcRequest({
+    type: 'apply_result', cid, tickCount: 2n, timems: 10, frame: goodFrame,
+  }, 'a', nodes)
+  t.equal(parsed.applyReply.type, 'ack')
+  const corruptFrame = Buffer.from(goodFrame)
+  corruptFrame[corruptFrame.length - 1] ^= 0xff
+  t.throws(() => utilm.parseProcRequest({
+    type: 'apply_result', cid, tickCount: 2n, timems: 10, frame: corruptFrame,
+  }, 'a', nodes), (err) => err.code === Err.FRAME_CORRUPT)
   t.end()
 })

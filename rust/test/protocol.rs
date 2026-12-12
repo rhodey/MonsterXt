@@ -4,9 +4,11 @@ use harness::*;
 use monsterxt::{
     Code,
     engine::{Options, Retention},
-    local::Input,
-    protocol::{ApplyFailure, ApplyReply},
+    local::{Input, LocalReply},
+    protocol::{ApplyCompletion, Outcome},
     rpc::Rpc,
+    storage::Receipt,
+    wire,
 };
 
 #[test]
@@ -116,13 +118,80 @@ fn guest_trap_fences_the_leader() {
     let v = named(&commit, "execute").unwrap();
     let e: monsterxt::protocol::Execute = rmpv::ext::from_value(v).unwrap();
     let out = p.input(Input::ApplyResult {
-        reply: ApplyReply::Failure(ApplyFailure {
+        frame: wire::encode_frame(&LocalReply::Err {
             cid: e.cid,
-            tick_count: e.tick_count,
+            tick_count: Some(e.tick_count),
             error: monsterxt::Error::new(Code::ApplyError, "guest trapped"),
-        }),
+        })
+        .unwrap(),
     });
     assert!(matching(&out, Code::ApplyError));
+}
+
+#[test]
+fn corrupted_apply_result_frame_and_mismatched_digest_fail_both_procs() {
+    let mut p = Protocol::new(&["a", "b", "c"], Options::default());
+    p.leader();
+    let proposal = p.append("one");
+    let commit = p.commit(&proposal);
+    let v = named(&commit, "execute").unwrap();
+    let e: monsterxt::protocol::Execute = rmpv::ext::from_value(v).unwrap();
+    let outcomes = vec![Outcome::Fulfilled(bytes::Bytes::from_static(b"ok"))];
+    let local_digest =
+        monsterxt::protocol::digest_cmd(&e.run, e.seq, &MODULE, &RAM, &outcomes).unwrap();
+    let mut bad_frame = wire::encode_frame(&LocalReply::completion(ApplyCompletion {
+        cid: e.cid.clone(),
+        tick_count: e.tick_count,
+        receipt: Receipt {
+            seq: e.seq,
+            entry_hash: e.entry_hash,
+            local_digest,
+        },
+        outcomes: outcomes.clone(),
+        ram_hash: RAM,
+    }))
+    .unwrap()
+    .to_vec();
+    let last = bad_frame.len() - 1;
+    bad_frame[last] ^= 0xff;
+    let out = p.input(Input::ApplyResult {
+        frame: bad_frame.into(),
+    });
+    assert!(out.is_empty());
+    for proc in &p.procs {
+        assert!(proc.is_stopped());
+        assert_eq!(proc.fatal_error().unwrap().code, Some(Code::FrameCorrupt));
+    }
+
+    let mut p = Protocol::new(&["a", "b", "c"], Options::default());
+    p.leader();
+    let proposal = p.append("one");
+    let commit = p.commit(&proposal);
+    let v = named(&commit, "execute").unwrap();
+    let e: monsterxt::protocol::Execute = rmpv::ext::from_value(v).unwrap();
+    let mut tampered = [0u8; 16];
+    let raw = monsterxt::protocol::digest_cmd(&e.run, e.seq, &MODULE, &RAM, &outcomes).unwrap();
+    tampered[..raw.as_slice().len()].copy_from_slice(raw.as_slice());
+    tampered[0] ^= 1;
+    let out = p.input(Input::ApplyResult {
+        frame: wire::encode_frame(&LocalReply::completion(ApplyCompletion {
+            cid: e.cid,
+            tick_count: e.tick_count,
+            receipt: Receipt {
+                seq: e.seq,
+                entry_hash: e.entry_hash,
+                local_digest: tampered.into(),
+            },
+            outcomes,
+            ram_hash: RAM,
+        }))
+        .unwrap(),
+    });
+    assert!(out.is_empty());
+    for proc in &p.procs {
+        assert!(proc.is_stopped());
+        assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+    }
 }
 #[test]
 fn pruning_happens_after_sync_and_preserves_two_applied_entries() {
