@@ -38,7 +38,7 @@ async def request(process, **message):
     return await receive(process)
 
 
-async def trial(binary, args, batch_size, window):
+async def trial_once(binary, args, batch_size, window, pinned_leader=None):
     members = {}
     env = dict(os.environ, MONSTERXT_BASE_PORT=str(args.base_port))
     env.setdefault("MONSTERXT_APPEND_TIMEOUT", "1000")
@@ -47,7 +47,6 @@ async def trial(binary, args, batch_size, window):
     else:
         env.pop("MONSTERXT_CLOCK", None)
     if sys.platform == "linux":
-        env.update(MALLOC_TRIM_THRESHOLD_="8388608", MALLOC_MMAP_THRESHOLD_="8388608")
         env.setdefault("XT_IPC_POLL_US", "60")
 
     async def run():
@@ -58,6 +57,8 @@ async def trial(binary, args, batch_size, window):
         leader = ready[0]["leader"]
         if leader not in members or any(item != ready[0] for item in ready):
             raise RuntimeError(f"members disagree on leader or run: {ready}")
+        if pinned_leader is not None and leader != pinned_leader:
+            return None
 
         async def phase(seconds):
             result = await request(members[leader], type="phase", batch_size=batch_size,
@@ -101,6 +102,16 @@ async def trial(binary, args, batch_size, window):
     return result
 
 
+async def trial(binary, args, batch_size, window, pinned_leader=None, max_attempts=25):
+    for attempt in range(1, max_attempts + 1):
+        result = await trial_once(binary, args, batch_size, window, pinned_leader=pinned_leader)
+        if result is not None:
+            return result
+    raise RuntimeError(
+        f"batch={batch_size} window={window}: failed to elect pinned leader {pinned_leader} after {max_attempts} attempts"
+    )
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 256, 512, 1024])
@@ -108,6 +119,7 @@ async def main():
     parser.add_argument("--warmup", type=int, default=5, help="warmup seconds per trial")
     parser.add_argument("--seconds", type=int, help="measurement seconds (default: 30 at window 1, else 20)")
     parser.add_argument("--base-port", type=int, default=31400, help="first of three loopback TCP ports")
+    parser.add_argument("--leader", choices=MEMBERS, help="pin elected leader across every trial (default: first trial's leader)")
     parser.add_argument("--no-clock", action="store_true", help="disable Gate run clock")
     parser.add_argument("--output", type=Path, help="write completed trial results as JSON")
     args = parser.parse_args()
@@ -116,12 +128,18 @@ async def main():
             or any(not 1 <= n <= 256 for n in args.windows)):
         parser.error("check durations (1–3600), batch sizes (1–8192), windows (1–256), and base port")
     binary = build()
+    pinned_leader = args.leader
     report = dict(platform=platform.platform(), architecture=platform.machine(),
-                  clock=not args.no_clock, warmup_seconds=args.warmup, trials=[])
+                  clock=not args.no_clock, leader=pinned_leader, warmup_seconds=args.warmup, trials=[])
     print(" batch  window    p50 ms    p95 ms    p99 ms       CMD/s", flush=True)
     for window in args.windows:
         for size in args.batch_sizes:
-            row = await trial(binary, args, size, window)
+            row = await trial(binary, args, size, window, pinned_leader=pinned_leader)
+            if pinned_leader is None:
+                pinned_leader = row["leader"]
+                report["leader"] = pinned_leader
+                print(f"# pinned leader: {pinned_leader}", flush=True)
+            assert row["leader"] == pinned_leader, (row["leader"], pinned_leader)
             report["trials"].append(row)
             print(f"{size:6} {window:7} {row['p50_ms']:9.3f} {row['p95_ms']:9.3f}"
                   f" {row['p99_ms']:9.3f} {row['commands_per_sec']:11,.0f}", flush=True)
