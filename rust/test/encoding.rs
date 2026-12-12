@@ -1,14 +1,14 @@
 use monsterxt::{
     Bytes, Code, Result, Value,
     local::{Input, LocalReply, OrderedInput},
-    protocol::{self, ApplyCompletion, ApplyReply, Entry, Execute, Outcome, WasmId},
+    protocol::{self, ApplyCompletion, Entry, Execute, Outcome, WasmId},
     repair::types::{RepairApplyRequest, RepairInput},
     rpc::{ReplyFields, Rpc, RpcEnvelope},
     storage::Receipt,
     wire,
 };
-fn cid() -> String {
-    "a".repeat(32)
+fn cid() -> u64 {
+    1
 }
 fn run() -> String {
     "a".repeat(16)
@@ -128,17 +128,17 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
         outcomes: vec![Outcome::Fulfilled(Bytes::new())],
         ram_hash: [3; 16],
     };
+    let local = LocalReply::completion(completion);
     let input = OrderedInput {
         cid: cid(),
         tick_count: 2,
         timems: 9,
         input: Input::ApplyResult {
-            reply: ApplyReply::Completion(completion.clone()),
+            frame: wire::encode_frame(&local)?,
         },
     };
     let parsed: OrderedInput = wire::decode_frame(&wire::encode_frame(&input)?)?;
     parsed.validate()?;
-    let local = LocalReply::completion(completion);
     let value: Value = wire::decode_payload(&wire::encode_payload(&local)?)?;
     let input = OrderedInput {
         cid: cid(),
@@ -162,7 +162,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
     assert!(
         RepairApplyRequest::RepairRamRead {
             cid: cid(),
-            run: cid(),
+            run: "a".repeat(32),
             seq: 2,
             offset: 0,
             length: 0

@@ -1,0 +1,42 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.0'
+          cache: 'npm'
+
+      - name: Install WASI SDK 34.0
+        shell: bash
+        run: |
+          archive="wasi-sdk-34.0-x86_64-linux"
+          curl --fail --location --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$archive.tar.gz" --output "$RUNNER_TEMP/wasi-sdk.tar.gz"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/$archive" >> "$GITHUB_ENV"
+
+      - name: Dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Types
+        run: npm run test:types

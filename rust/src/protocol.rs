@@ -281,7 +281,7 @@ pub struct WasmId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Execute {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     pub run: String,
     pub seq: Seq,
@@ -291,7 +291,7 @@ pub struct Execute {
 }
 impl Execute {
     pub fn validate(&self) -> Result<()> {
-        if !crate::repair::types::is_cid(&self.cid)
+        if self.cid < 1
             || !crate::repair::types::is_run(&self.run)
             || self.tick_count < 0
             || self.seq < 0
@@ -309,7 +309,7 @@ impl Execute {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyCompletion {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     pub receipt: crate::storage::Receipt,
     pub outcomes: Vec<Outcome>,
@@ -322,7 +322,7 @@ pub struct ApplyCompletion {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyFailure {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     #[serde(flatten)]
     pub error: Error,

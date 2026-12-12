@@ -30,7 +30,7 @@ impl Harness {
         let (local_tx, local) = mpsc::unbounded_channel();
         let (remote_tx, remote) = mpsc::unbounded_channel();
         let (error_tx, errors) = mpsc::unbounded_channel();
-        let (gate, mut runner) = Gate::new(
+        let (gate, runner) = Gate::new(
             "a",
             vec!["a".into(), "b".into(), "c".into()],
             Box::new(move |to, frame| {
@@ -44,7 +44,7 @@ impl Harness {
             options,
         )
         .unwrap();
-        runner.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             error_tx.send(error.clone()).unwrap();
         });
         Self {
@@ -80,7 +80,7 @@ impl Harness {
                     .unwrap()
             };
             let kind = field("type").as_str().unwrap();
-            let cid = field("cid").as_str().unwrap();
+            let cid = field("cid").as_u64().unwrap();
             if kind == "start" {
                 starts.push((to, wire::decode_frame::<OrderedInput>(&frame).unwrap()));
                 continue;
@@ -98,7 +98,7 @@ impl Harness {
         starts
     }
     fn complete(&self, to: &str, input: &OrderedInput, outputs: Vec<Bytes>) {
-        let mut reply = LocalReply::ack(&input.cid);
+        let mut reply = LocalReply::ack(input.cid);
         if let LocalReply::Ack {
             tick_count,
             outputs: out,
@@ -150,7 +150,7 @@ impl Harness {
         closing.await.unwrap();
     }
 }
-fn startup_reply(kind: &str, cid: &str) -> LocalReply {
+fn startup_reply(kind: &str, cid: u64) -> LocalReply {
     let mut reply = LocalReply::ack(cid);
     if let LocalReply::Ack {
         module_hash,
@@ -376,7 +376,7 @@ async fn late_close_wait_does_not_reinvoke_earlier_false_conditions() {
 async fn panicking_local_transport_stops_gate_and_reports_local_failure() {
     LocalSet::new()
         .run_until(async {
-            let (gate, mut runner) = Gate::new(
+            let (gate, runner) = Gate::new(
                 "a",
                 vec!["a".into(), "b".into(), "c".into()],
                 Box::new(|_, _| Ok(())),
@@ -386,9 +386,7 @@ async fn panicking_local_transport_stops_gate_and_reports_local_failure() {
             .unwrap();
             let errors = Rc::new(RefCell::new(Vec::new()));
             let capture = errors.clone();
-            runner
-                .diagnostics()
-                .on_error(move |error| capture.borrow_mut().push(error.clone()));
+            gate.on_error(move |error| capture.borrow_mut().push(error.clone()));
             let driver = tokio::task::spawn_local(runner.run());
             assert!(gate.open().await.is_err());
             assert!(
@@ -449,7 +447,7 @@ async fn explicit_close_failure_preserves_details_and_is_not_retried() {
                 let request: monsterxt::local::StartupRequest = wire::decode_frame(&frame).unwrap();
                 let reply = if index == 0 {
                     LocalReply::Err {
-                        cid: request.cid().into(),
+                        cid: request.cid(),
                         tick_count: None,
                         error: expected.clone(),
                     }
@@ -502,23 +500,15 @@ async fn warning_listener_failure_stops_gate_before_later_listeners() {
         .run_until(async {
             let mut h = Harness::new();
             let observed = Rc::new(RefCell::new(false));
-            h.runner
-                .as_mut()
-                .unwrap()
-                .diagnostics()
-                .on_warn(|_| panic!("warning listener failed"));
+            h.gate.on_warn(|_| panic!("warning listener failed"));
             let gate = h.gate.clone();
             let later = observed.clone();
-            h.runner.as_mut().unwrap().diagnostics().on_warn(move |_| {
+            h.gate.on_warn(move |_| {
                 *later.borrow_mut() = gate.is_stopped();
             });
-            h.runner
-                .as_mut()
-                .unwrap()
-                .diagnostics()
-                .on_error(|_| panic!("error listener failed"));
+            h.gate.on_error(|_| panic!("error listener failed"));
             let (notice, mut received) = mpsc::unbounded_channel();
-            h.runner.as_mut().unwrap().diagnostics().on_error(move |_| {
+            h.gate.on_error(move |_| {
                 notice.send(()).unwrap();
             });
             let driver = h.start();
@@ -868,7 +858,7 @@ async fn apply_watchdog_inherits_twice_append_timeout_and_allows_override() {
                 h.trigger();
                 let requests = h.next_input().await;
                 let execute = monsterxt::protocol::Execute {
-                    cid: "execute0000000000000000000000000".into(),
+                    cid: 2,
                     tick_count: requests[0].1.tick_count,
                     run: "a".repeat(16),
                     seq: 1,
@@ -957,7 +947,7 @@ async fn malformed_successful_client_result_is_fatal_but_reported_error_is_soft(
                 };
                 let message = if malformed {
                     monsterxt::rpc::ClientReply::Ack {
-                        client_id: client_id.clone(),
+                        client_id: *client_id,
                         result: Some(monsterxt::protocol::CommandResult {
                             run: "a".repeat(16),
                             cmd_seq: 1,
@@ -966,7 +956,7 @@ async fn malformed_successful_client_result_is_fatal_but_reported_error_is_soft(
                     }
                 } else {
                     monsterxt::rpc::ClientReply::Err {
-                        client_id: client_id.clone(),
+                        client_id: *client_id,
                         error: Error::new(Code::AppendTimeout, "client wait expired"),
                     }
                 };
@@ -1004,7 +994,7 @@ async fn installation_waits_for_both_db1_owners_then_validates_apply_before_orde
     LocalSet::new().run_until(async {
         for corrupt in [false,true] {
             let mut h=Harness::new();let driver=h.start();h.open().await;h.trigger();let input=h.next_input().await;
-            let cid="install00000000000000000000000000";let run="aaaaaaaaaaaaaaaa";
+            let cid: u64 = 20;let run="aaaaaaaaaaaaaaaa";
             let payload:Bytes=wire::encode_payload(&monsterxt::protocol::Envelope {to:"gate".to_string(),message:Value::Map(vec![
                 ("type".into(),"repair_install".into()),("cid".into(),cid.into()),("run".into(),run.into()),("seq".into(),7.into()),
                 ("db1Hash".into(),Value::Binary(vec![1;wire::cmd_bytes()])),("checkpointDigest".into(),Value::Binary(monsterxt::protocol::digest_checkpoint(run,7,&[2;16],&[3;16]).unwrap().as_slice().to_vec())),
@@ -1092,7 +1082,7 @@ async fn drain_cmd_rejects_when_ordered_queue_is_at_capacity_without_stopping_ga
             let draining = h.gate.drain_cmd();
             let drain_input = h.next_input().await;
             let client_id = match &drain_input[0].1.input {
-                Input::Drain { client_id } => client_id.clone(),
+                Input::Drain { client_id } => *client_id,
                 other => panic!("expected drain input, got {other:?}"),
             };
             let ack: Bytes = wire::encode_payload(&monsterxt::protocol::Envelope {
@@ -1152,9 +1142,9 @@ async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
                         .unwrap()
                 };
                 let kind = field("type").as_str().unwrap();
-                let cid = field("cid").as_str().unwrap();
+                let cid = field("cid").as_u64().unwrap();
                 if kind == "open" && to == "apply" {
-                    apply_open_cid = Some(cid.to_string());
+                    apply_open_cid = Some(cid);
                     break;
                 }
                 let mut reply = startup_reply(kind, cid);
@@ -1171,7 +1161,7 @@ async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
                 h.trigger();
             }
             tokio::task::yield_now().await;
-            let reply = startup_reply("open", apply_open_cid.as_deref().unwrap());
+            let reply = startup_reply("open", apply_open_cid.unwrap());
             h.gate
                 .on_receive(wire::encode_frame(&reply).unwrap(), Some("apply"))
                 .unwrap();
@@ -1214,4 +1204,96 @@ async fn gate_rejects_oversized_append_with_argument_illegal_and_internal_codes_
     );
     let mut rng = monsterxt::random::Random::new([1; 16]).unwrap();
     assert_eq!(rng.int(5, 2).unwrap_err().code, Some(Code::MonsterIllegal));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gate_listener_off_removes_protocol_warn_and_error_listeners() {
+    use monsterxt::protocol::{Event, State, Status};
+    use std::cell::Cell;
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+
+            let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+            let removed_warn_id = Rc::new(Cell::new(None));
+            let self_warn_id = Rc::new(Cell::new(None));
+
+            let gate_for_warn = h.gate.clone();
+            let ev = events.clone();
+            let target_warn = removed_warn_id.clone();
+            let own_warn = self_warn_id.clone();
+            let w1 = h.gate.on_warn(move |_| {
+                ev.borrow_mut().push("warn1");
+                if let Some(id) = own_warn.get() {
+                    assert!(gate_for_warn.off(id));
+                }
+                if let Some(id) = target_warn.get() {
+                    assert!(gate_for_warn.off(id));
+                    assert!(!gate_for_warn.off(id));
+                }
+            });
+            self_warn_id.set(Some(w1));
+            let ev2 = events.clone();
+            let w2 = h.gate.on_warn(move |_| ev2.borrow_mut().push("warn2"));
+            removed_warn_id.set(Some(w2));
+
+            let ev3 = events.clone();
+            let c1 = h
+                .gate
+                .on(EventKind::Commit, move |_| ev3.borrow_mut().push("commit1"))
+                .unwrap();
+            let ev4 = events.clone();
+            let _c2 = h
+                .gate
+                .on(EventKind::Commit, move |_| ev4.borrow_mut().push("commit2"))
+                .unwrap();
+            assert!(h.gate.off(c1));
+            assert!(!h.gate.off(c1));
+
+            let ev5 = events.clone();
+            let e1 = h.gate.on_error(move |_| ev5.borrow_mut().push("err1"));
+            assert!(h.gate.off(e1));
+
+            // Bad cluster frame triggers warn listeners without stopping Gate.
+            h.gate.on_receive(Bytes::from_static(b"bad"), None).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(*events.borrow(), vec!["warn1"]);
+
+            // Next warning sees neither w1 nor w2.
+            h.gate.on_receive(Bytes::from_static(b"bad"), None).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(*events.borrow(), vec!["warn1"]);
+
+            // Trigger a Commit event via Proc outputs: only c2 runs.
+            h.trigger();
+            let requests = h.next_input().await;
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "gate".into(),
+                message: OutputMessage::Event(Event::Commit {
+                    status: Status {
+                        state: State::Leader,
+                        leader: Some("a".into()),
+                        term: 1,
+                        seq: 1,
+                        commit_seq: 1,
+                        run: Some("aaaaaaaaaaaaaaaa".into()),
+                        followers: vec!["b".into(), "c".into()],
+                    },
+                    seq: 1,
+                }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(*events.borrow(), vec!["warn1", "commit2"]);
+
+            h.close().await;
+            driver.abort();
+        })
+        .await;
 }

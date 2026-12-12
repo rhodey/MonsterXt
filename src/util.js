@@ -23,9 +23,8 @@ const DEFAULT_RPL_MAX = 1024
 // Payload bytes per page (32 MiB); one oversized entry is allowed.
 const DEFAULT_RPL_MAX_BYTES = 32 * 1024 * 1024
 
-const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
+const isCid = (cid) => typeof cid === 'bigint' && cid >= 1n && cid <= MAX_UINT64
 const isRun = (run) => typeof run === 'string' && /^[0-9a-f]{16}$/.test(run) && run !== '0000000000000000'
-const isRpcCid = (cid) => typeof cid === 'bigint' && cid >= 1n && cid <= MAX_UINT64
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
 const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
 const isSeed = (seed) => Buffer.isBuffer(seed) && seed.length === 16 &&
@@ -37,9 +36,8 @@ const isRpc = (msg) => msg !== null && typeof msg === 'object' &&
 
 const schemas = {
   id: z.string().min(1),
-  cid: z.string().min(32),
+  cid: z.custom(isCid),
   run: z.custom(isRun),
-  rpcCid: z.custom(isRpcCid),
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
@@ -62,25 +60,25 @@ const logSchemas = {
 }
 
 const ack_err = z.looseObject({
-  type: z.enum(['ack', 'err']), cid: schemas.rpcCid, term: schemas.term,
+  type: z.enum(['ack', 'err']), cid: schemas.cid, term: schemas.term,
 })
 const raftSchemas = {
   ack_err,
   voteRequest: z.looseObject({
     type: z.literal('vote_request'), term: schemas.term,
     termP: schemas.seq, seqP: schemas.seq,
-    cid: schemas.rpcCid,
+    cid: schemas.cid,
   }).refine((msg) => (msg.seqP === -1n) === (msg.termP === -1n), { path: ['seqP'] }),
   vote: z.looseObject({
     type: z.literal('vote'), term: schemas.term, voteGranted: z.boolean(),
-    cid: schemas.rpcCid,
+    cid: schemas.cid,
   }),
   commit: z.looseObject({
     type: z.literal('commit'), term: schemas.term, seq: schemas.nonnegativeSeq,
   }),
   append: z.looseObject({
     type: z.literal('append'),
-    cid: schemas.rpcCid,
+    cid: schemas.cid,
     term: schemas.term,
     seqP: schemas.seq,
     termP: schemas.seq,
@@ -203,7 +201,8 @@ function envPositiveInt(name, fallback) {
 }
 
 export {
-  isCid, isRun, isRpcCid, isTerm, isSeq, isSeed,
+  MAX_UINT64,
+  isCid, isRun, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, peerSchema, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,

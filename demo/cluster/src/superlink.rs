@@ -1,10 +1,6 @@
 use bytes::Bytes;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{
-    cell::RefCell,
-    io,
-    rc::Rc,
-};
+use std::{cell::RefCell, io, rc::Rc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,

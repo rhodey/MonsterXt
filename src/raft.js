@@ -73,6 +73,7 @@ class RaftEngine {
     this.heartbeatTimer = null
     this.lastChange = null
     this.stopped = false
+    this._nextLocalCid = 2n
   }
 
   get now() {
@@ -106,7 +107,13 @@ class RaftEngine {
 
   nextRpcCid() {
     const cid = this.nextCid
-    this.nextCid += 1n
+    this.nextCid = cid === util.MAX_UINT64 ? 1n : cid + 1n
+    return cid
+  }
+
+  nextLocalCid() {
+    const cid = this._nextLocalCid
+    this._nextLocalCid = cid >= util.MAX_UINT64 - 1n ? 2n : cid + 2n
     return cid
   }
 
@@ -329,7 +336,7 @@ class RaftEngine {
         this.resetElection()
       }
     }
-    if (util.isRpcCid(msg.cid)) {
+    if (util.isCid(msg.cid)) {
       this.send(from, {
         type: 'vote',
         cid: msg.cid,
@@ -696,7 +703,7 @@ class RaftEngine {
         throw failure('append entry term is illegal', Err.RPC_ILLEGAL)
       }
     } catch (err) {
-      if (util.isRpcCid(cid)) {
+      if (util.isCid(cid)) {
         this.rpcError(from, cid, err)
       } else {
         this.warn(Err.wrapError(err, null, `from ${from}: `))

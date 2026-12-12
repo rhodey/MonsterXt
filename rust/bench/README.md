@@ -4,8 +4,9 @@ The elected leader submits batches of consecutive 64-bit integers. Each Apply
 worker runs the same WASM guest and returns the rolling sum of the last eight
 inputs. [Guest source](../../wasm/step.c)
 
-On Linux the runner sets `MALLOC_TRIM_THRESHOLD_` and `MALLOC_MMAP_THRESHOLD_`
-to `8388608` (8 MiB). The benchmark defaults to 60 µs of IPC polling
+The `monsterxt` library crate stays allocator-agnostic, while on Linux the
+benchmark binaries hardcode `mimalloc` (`override` feature, in
+`[dev-dependencies]`). The benchmark defaults to 60 µs of IPC polling
 (`XT_IPC_POLL_US=60`) and a 1,000 ms append timeout (`MONSTERXT_APPEND_TIMEOUT=1000`).
 
 ## Run locally
@@ -21,15 +22,17 @@ python3 bench/local.py --batch-sizes 1 16 32 64 128 256 512 1024 2048 4096 8192 
 ```
 
 The runner builds the release binaries and starts a fresh three-member cluster
-for each trial. Commands are always submitted at the elected leader; keep the
-same leader member across every trial in a pass (retry any trial that elects a
-different leader). See `python3 bench/local.py --help` for options.
+for each trial. Commands are always submitted at the elected leader; `local.py`
+pins the first trial's elected leader (or `--leader`) across every trial in a
+pass and automatically retries any trial that elects a different leader. See
+`python3 bench/local.py --help` for options.
 
 ## Results
 
-December 11, 2026. MonsterXt 0.7.0, Rust 1.94.0, Amazon Linux 2023. All three
+December 12, 2026. MonsterXt 0.8.0, Rust 1.94.0, Amazon Linux 2023. All three
 members ran on one AWS `c8g.4xlarge` (16 Graviton4 vCPUs, 32 GiB), using
-loopback TCP between members and shmem-ipc within each member.
+loopback TCP between members, shmem-ipc within each member, and `mimalloc` in
+the benchmark binaries. All trials submitted commands to pinned leader member `1`.
 
 Each reported trial used a 5-second warmup. The runner checked every
 returned value. All three members applied the final SYNC of each phase, verified
@@ -41,17 +44,17 @@ One outstanding batch for 30 seconds.
 
 | Batch size | p50 (ms) | p95 (ms) | p99 (ms) |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.353 | 0.364 | 0.370 |
-| 16 | 0.394 | 0.405 | 0.413 |
-| 32 | 0.439 | 0.454 | 0.465 |
-| 64 | 0.525 | 0.539 | 0.548 |
-| 128 | 0.691 | 0.707 | 0.721 |
-| 256 | 1.011 | 1.031 | 1.046 |
-| 512 | 1.631 | 1.658 | 1.675 |
-| 1024 | 2.887 | 2.930 | 2.955 |
-| 2048 | 5.246 | 5.306 | 5.346 |
-| 4096 | 10.467 | 10.709 | 10.790 |
-| 8192 | 20.937 | 21.592 | 21.794 |
+| 1 | 0.286 | 0.296 | 0.304 |
+| 16 | 0.317 | 0.327 | 0.333 |
+| 32 | 0.334 | 0.345 | 0.351 |
+| 64 | 0.378 | 0.390 | 0.397 |
+| 128 | 0.463 | 0.477 | 0.490 |
+| 256 | 0.644 | 0.659 | 0.676 |
+| 512 | 0.970 | 0.987 | 1.000 |
+| 1024 | 1.658 | 1.681 | 1.708 |
+| 2048 | 2.981 | 3.023 | 3.067 |
+| 4096 | 5.702 | 5.798 | 5.977 |
+| 8192 | 11.399 | 11.626 | 11.878 |
 
 ### Batch Throughput
 
@@ -59,14 +62,14 @@ One outstanding batch for 30 seconds.
 
 | Batch size | CMD/s |
 | ---: | ---: |
-| 1 | 3,651 |
-| 16 | 51,829 |
-| 32 | 89,712 |
-| 64 | 146,836 |
-| 128 | 210,897 |
-| 256 | 268,137 |
-| 512 | 313,291 |
-| 1024 | 342,420 |
-| 2048 | 361,884 |
-| 4096 | 365,690 |
-| 8192 | 372,949 |
+| 1 | 4,438 |
+| 16 | 64,506 |
+| 32 | 119,445 |
+| 64 | 203,618 |
+| 128 | 318,739 |
+| 256 | 432,449 |
+| 512 | 549,453 |
+| 1024 | 626,338 |
+| 2048 | 673,559 |
+| 4096 | 693,365 |
+| 8192 | 698,379 |

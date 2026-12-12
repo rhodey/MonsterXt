@@ -194,7 +194,7 @@ Processes leader announcements, heartbeats, and replicated log entries.
 
 ### findings
 
-no findings
+- **Accepted limitation: a delayed same-term `replCancelled: true` heartbeat across overlapping connections can fence a repaired node again.**
 
 ## `receiveCommit`
 

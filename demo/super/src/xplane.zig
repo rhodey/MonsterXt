@@ -102,6 +102,24 @@ pub const FUEL_DATAREFS = [FUEL_TANK_COUNT][]const u8{
     "sim/flightmodel/weight/m_fuel[8]",
 };
 
+/// Startup Circle-view camera distance target (meters) matching live demo framing.
+pub const TARGET_CIRCLE_DIST_M: f32 = 34.0;
+pub const CAMERA_DIST_TOLERANCE_M: f32 = 0.4;
+
+pub const VIEW_TYPE_CIRCLE: i32 = 1018;
+
+pub const CAMERA_DATAREF_COUNT: usize = 7;
+pub const CAMERA_BASE_INDEX: i32 = ZULU_TIME_INDEX + 1;
+pub const CAMERA_DATAREFS = [CAMERA_DATAREF_COUNT][]const u8{
+    "sim/graphics/view/view_x",
+    "sim/graphics/view/view_y",
+    "sim/graphics/view/view_z",
+    "sim/flightmodel/position/local_x",
+    "sim/flightmodel/position/local_y",
+    "sim/flightmodel/position/local_z",
+    "sim/graphics/view/view_type",
+};
+
 pub const FlightState = struct {
     roll_deg: f32 = 0,
     pitch_deg: f32 = 0,
@@ -122,6 +140,11 @@ pub const FlightState = struct {
     lon_deg: f32 = 0,
     zulu_time_sec: ?f32 = null,
     fuel_kg: [FUEL_TANK_COUNT]f32 = @splat(0),
+    camera_pos: [3]f32 = @splat(0),
+    aircraft_pos: [3]f32 = @splat(0),
+    view_type: ?i32 = null,
+    camera_updates: u64 = 0,
+    camera_seen_mask: u8 = 0,
     seen_mask: u32 = 0,
     attitude_updates: u64 = 0,
 
@@ -129,11 +152,38 @@ pub const FlightState = struct {
         return self.alt_m * 3.28084;
     }
 
+    pub fn isCircleView(self: FlightState) bool {
+        return (self.view_type orelse -1) == VIEW_TYPE_CIRCLE;
+    }
+
+    pub fn cameraDistanceM(self: FlightState) ?f32 {
+        if ((self.camera_seen_mask & 0x3f) != 0x3f) return null;
+        const dx = self.camera_pos[0] - self.aircraft_pos[0];
+        const dy = self.camera_pos[1] - self.aircraft_pos[1];
+        const dz = self.camera_pos[2] - self.aircraft_pos[2];
+        return @sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
     pub fn hasPauseState(self: FlightState) bool {
         return (self.seen_mask & (@as(u32, 1) << 9)) != 0;
     }
 
     pub fn apply(self: *FlightState, index: i32, value: f32) void {
+        if (index >= CAMERA_BASE_INDEX and index < CAMERA_BASE_INDEX + @as(i32, @intCast(CAMERA_DATAREF_COUNT))) {
+            const slot: usize = @intCast(index - CAMERA_BASE_INDEX);
+            self.camera_seen_mask |= (@as(u8, 1) << @as(u3, @intCast(slot)));
+            if (slot == 0) {
+                self.camera_updates += 1;
+            }
+            if (slot < 3) {
+                self.camera_pos[slot] = value;
+            } else if (slot < 6) {
+                self.aircraft_pos[slot - 3] = value;
+            } else {
+                self.view_type = @intFromFloat(@round(value));
+            }
+            return;
+        }
         if (index == ZULU_TIME_INDEX) {
             self.zulu_time_sec = value;
             return;
@@ -207,8 +257,15 @@ pub const XPlaneUdp = struct {
         self.sendRref(ZULU_TIME_INDEX, slow_hz, "sim/time/zulu_time_sec");
     }
 
+    pub fn subscribeCameraDatarefs(self: XPlaneUdp, freq_hz: i32) void {
+        for (CAMERA_DATAREFS, 0..) |dref, i| {
+            self.sendRref(CAMERA_BASE_INDEX + @as(i32, @intCast(i)), freq_hz, dref);
+        }
+    }
+
     pub fn unsubscribeDatarefs(self: XPlaneUdp) void {
         self.subscribeDatarefs(0);
+        self.subscribeCameraDatarefs(0);
     }
 
     pub fn topUpFuel(self: XPlaneUdp, target_kg: [FUEL_TANK_COUNT]f32) void {
@@ -344,6 +401,15 @@ pub const XPlaneUdp = struct {
         self.sendCommand("sim/view/circle");
     }
 
+    /// Move external Circle camera farther from (backward) or closer to (forward) aircraft.
+    pub fn dollyCameraBack(self: XPlaneUdp, fast: bool) void {
+        self.sendCommand(if (fast) "sim/general/backward_fast" else "sim/general/backward");
+    }
+
+    pub fn dollyCameraForward(self: XPlaneUdp, fast: bool) void {
+        self.sendCommand(if (fast) "sim/general/forward_fast" else "sim/general/forward");
+    }
+
     /// Relocate user aircraft (p_idx=0) via X-Plane 12 PREL (loc_specify_lle = 6),
     /// keeping X-Plane's flight physics active.
     pub fn sendPrel(
@@ -454,4 +520,41 @@ test "decode RREF packet updates roll and altitude" {
     try std.testing.expectEqual(@as(usize, 2), decodeRrefPacket(&pkt, &st));
     try std.testing.expectApproxEqAbs(@as(f32, 22.5), st.roll_deg, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 10000.0), st.altFt(), 1.0);
+}
+
+test "decode RREF packet computes cameraDistanceM once all 6 camera datarefs arrive" {
+    var st: FlightState = .{};
+    try std.testing.expectEqual(@as(?f32, null), st.cameraDistanceM());
+    try std.testing.expect(!st.isCircleView());
+    try std.testing.expectEqual(@as(u64, 0), st.camera_updates);
+
+    var pkt_partial: [5 + 3 * 8]u8 = undefined;
+    @memcpy(pkt_partial[0..5], "RREF,");
+    const cam_vals = [3]f32{ 100.0, 200.0, 335.8 };
+    for (cam_vals, 0..) |v, idx| {
+        const off = 5 + idx * 8;
+        std.mem.writeInt(i32, pkt_partial[off..][0..4], CAMERA_BASE_INDEX + @as(i32, @intCast(idx)), .little);
+        std.mem.writeInt(u32, pkt_partial[off + 4 ..][0..4], @bitCast(v), .little);
+    }
+    try std.testing.expectEqual(@as(usize, 3), decodeRrefPacket(&pkt_partial, &st));
+    try std.testing.expectEqual(@as(u64, 1), st.camera_updates);
+    try std.testing.expectEqual(@as(?f32, null), st.cameraDistanceM());
+
+    var pkt_acf: [5 + 3 * 8]u8 = undefined;
+    @memcpy(pkt_acf[0..5], "RREF,");
+    const acf_vals = [3]f32{ 100.0, 200.0, 300.0 };
+    for (acf_vals, 0..) |v, idx| {
+        const off = 5 + idx * 8;
+        std.mem.writeInt(i32, pkt_acf[off..][0..4], CAMERA_BASE_INDEX + 3 + @as(i32, @intCast(idx)), .little);
+        std.mem.writeInt(u32, pkt_acf[off + 4 ..][0..4], @bitCast(v), .little);
+    }
+    try std.testing.expectEqual(@as(usize, 3), decodeRrefPacket(&pkt_acf, &st));
+    try std.testing.expectApproxEqAbs(@as(f32, 35.8), st.cameraDistanceM().?, 0.01);
+
+    var pkt_view: [5 + 8]u8 = undefined;
+    @memcpy(pkt_view[0..5], "RREF,");
+    std.mem.writeInt(i32, pkt_view[5..9], CAMERA_BASE_INDEX + 6, .little);
+    std.mem.writeInt(u32, pkt_view[9..13], @bitCast(@as(f32, 1018.0)), .little);
+    try std.testing.expectEqual(@as(usize, 1), decodeRrefPacket(&pkt_view, &st));
+    try std.testing.expect(st.isCircleView());
 }

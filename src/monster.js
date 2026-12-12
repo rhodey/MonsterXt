@@ -195,12 +195,13 @@ class MonsterEngine extends RaftEngine {
   }
 
   execute(seq, hash, entry) {
-    const cid = this.random.cid()
+    const cid = this.nextLocalCid()
     // Reports belong to this execution, including any received before Apply finishes.
     this.reports.clear()
     this.failedReports.clear()
     this.pendingApply = {
       cid,
+      run: this.run,
       seq,
       hash,
       tickCount: this.tickCount,
@@ -537,7 +538,12 @@ class MonsterEngine extends RaftEngine {
       throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
     }
     util.validate(util.schemas.hash, reply.ramHash, 'Apply RAM hash')
-    this.ramHash = util.asBuffer(reply.ramHash)
+    const ramHash = util.asBuffer(reply.ramHash)
+    const expected = utilm.digestCmd(pending.run, receipt.seq, util.asBuffer(this.wasmId.moduleHash), ramHash, reply.outcomes)
+    if (!utilm.asBuffer(receipt.local_digest).equals(expected)) {
+      throw failure('Apply receipt digest does not match execution outcomes', Err.MONSTER_ILLEGAL)
+    }
+    this.ramHash = ramHash
     this.recordApply(receipt, reply.outcomes)
     this.appliedSeq = receipt.seq
     this.pendingApply = null
@@ -627,7 +633,7 @@ class MonsterEngine extends RaftEngine {
     }
     if (this.receiveControl(from, msg)) return
     if (msg.type === 'fwd_cmd') {
-      if (!util.isRpcCid(msg.cid)) {
+      if (!util.isCid(msg.cid)) {
         this.warn(failure(`fwd_cmd from ${from} cid is illegal`, Err.RPC_ILLEGAL))
         return
       }

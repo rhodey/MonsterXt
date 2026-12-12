@@ -438,3 +438,36 @@ test('XT_MAX_COMMANDS and XT_MAX_REQUESTS reject excess leader and forwarded com
   }
   t.end()
 })
+
+test('receiveApply rejects mismatched local_digest with MONSTER_ILLEGAL', (t) => {
+  const f = engines()
+  try {
+    f.until(() => f.leader()?.engine.admitted.size === 3)
+    const leader = f.leader()
+    const before = leader.engine.appliedSeq
+    let captured = null
+    const originalExecute = leader.engine.execute.bind(leader.engine)
+    leader.engine.execute = function (seq, hash, entry) {
+      originalExecute(seq, hash, entry)
+      captured = this.pendingApply
+    }
+    f.drop = (item) => item.to === 'apply'
+    f.submit(leader.proc.id, [1])
+    f.until(() => captured !== null)
+    const outcomes = [[0, Buffer.alloc(4, 1)]]
+    const ramHash = Buffer.alloc(16, 9)
+    const badDigest = Buffer.alloc(16, 0xaa)
+    t.throws(() => leader.engine.receiveApply({
+      type: 'ack',
+      cid: captured.cid,
+      tickCount: captured.tickCount,
+      receipt: { seq: captured.seq, entry_hash: captured.hash, local_digest: badDigest },
+      outcomes,
+      ramHash,
+    }), (err) => err.code === Err.MONSTER_ILLEGAL, 'mismatched local_digest throws MONSTER_ILLEGAL')
+    t.equal(leader.engine.appliedSeq, before, 'rejected apply does not advance appliedSeq')
+  } finally {
+    f.close()
+  }
+  t.end()
+})

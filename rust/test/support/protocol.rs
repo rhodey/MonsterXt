@@ -5,9 +5,7 @@ use monsterxt::{
     Bytes, Code, Value, engine,
     local::{Input, LocalReply, OrderedInput, StartupRequest},
     proc::{Options, Proc},
-    protocol::{
-        self, ApplyCompletion, ApplyReply, Envelope, Event, Execute, Outcome, Status, WasmId,
-    },
+    protocol::{self, ApplyCompletion, Envelope, Event, Execute, Outcome, Status, WasmId},
     rpc::{self, ApplyRequest, ReplyFields, Rpc, RpcEnvelope},
     storage::{ProcRole, Receipt},
     wire,
@@ -17,8 +15,8 @@ use std::{cell::RefCell, rc::Rc};
 pub const MODULE: [u8; 16] = [3; 16];
 pub const RAM: [u8; 16] = [4; 16];
 pub type Outputs = Vec<Envelope<Value>>;
-pub fn nonce(id: &str) -> String {
-    format!("{:032x}", u128::from_be_bytes(wire::hash(id.as_bytes())))
+pub fn nonce(id: &str) -> u64 {
+    u64::from_be_bytes(wire::hash(id.as_bytes())[..8].try_into().unwrap()).max(1)
 }
 pub fn run_id(id: &str) -> String {
     format!(
@@ -277,13 +275,14 @@ impl Protocol {
             local_digest,
         };
         let done = self.input(Input::ApplyResult {
-            reply: ApplyReply::Completion(ApplyCompletion {
-                cid: execute.cid.clone(),
+            frame: wire::encode_frame(&LocalReply::completion(ApplyCompletion {
+                cid: execute.cid,
                 tick_count: execute.tick_count,
                 receipt,
                 outcomes,
                 ram_hash: RAM,
-            }),
+            }))
+            .unwrap(),
         });
         (execute, done)
     }
@@ -447,7 +446,7 @@ pub mod owners {
                     })
                     .map_err(|e| Error::new(Code::SendError, e.to_string()))
             });
-            let (gate, mut runner) = Gate::new(
+            let (gate, runner) = Gate::new(
                 id,
                 self.ids.clone(),
                 send,
@@ -460,9 +459,7 @@ pub mod owners {
             .unwrap();
             let errors = self.faults.clone();
             let owner = format!("{id}/gate");
-            runner
-                .diagnostics()
-                .on_error(move |error| errors.borrow_mut().push((owner.clone(), error.clone())));
+            gate.on_error(move |error| errors.borrow_mut().push((owner.clone(), error.clone())));
             self.routes
                 .borrow_mut()
                 .insert(id.to_string(), gate.clone());
@@ -474,7 +471,7 @@ pub mod owners {
                         .try_send((frame, Some(role.as_str().into())))
                         .map_err(|e| Error::new(Code::SendError, e.to_string()))
                 });
-                let mut proc = Proc::new(
+                let proc = Proc::new(
                     role,
                     id,
                     self.ids.clone(),
@@ -498,7 +495,7 @@ pub mod owners {
             let ram = Rc::new(RefCell::new(vec![0; self.ram_size]));
             let calls = Rc::new(RefCell::new(Vec::new()));
             let delay = Rc::new(Cell::new(0));
-            let mut apply = Apply::new(
+            let apply = Apply::new(
                 id,
                 [1; 16],
                 Counter {

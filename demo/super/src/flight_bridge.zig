@@ -17,6 +17,7 @@ const Config = struct {
     xplane_addr: sys.SockAddrV4 = xplane.DEFAULT_ADDR,
     hz: i32 = 30,
     teleport: bool = true,
+    resume_live: bool = false,
     time_mode: xplane.TimeMode = .daylight,
     weather: xplane.WeatherPreset = .fair,
     physics_visual: ?u32 = null,
@@ -88,6 +89,7 @@ fn usage() noreturn {
         \\  --director-addr IP:PORT UDP target of demo director for mirrored events (default 127.0.0.1:49300)
         \\  --xt SPEC               Xt super-node UDP map (default 1=127.0.0.1:49101,...)
         \\  --no-teleport           Skip initial SF Bay PREL teleport
+        \\  --resume                Mid-flight respawn: skip teleport, env reset, and boot pause
         \\  --time SPEC             Time of day: daylight|morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default daylight)
         \\  --weather PRESET        Weather: clear|fair|cloudy|storm|keep (default fair)
         \\  --physics-visual N      X-Plane 3D aero force overlay level (0=off, 1=forces, 2=streamlines, ...)
@@ -133,6 +135,9 @@ pub fn main(init: std.process.Init) !void {
             try parseAddrMap(next(args, &i), &cfg.xt_addrs);
         } else if (std.mem.eql(u8, a, "--no-teleport")) {
             cfg.teleport = false;
+        } else if (std.mem.eql(u8, a, "--resume")) {
+            cfg.resume_live = true;
+            cfg.teleport = false;
         } else if (std.mem.eql(u8, a, "--time")) {
             cfg.time_mode = try xplane.parseTimeMode(next(args, &i));
         } else if (std.mem.eql(u8, a, "--weather")) {
@@ -176,13 +181,23 @@ pub fn main(init: std.process.Init) !void {
     var last_daylight_wrap_ms: u64 = 0;
     var tick: u64 = 0;
 
-    var env_applied = false;
-    var teleport_done = !cfg.teleport;
+    var env_applied = cfg.resume_live;
+    var teleport_done = !cfg.teleport or cfg.resume_live;
     var teleport_at_ms: u64 = 0;
-    var boot_pause_sent = false;
-    var ready_to_fly = false;
-    var auto_unpaused = false;
+    var boot_pause_sent = cfg.resume_live;
+    var ready_to_fly = cfg.resume_live;
+    var auto_unpaused = cfg.resume_live;
     var unpause_sent_ms: ?u64 = null;
+    var camera_dist_done = cfg.resume_live;
+    var camera_rref_subscribed = false;
+    var camera_adjust_start_ms: ?u64 = null;
+    var last_camera_step_ms: u64 = 0;
+    var camera_steps_sent: u32 = 0;
+    var camera_checkpoint_dist_m: ?f32 = null;
+    var camera_stall_checks: u32 = 0;
+    var last_camera_updates: u64 = 0;
+    var camera_settled_since_ms: ?u64 = null;
+    var last_circle_retry_ms: u64 = 0;
 
     var corrupt_node_buf: [8]u8 = undefined;
     var corrupt_node_len: usize = 0;
@@ -195,6 +210,7 @@ pub fn main(init: std.process.Init) !void {
 
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [3]posix.pollfd = undefined;
+    var last_loop_ms: u64 = sys.nowMs();
 
     while (!sys.stop_requested.load(.acquire)) {
         pollfds[0] = .{ .fd = xt_udp, .events = posix.POLL.IN, .revents = 0 };
@@ -202,6 +218,16 @@ pub fn main(init: std.process.Init) !void {
         pollfds[2] = .{ .fd = xp.fd, .events = posix.POLL.IN, .revents = 0 };
         _ = posix.poll(&pollfds, 10) catch 0;
         const t = sys.nowMs();
+        const loop_gap_ms = t -| last_loop_ms;
+        last_loop_ms = t;
+        if (loop_gap_ms >= 300) {
+            sendJson(
+                xt_udp,
+                cfg.director_addr,
+                "{{\"type\":\"bridge_stall\",\"stall_ms\":{d}}}",
+                .{loop_gap_ms},
+            );
+        }
 
         if (corrupt_node_len > 0 and t >= corrupt_until_ms) {
             corrupt_node_len = 0;
@@ -224,14 +250,14 @@ pub fn main(init: std.process.Init) !void {
                     const len = @min(n.len, corrupt_node_buf.len);
                     @memcpy(corrupt_node_buf[0..len], n[0..len]);
                     corrupt_node_len = len;
-                    corrupt_until_ms = t + parsed.value.duration_ms;
+                    corrupt_until_ms = t +| parsed.value.duration_ms;
                 }
             } else if (std.mem.eql(u8, parsed.value.type, "corrupt_imu_crc")) {
                 if (parsed.value.node) |n| {
                     const len = @min(n.len, corrupt_crc_node_buf.len);
                     @memcpy(corrupt_crc_node_buf[0..len], n[0..len]);
                     corrupt_crc_node_len = len;
-                    corrupt_crc_until_ms = t + parsed.value.duration_ms;
+                    corrupt_crc_until_ms = t +| parsed.value.duration_ms;
                 }
             } else if (std.mem.eql(u8, parsed.value.type, "ready_to_fly")) {
                 ready_to_fly = true;
@@ -277,7 +303,7 @@ pub fn main(init: std.process.Init) !void {
                         .crc32 = out.crc32,
                     });
                     if (vote.crc_bad) {
-                        if (t - last_crc_warn_ms >= 2000) {
+                        if ((t -| last_crc_warn_ms) >= 2000) {
                             last_crc_warn_ms = t;
                             std.debug.print(
                                 "[BRIDGE] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped\n",
@@ -286,7 +312,7 @@ pub fn main(init: std.process.Init) !void {
                         }
                         continue;
                     }
-                    if (vote.disagreed and t - last_disagree_warn_ms >= 2000) {
+                    if (vote.disagreed and (t -| last_disagree_warn_ms) >= 2000) {
                         last_disagree_warn_ms = t;
                         std.debug.print(
                             "[BRIDGE] ACTUATOR DISAGREE from=xt-{s} :{d} voters={d}/3 — rejected\n",
@@ -314,7 +340,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 3. Fail-safe stick centering if no fresh Xt control arrives for >500ms while flying.
-        const control_fresh = if (last_control_ms) |at| (t - at) < 500 else false;
+        const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
         if (!state.paused and !control_fresh and last_control_ms != null and !neutral_sent) {
             neutral_sent = true;
             xp.setYoke(0.0, 0.0, 0.0);
@@ -360,11 +386,11 @@ pub fn main(init: std.process.Init) !void {
                 xp.retractLandingGear();
                 xp.setCircleView();
             }
-            if (teleport_done and ready_to_fly and !auto_unpaused and (t - teleport_at_ms) >= 1500) {
+            if (teleport_done and ready_to_fly and !auto_unpaused and (t -| teleport_at_ms) >= 1500) {
                 if (!state.paused) {
                     auto_unpaused = true;
                 } else {
-                    const retry_ok = if (unpause_sent_ms) |at| (t - at) >= 1500 else true;
+                    const retry_ok = if (unpause_sent_ms) |at| (t -| at) >= 1500 else true;
                     if (retry_ok) {
                         unpause_sent_ms = t;
                         xp.setCircleView();
@@ -392,13 +418,94 @@ pub fn main(init: std.process.Init) !void {
             xp.retractLandingGear();
         }
 
+        // One-time closed-loop startup adjustment of Circle-view camera distance to match live framing.
+        if (auto_unpaused and !camera_dist_done) {
+            if (!camera_rref_subscribed) {
+                camera_rref_subscribed = true;
+                camera_adjust_start_ms = t;
+                xp.subscribeCameraDatarefs(15);
+            } else if (camera_adjust_start_ms) |start_ms| {
+                if ((t -| start_ms) >= 15_000) {
+                    camera_dist_done = true;
+                    xp.subscribeCameraDatarefs(0);
+                    if (state.cameraDistanceM()) |dist_m| {
+                        std.debug.print(
+                            "[BRIDGE] Circle camera distance timed out at {d:.1}m (target {d:.1}m, steps={d})\n",
+                            .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                        );
+                    }
+                } else if ((t -| start_ms) >= 500 and state.camera_updates != last_camera_updates) {
+                    last_camera_updates = state.camera_updates;
+                    if (state.view_type != null and !state.isCircleView()) {
+                        camera_settled_since_ms = null;
+                        if ((t -| last_circle_retry_ms) >= 500) {
+                            last_circle_retry_ms = t;
+                            xp.setCircleView();
+                        }
+                    } else if (state.cameraDistanceM()) |dist_m| {
+                        const err_m = xplane.TARGET_CIRCLE_DIST_M - dist_m;
+                        if (@abs(err_m) <= xplane.CAMERA_DIST_TOLERANCE_M) {
+                            if (camera_settled_since_ms) |since_ms| {
+                                if ((t -| since_ms) >= 500) {
+                                    camera_dist_done = true;
+                                    xp.subscribeCameraDatarefs(0);
+                                    std.debug.print(
+                                        "[BRIDGE] Circle camera distance settled at {d:.1}m (target {d:.1}m, steps={d})\n",
+                                        .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                                    );
+                                }
+                            } else {
+                                camera_settled_since_ms = t;
+                            }
+                        } else {
+                            camera_settled_since_ms = null;
+                            if (camera_steps_sent >= 150) {
+                                camera_dist_done = true;
+                                xp.subscribeCameraDatarefs(0);
+                                std.debug.print(
+                                    "[BRIDGE] Circle camera distance stopped at {d:.1}m (target {d:.1}m, steps={d})\n",
+                                    .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                                );
+                            } else if ((t -| last_camera_step_ms) >= 100) {
+                                if (camera_steps_sent > 0 and camera_steps_sent % 10 == 0) {
+                                    if (camera_checkpoint_dist_m) |prev_dist| {
+                                        if (@abs(dist_m - prev_dist) < 0.05) {
+                                            camera_stall_checks += 1;
+                                            if (camera_stall_checks >= 3) {
+                                                camera_dist_done = true;
+                                                xp.subscribeCameraDatarefs(0);
+                                                std.debug.print(
+                                                    "[BRIDGE] Circle camera distance stalled at {d:.1}m (target {d:.1}m, steps={d})\n",
+                                                    .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                                                );
+                                            }
+                                        } else {
+                                            camera_stall_checks = 0;
+                                        }
+                                    }
+                                    camera_checkpoint_dist_m = dist_m;
+                                }
+                                if (!camera_dist_done) {
+                                    if (camera_checkpoint_dist_m == null) camera_checkpoint_dist_m = dist_m;
+                                    last_camera_step_ms = t;
+                                    camera_steps_sent += 1;
+                                    const fast = @abs(err_m) > 4.0;
+                                    if (err_m > 0) xp.dollyCameraBack(fast) else xp.dollyCameraForward(fast);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Capture each active tank's initial fuel mass and top up every 30s so long demos never run dry.
         for (0..xplane.FUEL_TANK_COUNT) |ti| {
             if (state.fuel_kg[ti] > target_fuel_kg[ti]) {
                 target_fuel_kg[ti] = state.fuel_kg[ti];
             }
         }
-        if ((t - last_refuel_ms) >= 30_000) {
+        if ((t -| last_refuel_ms) >= 30_000) {
             last_refuel_ms = t;
             xp.topUpFuel(target_fuel_kg);
         }
@@ -407,7 +514,7 @@ pub fn main(init: std.process.Init) !void {
         // (13h 20m of continuous daylight), then jump smoothly back to 7:00 AM PDT with no pause/reload.
         if (cfg.time_mode == .daylight) {
             if (state.zulu_time_sec) |zulu_sec| {
-                if (xplane.isOutsideSfDaylight(zulu_sec) and (t - last_daylight_wrap_ms) >= 5_000) {
+                if (xplane.isOutsideSfDaylight(zulu_sec) and (t -| last_daylight_wrap_ms) >= 5_000) {
                     last_daylight_wrap_ms = t;
                     xp.setTimeOfDay(xplane.SF_DAYLIGHT_START_UTC_SEC, xplane.SF_DAYLIGHT_DATE_DAYS);
                     std.debug.print("[BRIDGE] Daylight cycle wrap: 8:20 PM PDT -> 7:00 AM PDT (June 21)\n", .{});
@@ -420,7 +527,7 @@ pub fn main(init: std.process.Init) !void {
 
         const default_dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
         const wall_dt_s: f32 = if (last_step_ms) |prev|
-            @as(f32, @floatFromInt(@max(t - prev, 1))) / 1000.0
+            @as(f32, @floatFromInt(@max(t -| prev, 1))) / 1000.0
         else
             default_dt_s;
         last_step_ms = t;

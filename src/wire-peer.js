@@ -2,7 +2,7 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { BinaryReader } from '@bufbuild/protobuf/wire'
 import { PeerSchema, GatePeerSchema } from './proto/peer_pb.js'
 import * as Err from './error.js'
-import { asBuffer, FRAME_CHK_BYTES, isRun, isRpcCid } from './util.js'
+import { asBuffer, FRAME_CHK_BYTES, isRun, isCid } from './util.js'
 import { maxFrameBytes } from './wire.js'
 
 const bodyCases = new Map(PeerSchema.oneofs[0].fields.map(field => [field.name, field.localName]))
@@ -37,7 +37,7 @@ function bigIntToNonce64(value) {
 }
 
 function rpcCid(value) {
-  if (!isRpcCid(value)) illegal('invalid peer cid')
+  if (!isCid(value)) illegal('invalid peer cid')
   return value
 }
 

@@ -158,7 +158,7 @@ class MonsterProc extends EventEmitter {
     this._emitSafe('close')
   }
 
-  _input(message, clusterMessage, warning) {
+  _input(message, clusterMessage, warning, applyReply) {
     if (message.tickCount !== this.tickCount + 1n || message.timems < this.executor.timems) {
       throw new Err.ErrorWithCode('Proc input order is illegal', Err.MONSTER_ILLEGAL)
     }
@@ -177,7 +177,7 @@ class MonsterProc extends EventEmitter {
           break
         case 'append': this.engine.submit(message.clientId, message.items); break
         case 'drain': this.engine.drain(message.clientId); break
-        case 'apply_result': this.engine.receiveApply(message.reply); break
+        case 'apply_result': this.engine.receiveApply(applyReply); break
         case 'repair_install_result': this.engine.repairTarget.onInstalled(message.reply); break
         case 'repair_ram_pin_result': this.engine.receiveRepairRamPinResult(message.reply); break
         case 'repair_ram_stage_result': this.engine.repairTarget.onRamStaged(message.reply); break
@@ -264,7 +264,7 @@ class MonsterProc extends EventEmitter {
         if (!utilm.isInputType(message.type) || message.type === 'start') {
           throw new Err.ErrorWithCode('Proc startup is complete', Err.MONSTER_ILLEGAL)
         }
-        this._input(message, parsed.clusterMessage, parsed.warning)
+        this._input(message, parsed.clusterMessage, parsed.warning, parsed.applyReply)
       }
     } catch (err) {
       if (this._stopped) { return }

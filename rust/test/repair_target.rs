@@ -134,7 +134,7 @@ fn empty_ram_is_staged_once_and_confirmation_retries_until_total_deadline() {
     let msg = named(&install, "repair_install").unwrap();
     let request = RepairIdentity {
         ram_hash: RAM,
-        cid: field(&msg, "cid").unwrap().as_str().unwrap().into(),
+        cid: field(&msg, "cid").unwrap().as_u64().unwrap(),
         run: run_id("a"),
         seq: 3,
     };
@@ -159,7 +159,7 @@ fn duplicate_repair_instruction_after_confirmation_only_repeats_confirmation() {
     let out = p.input(Input::Repair(RepairInput::RepairInstallResult {
         reply: RepairIdentity {
             ram_hash: RAM,
-            cid: field(&msg, "cid").unwrap().as_str().unwrap().into(),
+            cid: field(&msg, "cid").unwrap().as_u64().unwrap(),
             run: run_id("a"),
             seq: 3,
         },

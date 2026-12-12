@@ -1,5 +1,9 @@
 #![allow(dead_code)] // Shared by separate binaries, each using its own role helpers.
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use bytes::Bytes;
 use monsterxt::{
     error::{Code, Error, Result},

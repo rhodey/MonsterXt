@@ -10,20 +10,20 @@ const repairBeginSchema = z.looseObject({
   repairNonce: schemas.run
 })
 const clusterRequests = {
-  repair_request: z.looseObject({ cid: schemas.rpcCid, repairNonce: schemas.run }),
-  repair_status: z.looseObject({ cid: schemas.rpcCid, seq: schemas.nonnegativeSeq.nullable().optional(), repairNonce: schemas.run }),
+  repair_request: z.looseObject({ cid: schemas.cid, repairNonce: schemas.run }),
+  repair_status: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq.nullable().optional(), repairNonce: schemas.run }),
   repair_read: z.looseObject({
-    cid: schemas.rpcCid,
+    cid: schemas.cid,
     seq: schemas.nonnegativeSeq,
     source: z.enum(['db1', 'ram']),
     start: z.number().int().min(0),
     count: z.number().int().min(1),
     repairNonce: schemas.run
   }),
-  repair_installed: z.looseObject({ cid: schemas.rpcCid, seq: schemas.nonnegativeSeq, repairNonce: schemas.run }),
+  repair_installed: z.looseObject({ cid: schemas.cid, seq: schemas.nonnegativeSeq, repairNonce: schemas.run }),
   repair_cancel: z.looseObject({ seq: schemas.nonnegativeSeq.nullable().optional(), repairNonce: schemas.run }),
   repair_report: z.looseObject({
-    cid: schemas.rpcCid,
+    cid: schemas.cid,
     seq: schemas.nonnegativeSeq,
     checkpointDigest: schemas.digest
   })
