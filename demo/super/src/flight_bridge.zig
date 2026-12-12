@@ -188,6 +188,16 @@ pub fn main(init: std.process.Init) !void {
     var ready_to_fly = cfg.resume_live;
     var auto_unpaused = cfg.resume_live;
     var unpause_sent_ms: ?u64 = null;
+    var camera_dist_done = cfg.resume_live;
+    var camera_rref_subscribed = false;
+    var camera_adjust_start_ms: ?u64 = null;
+    var last_camera_step_ms: u64 = 0;
+    var camera_steps_sent: u32 = 0;
+    var camera_checkpoint_dist_m: ?f32 = null;
+    var camera_stall_checks: u32 = 0;
+    var last_camera_updates: u64 = 0;
+    var camera_settled_since_ms: ?u64 = null;
+    var last_circle_retry_ms: u64 = 0;
 
     var corrupt_node_buf: [8]u8 = undefined;
     var corrupt_node_len: usize = 0;
@@ -406,6 +416,87 @@ pub fn main(init: std.process.Init) !void {
         if (!gear_retracted) {
             gear_retracted = true;
             xp.retractLandingGear();
+        }
+
+        // One-time closed-loop startup adjustment of Circle-view camera distance to match live framing.
+        if (auto_unpaused and !camera_dist_done) {
+            if (!camera_rref_subscribed) {
+                camera_rref_subscribed = true;
+                camera_adjust_start_ms = t;
+                xp.subscribeCameraDatarefs(15);
+            } else if (camera_adjust_start_ms) |start_ms| {
+                if ((t -| start_ms) >= 15_000) {
+                    camera_dist_done = true;
+                    xp.subscribeCameraDatarefs(0);
+                    if (state.cameraDistanceM()) |dist_m| {
+                        std.debug.print(
+                            "[BRIDGE] Circle camera distance timed out at {d:.1}m (target {d:.1}m, steps={d})\n",
+                            .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                        );
+                    }
+                } else if ((t -| start_ms) >= 500 and state.camera_updates != last_camera_updates) {
+                    last_camera_updates = state.camera_updates;
+                    if (state.view_type != null and !state.isCircleView()) {
+                        camera_settled_since_ms = null;
+                        if ((t -| last_circle_retry_ms) >= 500) {
+                            last_circle_retry_ms = t;
+                            xp.setCircleView();
+                        }
+                    } else if (state.cameraDistanceM()) |dist_m| {
+                        const err_m = xplane.TARGET_CIRCLE_DIST_M - dist_m;
+                        if (@abs(err_m) <= xplane.CAMERA_DIST_TOLERANCE_M) {
+                            if (camera_settled_since_ms) |since_ms| {
+                                if ((t -| since_ms) >= 500) {
+                                    camera_dist_done = true;
+                                    xp.subscribeCameraDatarefs(0);
+                                    std.debug.print(
+                                        "[BRIDGE] Circle camera distance settled at {d:.1}m (target {d:.1}m, steps={d})\n",
+                                        .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                                    );
+                                }
+                            } else {
+                                camera_settled_since_ms = t;
+                            }
+                        } else {
+                            camera_settled_since_ms = null;
+                            if (camera_steps_sent >= 150) {
+                                camera_dist_done = true;
+                                xp.subscribeCameraDatarefs(0);
+                                std.debug.print(
+                                    "[BRIDGE] Circle camera distance stopped at {d:.1}m (target {d:.1}m, steps={d})\n",
+                                    .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                                );
+                            } else if ((t -| last_camera_step_ms) >= 100) {
+                                if (camera_steps_sent > 0 and camera_steps_sent % 10 == 0) {
+                                    if (camera_checkpoint_dist_m) |prev_dist| {
+                                        if (@abs(dist_m - prev_dist) < 0.05) {
+                                            camera_stall_checks += 1;
+                                            if (camera_stall_checks >= 3) {
+                                                camera_dist_done = true;
+                                                xp.subscribeCameraDatarefs(0);
+                                                std.debug.print(
+                                                    "[BRIDGE] Circle camera distance stalled at {d:.1}m (target {d:.1}m, steps={d})\n",
+                                                    .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                                                );
+                                            }
+                                        } else {
+                                            camera_stall_checks = 0;
+                                        }
+                                    }
+                                    camera_checkpoint_dist_m = dist_m;
+                                }
+                                if (!camera_dist_done) {
+                                    if (camera_checkpoint_dist_m == null) camera_checkpoint_dist_m = dist_m;
+                                    last_camera_step_ms = t;
+                                    camera_steps_sent += 1;
+                                    const fast = @abs(err_m) > 4.0;
+                                    if (err_m > 0) xp.dollyCameraBack(fast) else xp.dollyCameraForward(fast);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Capture each active tank's initial fuel mass and top up every 30s so long demos never run dry.
