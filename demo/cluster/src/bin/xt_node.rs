@@ -34,7 +34,7 @@ use std::{
     net::{SocketAddr, UdpSocket as StdUdpSocket},
     os::fd::RawFd,
     panic::AssertUnwindSafe,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -171,10 +171,10 @@ fn parent_lifetime(args: &ChildArgs) -> Result<ParentLifetime> {
     Ok(unsafe { ParentLifetime::from_inherited(args.parent_fd) }?)
 }
 
-fn read_worker_pids(dir: &Path) -> WorkerPids {
+fn read_worker_pids(namespace: &IpcNamespace) -> WorkerPids {
     let mut workers = BTreeMap::new();
     for role in COMPONENTS {
-        if let Ok(text) = std::fs::read_to_string(dir.join(format!("{role}.pid")))
+        if let Ok(text) = std::fs::read_to_string(namespace.directory.join(format!("{role}.pid")))
             && let Ok(pid) = text.trim().parse::<u32>()
         {
             workers.insert((*role).to_string(), pid);
@@ -182,7 +182,8 @@ fn read_worker_pids(dir: &Path) -> WorkerPids {
     }
     WorkerPids {
         node_pid: std::process::id(),
-        ipc_dir: dir.to_string_lossy().into_owned(),
+        ipc_dir: namespace.directory.to_string_lossy().into_owned(),
+        ipc_prefix: namespace.prefix.clone(),
         workers,
     }
 }
@@ -414,19 +415,19 @@ async fn setup_attempt(
     id: String,
     wasm_path: PathBuf,
     cluster: ClusterMode,
-    active_ipc_dir: Rc<RefCell<Option<PathBuf>>>,
+    active_ipc: Rc<RefCell<Option<IpcNamespace>>>,
     sink: EventSink,
     last_stop_at: Rc<Cell<Option<Instant>>>,
 ) -> Result<Setup> {
     let setup_t0 = Instant::now();
-    if let Some(prev) = active_ipc_dir.borrow_mut().take() {
-        let _ = std::fs::remove_dir_all(&prev);
+    if let Some(prev) = active_ipc.borrow_mut().take() {
+        let _ = cleanup_namespace(&prev);
+        let _ = std::fs::remove_dir_all(&prev.directory);
     }
     let prefix = format!("mxt-demo-{id}-");
     let directory = tempfile::Builder::new()
         .prefix(&prefix)
         .tempdir_in("/tmp")?;
-    *active_ipc_dir.borrow_mut() = Some(directory.path().to_path_buf());
 
     let mut entropy = [0u8; 8];
     getrandom::fill(&mut entropy).map_err(|e| error(e.to_string()))?;
@@ -435,6 +436,10 @@ async fn setup_attempt(
         directory: directory.path().to_owned(),
         prefix: format!("mxtd{suffix}_"),
     };
+    *active_ipc.borrow_mut() = Some(namespace.clone());
+    if let ClusterMode::SuperProxy(ref link) = cluster {
+        link.publish_worker_pids(&read_worker_pids(&namespace));
+    }
 
     let mut tcp = match &cluster {
         ClusterMode::DirectTcp(peers) => {
@@ -834,7 +839,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
             )
         };
 
-    let active_ipc_dir: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let active_ipc: Rc<RefCell<Option<IpcNamespace>>> = Rc::new(RefCell::new(None));
     let active_gate: Rc<RefCell<Option<Gate>>> = Rc::new(RefCell::new(None));
     let last_append_meta: Rc<Cell<(i64, u64, u32)>> = Rc::new(Cell::new((-1, 0, 0)));
     let last_stop_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
@@ -842,7 +847,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let factory_id = id.clone();
     let factory_wasm = wasm_path.clone();
     let factory_cluster = cluster_mode.clone();
-    let factory_ipc = active_ipc_dir.clone();
+    let factory_ipc = active_ipc.clone();
     let factory_sink = sink.clone();
     let factory_stop_at = last_stop_at.clone();
 
@@ -874,7 +879,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let open_gate_slot = active_gate.clone();
     let open_id = id.clone();
     let open_sink = sink.clone();
-    let open_ipc = active_ipc_dir.clone();
+    let open_ipc = active_ipc.clone();
     let open_super = super_link_opt.clone();
     let open_tick_meta = last_append_meta.clone();
     let open_stop_at = last_stop_at.clone();
@@ -893,8 +898,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
         }
         *open_gate_slot.borrow_mut() = Some(gate.clone());
 
-        if let (Some(link), Some(dir)) = (&open_super, open_ipc.borrow().as_ref()) {
-            link.publish_worker_pids(&read_worker_pids(dir));
+        if let (Some(link), Some(ns)) = (&open_super, open_ipc.borrow().as_ref()) {
+            link.publish_worker_pids(&read_worker_pids(ns));
         }
 
         let s = open_sink.clone();
@@ -985,7 +990,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     // Mode A (Direct UDP): receive IMU/RF/fault commands directly over UDP.
     let udp_rx_task = udp_rx_opt.map(|rx_sock| {
         let rx_gate = active_gate.clone();
-        let rx_ipc = active_ipc_dir.clone();
+        let rx_ipc = active_ipc.clone();
         let rx_sink = sink.clone();
         let rx_id = id.clone();
         tokio::task::spawn_local(async move {
@@ -1026,8 +1031,9 @@ async fn run_parent(args: &[String]) -> Result<()> {
                         }
                     }
                     SimToNode::InjectBitflip => {
-                        if let Some(dir) = rx_ipc.borrow().as_ref()
-                            && let Ok(text) = std::fs::read_to_string(dir.join("apply.pid"))
+                        if let Some(ns) = rx_ipc.borrow().as_ref()
+                            && let Ok(text) =
+                                std::fs::read_to_string(ns.directory.join("apply.pid"))
                             && let Ok(pid) = text.trim().parse::<libc::pid_t>()
                         {
                             unsafe {

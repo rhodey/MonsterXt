@@ -21,6 +21,7 @@ pub fn installStopSignals() void {
     };
     posix.sigaction(.INT, &act, null);
     posix.sigaction(.TERM, &act, null);
+    posix.sigaction(.HUP, &act, null);
 
     // Ignore SIGPIPE so dead peer sockets return EPIPE instead of killing us.
     const ign = posix.Sigaction{
@@ -339,6 +340,41 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
     return fd;
 }
 
+extern "c" fn shm_unlink(name: [*:0]const u8) c_int;
+extern "c" fn shm_open(name: [*:0]const u8, oflag: c_int, ...) c_int;
+
+/// On macOS, sweep iceoryx2 `/tmp/<prefix>*.shm_state` trampolines and unlink
+/// their underlying POSIX shared-memory objects. No-op on non-macOS platforms.
+pub fn cleanupShmPrefix(io: std.Io, prefix: []const u8) void {
+    if (builtin.os.tag != .macos) return;
+    if (prefix.len == 0) return;
+
+    var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
+    defer tmp.close(io);
+    var it = tmp.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, prefix) or
+            !std.mem.endsWith(u8, entry.name, ".shm_state"))
+        {
+            continue;
+        }
+        if (tmp.openFile(io, entry.name, .{})) |file| {
+            defer file.close(io);
+            var buf: [33]u8 = @splat(0);
+            const n_raw = c.read(file.handle, &buf, buf.len);
+            if (n_raw > 0) {
+                const n: usize = @intCast(n_raw);
+                const nul = std.mem.indexOfScalar(u8, buf[0..n], 0) orelse @min(n, 32);
+                if (nul > 0) {
+                    buf[nul] = 0;
+                    _ = shm_unlink(@ptrCast(&buf));
+                }
+            }
+        } else |_| {}
+        tmp.deleteFile(io, entry.name) catch {};
+    }
+}
+
 test "nowMs is strictly non-decreasing" {
     var prev = nowMs();
     try std.testing.expect(prev > 0);
@@ -347,4 +383,59 @@ test "nowMs is strictly non-decreasing" {
         try std.testing.expect(cur >= prev);
         prev = cur;
     }
+}
+
+test "cleanupShmPrefix unlinks matching macOS shm_state without touching other prefixes" {
+    if (builtin.os.tag != .macos) return;
+    const io = std.testing.io;
+    const pid = c.getpid();
+
+    var shm_name_buf: [32]u8 = @splat(0);
+    const shm_name = try std.fmt.bufPrint(shm_name_buf[0..31], "mxt_ztest_{d}", .{pid});
+    const shm_name_z: [*:0]const u8 = @ptrCast(shm_name_buf[0..shm_name.len :0]);
+
+    const oflag_create: c_int = @bitCast(posix.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true });
+    const fd = shm_open(shm_name_z, oflag_create, @as(c_uint, 0o600));
+    try std.testing.expect(fd >= 0);
+    closeFd(fd);
+
+    var target_pfx_buf: [32]u8 = undefined;
+    const target_pfx = try std.fmt.bufPrint(&target_pfx_buf, "mxtzt{d}_", .{pid});
+    var other_pfx_buf: [32]u8 = undefined;
+    const other_pfx = try std.fmt.bufPrint(&other_pfx_buf, "mxtzo{d}_", .{pid});
+
+    var target_file_buf: [64]u8 = undefined;
+    const target_file = try std.fmt.bufPrint(&target_file_buf, "{s}seg.shm_state", .{target_pfx});
+    var other_file_buf: [64]u8 = undefined;
+    const other_file = try std.fmt.bufPrint(&other_file_buf, "{s}keep.shm_state", .{other_pfx});
+
+    var tmp = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    defer tmp.close(io);
+    defer tmp.deleteFile(io, target_file) catch {};
+    defer tmp.deleteFile(io, other_file) catch {};
+
+    var payload: [37]u8 = @splat(0);
+    @memcpy(payload[0..shm_name.len], shm_name);
+    {
+        const f = try tmp.createFile(io, target_file, .{});
+        defer f.close(io);
+        _ = c.write(f.handle, &payload, payload.len);
+    }
+    {
+        const f = try tmp.createFile(io, other_file, .{});
+        defer f.close(io);
+        _ = c.write(f.handle, "keep", 4);
+    }
+
+    cleanupShmPrefix(io, target_pfx);
+
+    // Matching .shm_state file and its kernel POSIX shm object must both be gone.
+    try std.testing.expectError(error.FileNotFound, tmp.openFile(io, target_file, .{}));
+    const oflag_rdonly: c_int = @bitCast(posix.O{ .ACCMODE = .RDONLY });
+    const reopen = shm_open(shm_name_z, oflag_rdonly, @as(c_uint, 0));
+    try std.testing.expectEqual(@as(c_int, -1), reopen);
+
+    // Unrelated prefix must remain untouched.
+    const kept = try tmp.openFile(io, other_file, .{});
+    kept.close(io);
 }

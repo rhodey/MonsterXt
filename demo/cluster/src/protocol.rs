@@ -227,5 +227,6 @@ pub struct PollFtReply {
 pub struct WorkerPids {
     pub node_pid: u32,
     pub ipc_dir: String,
+    pub ipc_prefix: String,
     pub workers: std::collections::BTreeMap<String, u32>,
 }

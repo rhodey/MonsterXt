@@ -106,6 +106,10 @@ const SuperNode = struct {
     child_fd: ?sys.fd_t = null,
     child_buf: wire.StreamBuf = .{},
     workers: WorkerPidMap = .{},
+    ipc_dir_buf: [128]u8 = undefined,
+    ipc_dir_len: usize = 0,
+    ipc_prefix_buf: [64]u8 = undefined,
+    ipc_prefix_len: usize = 0,
 
     // Cluster peer links (outbound TCP or full-duplex UART) + inbound TCP peers.
     peers: std.ArrayList(PeerLink) = .empty,
@@ -133,6 +137,7 @@ const SuperNode = struct {
     fn deinit(self: *SuperNode) void {
         self.thawFrozen();
         self.stopChildGraceful();
+        self.cleanupDeadIpc();
 
         if (self.child_fd) |fd| sys.closeFd(fd);
         self.child_buf.deinit(self.alloc);
@@ -184,8 +189,28 @@ const SuperNode = struct {
         }
     }
 
+    /// Sweep macOS iceoryx2 `.shm_state` trampolines and tempdir for an exited child.
+    fn cleanupDeadIpc(self: *SuperNode) void {
+        if (self.ipc_prefix_len > 0) {
+            sys.cleanupShmPrefix(self.io, self.ipc_prefix_buf[0..self.ipc_prefix_len]);
+            self.ipc_prefix_len = 0;
+        }
+        if (self.ipc_dir_len > 0) {
+            const dir_path = self.ipc_dir_buf[0..self.ipc_dir_len];
+            if (std.mem.startsWith(u8, dir_path, "/tmp/")) {
+                if (std.Io.Dir.openDirAbsolute(self.io, "/tmp", .{})) |tmp_dir| {
+                    var tmp = tmp_dir;
+                    defer tmp.close(self.io);
+                    tmp.deleteTree(self.io, dir_path[5..]) catch {};
+                } else |_| {}
+            }
+            self.ipc_dir_len = 0;
+        }
+    }
+
     fn spawnChild(self: *SuperNode) !void {
         if (self.child_pid != null) return;
+        self.cleanupDeadIpc();
         self.cleanupNodeIpcDirs();
 
         var super_addr_buf: [64]u8 = undefined;
@@ -239,7 +264,10 @@ const SuperNode = struct {
         self.workers.killAll(.KILL);
         if (self.child_pid) |pid| {
             sys.killPid(pid, .KILL);
-            _ = sys.reapNonBlock(pid);
+            if (sys.reapNonBlock(pid)) {
+                self.child_pid = null;
+                self.cleanupDeadIpc();
+            }
         }
         self.workers.clear();
         self.dropChildSocket();
@@ -258,6 +286,7 @@ const SuperNode = struct {
             while (sys.nowMs() < deadline) {
                 if (sys.reapNonBlock(pid)) {
                     self.child_pid = null;
+                    self.cleanupDeadIpc();
                     return;
                 }
                 sys.sleepMs(20);
@@ -266,6 +295,7 @@ const SuperNode = struct {
             sys.killPid(pid, .KILL);
             _ = sys.reapNonBlock(pid);
             self.child_pid = null;
+            self.cleanupDeadIpc();
         }
     }
 
@@ -285,6 +315,7 @@ const SuperNode = struct {
                 self.child_pid = null;
                 self.frozen = null;
                 self.workers.clear();
+                self.cleanupDeadIpc();
                 if (self.node_enabled and self.next_spawn_ms <= now) {
                     self.next_spawn_ms = now + 75;
                 }
@@ -603,6 +634,8 @@ const SuperNode = struct {
         };
         const WirePids = struct {
             node_pid: u32 = 0,
+            ipc_dir: ?[]const u8 = null,
+            ipc_prefix: ?[]const u8 = null,
             workers: WorkersObj = .{},
         };
         const parsed = std.json.parseFromSlice(WirePids, self.alloc, json_bytes, .{
@@ -616,6 +649,18 @@ const SuperNode = struct {
         self.workers.procB = @intCast(p.workers.procB orelse 0);
         self.workers.procC = @intCast(p.workers.procC orelse 0);
         self.workers.apply = @intCast(p.workers.apply orelse 0);
+        if (p.ipc_dir) |dir| {
+            if (dir.len > 0 and dir.len <= self.ipc_dir_buf.len) {
+                @memcpy(self.ipc_dir_buf[0..dir.len], dir);
+                self.ipc_dir_len = dir.len;
+            }
+        }
+        if (p.ipc_prefix) |pfx| {
+            if (pfx.len > 0 and pfx.len <= self.ipc_prefix_buf.len) {
+                @memcpy(self.ipc_prefix_buf[0..pfx.len], pfx);
+                self.ipc_prefix_len = pfx.len;
+            }
+        }
     }
 
     fn handleBridgePacket(self: *SuperNode, raw: []const u8, now: u64) void {
@@ -777,6 +822,7 @@ const SuperNode = struct {
                     self.frozen = null;
                     self.workers.clear();
                     self.dropChildSocket();
+                    self.cleanupDeadIpc();
                     if (self.node_enabled and self.next_spawn_ms <= now) {
                         self.next_spawn_ms = now + 75;
                     }

@@ -42,7 +42,7 @@ rsync -az \
 
 echo "Starting demo on $host under caffeinate -dimsu ($*)..."
 set +e
-ssh -t "$host" "cd ~/dev/nitro/monsterxt && caffeinate -dimsu ./demo/super/zig-out/bin/demo $* 2>&1 | tee log.txt"
+ssh -t "$host" "cd ~/dev/nitro/monsterxt && caffeinate -dimsu ./demo/super/zig-out/bin/demo $* 2>&1 | tee -i log.txt"
 rc=$?
 set -e
 

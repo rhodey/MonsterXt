@@ -659,6 +659,8 @@ fn spawnFlightBridge(
 }
 
 fn cleanupDemoTmpDirs(io: std.Io) void {
+    sys.cleanupShmPrefix(io, "mxtd");
+    sys.cleanupShmPrefix(io, "mftd");
     var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
     defer tmp.close(io);
     var it = tmp.iterate();
