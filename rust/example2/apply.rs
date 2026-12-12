@@ -26,7 +26,7 @@ async fn run() -> Result<()> {
         Box::new(move |_, frame| sender.send(frame).map_err(common::send_error));
 
     let wasm = std::fs::read(&args.wasm_path)?;
-    let mut apply = Apply::wasm(&args.id, &wasm)?;
+    let apply = Apply::wasm(&args.id, &wasm)?;
     let id = args.id.clone();
 
     apply.diagnostics().on_error(move |error| {

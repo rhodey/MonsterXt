@@ -68,10 +68,10 @@ async fn run() -> Result<()> {
             )
         });
 
-        let (gate, mut driver) = Gate::new(id, ids.clone(), send, local_send, Default::default())?;
+        let (gate, driver) = Gate::new(id, ids.clone(), send, local_send, Default::default())?;
 
         let name = id.clone();
-        driver.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             eprintln!("{name}/gate: {error}");
         });
 
@@ -94,7 +94,7 @@ async fn run() -> Result<()> {
                         deliver(&to_gate, (frame, Some(role.as_str().into())))
                     });
 
-                    let mut proc = Proc::new(role, &node, nodes, local_send, Default::default())?;
+                    let proc = Proc::new(role, &node, nodes, local_send, Default::default())?;
                     proc.diagnostics.on_error(move |error| {
                         eprintln!("{node}/{}: {error}", role.as_str());
                     });
@@ -119,7 +119,7 @@ async fn run() -> Result<()> {
                     Box::new(move |_, frame| deliver(&to_gate, (frame, Some("apply".into()))));
 
                 let wasm = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/target/step.wasm"))?;
-                let mut apply = Apply::wasm(&node, &wasm)?;
+                let apply = Apply::wasm(&node, &wasm)?;
                 apply.diagnostics().on_error(move |error| {
                     eprintln!("{node}/apply: {error}");
                 });

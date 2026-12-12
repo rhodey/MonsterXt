@@ -124,7 +124,7 @@ async fn member() -> Result<()> {
         _ => GateOptions::default(),
     };
     let mut terminate = signal(SignalKind::terminate())?;
-    let (supervisor, mut driver) = Supervisor::new(
+    let (supervisor, driver) = Supervisor::new(
         move || {
             setup::setup_with_options(
                 id.clone(),
@@ -136,9 +136,7 @@ async fn member() -> Result<()> {
         },
         SupervisorOptions::default(),
     )?;
-    driver
-        .diagnostics()
-        .on_error(|err| eprintln!("supervisor: {err}"));
+    supervisor.on_error(|err| eprintln!("supervisor: {err}"));
     let driver = tokio::task::spawn_local(driver.run());
     let work = async {
         supervisor.open().await?;

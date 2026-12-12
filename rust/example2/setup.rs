@@ -177,10 +177,10 @@ pub async fn setup_with_options(
 
         let nodes = common::NODES.iter().map(|id| (*id).to_owned()).collect();
 
-        let (gate, mut driver) = Gate::new(&id, nodes, send, local_send, gate_options)?;
+        let (gate, driver) = Gate::new(&id, nodes, send, local_send, gate_options)?;
 
         let diagnostic_id = id.clone();
-        driver.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             eprintln!("{diagnostic_id}/gate: {error}");
         });
 

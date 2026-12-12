@@ -490,7 +490,7 @@ fn real_guest_trap_is_fatal_without_a_rejected_outcome() {
 fn execution_error_reply_is_attempted_before_fatal_listeners() {
     run(async {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let mut apply = owner(Counter {
+        let apply = owner(Counter {
             trap: true,
             ..Default::default()
         });
@@ -618,7 +618,7 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
     // Warning listener panic on bad sender in run() must return Err (not Ok(())) and exit.
     run(async {
         use monsterxt::local::SendFrame;
-        let mut apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
+        let apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
         apply
             .diagnostics()
             .on_warn(|_| panic!("bad sender warn boom"));

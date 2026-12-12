@@ -446,7 +446,7 @@ pub mod owners {
                     })
                     .map_err(|e| Error::new(Code::SendError, e.to_string()))
             });
-            let (gate, mut runner) = Gate::new(
+            let (gate, runner) = Gate::new(
                 id,
                 self.ids.clone(),
                 send,
@@ -459,9 +459,7 @@ pub mod owners {
             .unwrap();
             let errors = self.faults.clone();
             let owner = format!("{id}/gate");
-            runner
-                .diagnostics()
-                .on_error(move |error| errors.borrow_mut().push((owner.clone(), error.clone())));
+            gate.on_error(move |error| errors.borrow_mut().push((owner.clone(), error.clone())));
             self.routes
                 .borrow_mut()
                 .insert(id.to_string(), gate.clone());
@@ -473,7 +471,7 @@ pub mod owners {
                         .try_send((frame, Some(role.as_str().into())))
                         .map_err(|e| Error::new(Code::SendError, e.to_string()))
                 });
-                let mut proc = Proc::new(
+                let proc = Proc::new(
                     role,
                     id,
                     self.ids.clone(),
@@ -497,7 +495,7 @@ pub mod owners {
             let ram = Rc::new(RefCell::new(vec![0; self.ram_size]));
             let calls = Rc::new(RefCell::new(Vec::new()));
             let delay = Rc::new(Cell::new(0));
-            let mut apply = Apply::new(
+            let apply = Apply::new(
                 id,
                 [1; 16],
                 Counter {

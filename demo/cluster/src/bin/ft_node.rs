@@ -363,7 +363,7 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     });
 
     let nodes = NODES.iter().map(|id| (*id).to_owned()).collect();
-    let mut proc = Proc::new(
+    let proc = Proc::new(
         role,
         &args.id,
         nodes,
@@ -425,7 +425,7 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
     let local_send: SendFrame = Box::new(move |_, frame| sender.send(frame).map_err(send_error));
 
     let cb = apply_sync(|db, command, _| apply_sql(db, command));
-    let mut apply = Apply::new(&args.id, args.data_dir, cb)?;
+    let apply = Apply::new(&args.id, args.data_dir, cb)?;
 
     let id = args.id.clone();
     apply.diagnostics().on_error(move |err| {
@@ -604,11 +604,9 @@ async fn setup_attempt(
             s.send(frame).map_err(send_error)
         });
         let nodes = NODES.iter().map(|n| (*n).to_owned()).collect();
-        let (gate, mut driver) = Gate::new(&id, nodes, send, local_send, gate_options())?;
+        let (gate, driver) = Gate::new(&id, nodes, send, local_send, gate_options())?;
         let diag_id = id.clone();
-        driver
-            .diagnostics()
-            .on_error(move |err| eprintln!("[ft-{diag_id}/gate] {err}"));
+        gate.on_error(move |err| eprintln!("[ft-{diag_id}/gate] {err}"));
 
         Ok((endpoints_list, senders, lifetime, children, gate, driver))
     })();
@@ -961,7 +959,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let factory_sink = sink.clone();
     let factory_stop_at = last_stop_at.clone();
 
-    let (supervisor, mut driver) = Supervisor::new(
+    let (supervisor, driver) = Supervisor::new(
         move || {
             setup_attempt(
                 factory_id.clone(),
@@ -980,7 +978,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
     let diag_id = id.clone();
     let diag_sink = sink.clone();
-    driver.diagnostics().on_error(move |err| {
+    supervisor.on_error(move |err| {
         eprintln!("[ft-{diag_id}/supervisor] {err}");
         diag_sink.emit(&FtToSim::Fault {
             from: diag_id.clone(),

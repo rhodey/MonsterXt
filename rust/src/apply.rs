@@ -15,7 +15,7 @@ use crate::{
 use bytes::Bytes;
 use futures_util::FutureExt;
 use std::{
-    cell::{RefCell, RefMut},
+    cell::RefCell,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
@@ -123,7 +123,7 @@ pub struct Apply<G> {
     stop: StopHandle,
     close_result: Option<Result<()>>,
     fatal_error: Option<Error>,
-    diagnostics: Rc<RefCell<Diagnostics>>,
+    diagnostics: Diagnostics,
 }
 impl Apply<WasmGuest> {
     pub fn wasm(id: impl Into<String>, wasm: &[u8]) -> Result<Self> {
@@ -157,7 +157,7 @@ impl<G: Guest> Apply<G> {
             stop: StopHandle::default(),
             close_result: None,
             fatal_error: None,
-            diagnostics: Rc::new(RefCell::new(Diagnostics::default())),
+            diagnostics: Diagnostics::default(),
         })
     }
     pub fn id(&self) -> &str {
@@ -172,8 +172,8 @@ impl<G: Guest> Apply<G> {
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
     }
-    pub fn diagnostics(&mut self) -> RefMut<'_, Diagnostics> {
-        self.diagnostics.borrow_mut()
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
     pub fn fatal_error(&self) -> Option<&Error> {
         self.fatal_error.as_ref()
@@ -232,7 +232,7 @@ impl<G: Guest> Apply<G> {
             self.stop.stop();
             self.ready = false;
             self.fatal_error = Some(error.clone());
-            self.diagnostics.borrow_mut().error(&error);
+            self.diagnostics.error(&error);
         }
         let _ = self.close();
         Err(error)
@@ -482,7 +482,7 @@ impl<G: Guest> Apply<G> {
         self.staging = None;
         self.guest = None;
         self.close_result = Some(Ok(()));
-        self.diagnostics.borrow_mut().close();
+        self.diagnostics.close();
         Ok(())
     }
     pub async fn run(
@@ -787,23 +787,21 @@ fn send_reply(send: &mut SendFrame, reply: impl serde::Serialize) -> Result<()> 
 }
 fn emit_warning(
     stop: &StopHandle,
-    diagnostics: &Rc<RefCell<Diagnostics>>,
+    diagnostics: &Diagnostics,
     failure: &mut Option<Error>,
     warning: &Error,
 ) {
-    let mut listeners = diagnostics.borrow_mut().take_warnings();
-    crate::diagnostics::warn(&mut listeners, warning, |error| {
+    diagnostics.warn(warning, |error| {
         if stop.is_stopped() {
-            diagnostics.borrow_mut().error(&error);
+            diagnostics.error(&error);
         } else {
             control_fatal(stop, diagnostics, failure, error);
         }
     });
-    diagnostics.borrow_mut().restore_warnings(listeners);
 }
 fn control_fatal(
     stop: &StopHandle,
-    diagnostics: &Rc<RefCell<Diagnostics>>,
+    diagnostics: &Diagnostics,
     failure: &mut Option<Error>,
     error: Error,
 ) {
@@ -812,7 +810,7 @@ fn control_fatal(
     }
     stop.stop();
     *failure = Some(error.clone());
-    diagnostics.borrow_mut().error(&error);
+    diagnostics.error(&error);
 }
 use wasmtime::{
     Config, Engine, Error as WasmError, Instance, Memory, Module, Result as WasmResult, Store,
