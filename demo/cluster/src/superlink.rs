@@ -423,24 +423,27 @@ impl SuperLink {
         }
         let (tx, mut rx) = oneshot::channel();
         *self.pending_poll.borrow_mut() = Some(tx);
-        if let Err(err) = tokio::time::timeout(timeout, async {
-            self.prio_tx
-                .send(build_frame(TAG_POLL_REQ, &[]))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "super-node disconnected")
-                })
-        })
-        .await
+        match tokio::time::timeout(timeout, self.prio_tx.send(build_frame(TAG_POLL_REQ, &[]))).await
         {
-            let _ = err;
-            let _ = self.pending_poll.borrow_mut().take();
-            self.shutdown();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "super-node poll request send timed out",
-            ));
-        } else if self.pending_poll.borrow().is_none() && self.closed.get() {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                let _ = self.pending_poll.borrow_mut().take();
+                self.shutdown();
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "super-node disconnected",
+                ));
+            }
+            Err(_) => {
+                let _ = self.pending_poll.borrow_mut().take();
+                self.shutdown();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "super-node poll request send timed out",
+                ));
+            }
+        }
+        if self.pending_poll.borrow().is_none() && self.closed.get() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "super-node disconnected",
@@ -449,7 +452,9 @@ impl SuperLink {
 
         let slice = timeout.min(Duration::from_secs(1));
         let total_slices: u32 = ((timeout.as_millis() + 999) / 1000).max(1) as u32;
+        let max_stall_skips: u32 = total_slices.max(2);
         let mut expired_slices: u32 = 0;
+        let mut stall_skips: u32 = 0;
         let bytes = loop {
             if self.closed.get() {
                 let _ = self.pending_poll.borrow_mut().take();
@@ -471,8 +476,12 @@ impl SuperLink {
                 }
                 Err(_) => {
                     // If a host CPU stall delayed wakeup well past `slice`, yield once and
-                    // do not count this stalled slice toward timeout so reader can drain TAG_POLL_RES.
-                    if slice_start.elapsed() > slice + Duration::from_millis(500) {
+                    // do not count this stalled slice toward timeout (up to a bounded cap)
+                    // so reader can drain TAG_POLL_RES.
+                    if slice_start.elapsed() > slice + Duration::from_millis(500)
+                        && stall_skips < max_stall_skips
+                    {
+                        stall_skips += 1;
                         tokio::task::yield_now().await;
                         continue;
                     }
@@ -653,6 +662,30 @@ mod tests {
                 assert!(ok_count < 80);
                 assert!(link2.is_closed());
                 tasks2.abort();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn poll_reports_broken_pipe_immediately_when_writer_closed() {
+        use std::os::fd::IntoRawFd;
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (parent_std, child_std) = StdUnixStream::pair().unwrap();
+                let (link, tasks) = SuperLink::from_fd(child_std.into_raw_fd()).unwrap();
+                // Drop parent and abort writer so prio_tx.send fails with Closed before poll waits.
+                drop(parent_std);
+                tasks.abort();
+                tokio::task::yield_now().await;
+
+                let err = link
+                    .poll_with_timeout::<serde_json::Value>(Duration::from_secs(5))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+                assert!(link.is_closed());
             })
             .await;
     }

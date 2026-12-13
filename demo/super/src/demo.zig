@@ -85,9 +85,9 @@ const BRIDGE_FT_PORT: u16 = 49200;
 const DIRECTOR_UDP_PORT: u16 = 49300;
 const BRIDGE_CTRL_PORT: u16 = 49301;
 const SUPER_HANG_WATCHDOG_MS: u64 = 6_000;
-const SUPER_KILL_ESCALATE_MS: u64 = 1_200;
-const ORPHAN_FENCE_GRACE_MS: u64 = 400;
-const ORPHAN_FENCE_KILL_TIMEOUT_MS: u64 = 1_500;
+const SUPER_KILL_ESCALATE_MS: u64 = 3_500;
+const CHILD_KILL_RETRY_MS: u64 = 250;
+const CHILD_UNREAPABLE_LOG_MS: u64 = 5_000;
 
 fn modeName(mode: u32) []const u8 {
     return switch (mode) {
@@ -648,20 +648,19 @@ const SuperSlot = struct {
     out_target_port: u16,
     tcp_base_port: u16,
     spawned_idx: usize = 0,
-    child_pid: sys.pid_t = 0,
-    fence_pgid: sys.pid_t = 0,
-    fence_deadline_ms: u64 = 0,
-    fence_killed_ms: u64 = 0,
     next_spawn_ms: u64 = 0,
     last_hb_ms: u64 = 0,
+    healthy_since_ms: u64 = 0,
     killing: bool = false,
     kill_escalate_ms: u64 = 0,
-    spawned_at_ms: u64 = 0,
+    killing_since_ms: u64 = 0,
+    last_kill_sig_ms: u64 = 0,
+    unreapable_logged: bool = false,
     crash_streak: u8 = 0,
 };
 
-fn nextBackoffMs(base_ms: u64, streak: *u8, spawned_at_ms: u64, now: u64) u64 {
-    if (spawned_at_ms > 0 and (now -| spawned_at_ms) >= 10_000) {
+fn nextBackoffMs(base_ms: u64, streak: *u8, healthy_since_ms: u64, now: u64) u64 {
+    if (healthy_since_ms > 0 and (now -| healthy_since_ms) >= 10_000) {
         streak.* = 0;
     }
     const shift: u6 = @intCast(@min(streak.*, 6));
@@ -795,68 +794,76 @@ fn spawnFlightBridge(
     return child.id orelse return error.SpawnNoPid;
 }
 
+fn gcsDirHasActiveLock(dir_name: []const u8) bool {
+    var path_buf: [256]u8 = undefined;
+    for (NODE_IDS) |id| {
+        const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/tmp/{s}/{s}.lock", .{ dir_name, id }) catch return true;
+        path_buf[s.len] = 0;
+        const z: [:0]const u8 = path_buf[0..s.len :0];
+        if (sys.isFileFlocked(z)) return true;
+    }
+    return false;
+}
+
+fn anyXtLockHeld() bool {
+    var path_buf: [64]u8 = undefined;
+    for (NODE_IDS) |id| {
+        const s = std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "/tmp/mxt-lock-xt-{s}.lock", .{id}) catch return true;
+        path_buf[s.len] = 0;
+        const z: [:0]const u8 = path_buf[0..s.len :0];
+        if (sys.isFileFlocked(z)) return true;
+    }
+    return false;
+}
+
+/// Remove stale demo temp dirs & macOS shm trampolines while preserving fixed flock files
+/// (`/tmp/mxt-lock-xt-*.lock`) and refusing to touch directories owned by live locked nodes.
 fn cleanupDemoTmpDirs(io: std.Io) void {
-    sys.cleanupShmPrefix(io, "mxtd");
-    sys.cleanupShmPrefix(io, "mftd");
+    const xt_locked = anyXtLockHeld();
+    var ft_locked = false;
+
     var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
     defer tmp.close(io);
+
+    // Pass 1: clean unlocked `mxt-gcs-*` dirs and detect if any active Ft cluster holds a lock.
+    {
+        var it = tmp.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, "mxt-gcs-")) continue;
+            if (gcsDirHasActiveLock(entry.name)) {
+                ft_locked = true;
+                std.debug.print("[demo] warning: skipping /tmp/{s} (active Ft flock held)\n", .{entry.name});
+                continue;
+            }
+            tmp.deleteTree(io, entry.name) catch {};
+        }
+    }
+
+    if (!xt_locked) {
+        sys.cleanupShmPrefix(io, "mxtd");
+    }
+    if (!ft_locked) {
+        sys.cleanupShmPrefix(io, "mftd");
+    }
+
+    // Pass 2: clean unlocked IPC tempdirs (never unlink `/tmp/mxt-lock-xt-*.lock` so flock inode stays stable).
     var it = tmp.iterate();
     while (it.next(io) catch null) |entry| {
-        if (std.mem.startsWith(u8, entry.name, "mxt-gcs-") or
-            std.mem.startsWith(u8, entry.name, "mft-demo-") or
-            std.mem.startsWith(u8, entry.name, "mxt-demo-") or
-            std.mem.startsWith(u8, entry.name, "mxt-lock-xt-"))
-        {
+        if (!xt_locked and std.mem.startsWith(u8, entry.name, "mxt-demo-")) {
+            tmp.deleteTree(io, entry.name) catch {};
+        } else if (!ft_locked and std.mem.startsWith(u8, entry.name, "mft-demo-")) {
             tmp.deleteTree(io, entry.name) catch {};
         }
     }
 }
 
-fn fenceSlotProcessGroups(super_slots: []const SuperSlot) void {
-    var pgids: [12]sys.pid_t = @splat(0);
-    var count: usize = 0;
-    for (super_slots) |slot| {
-        const cands = [_]sys.pid_t{ slot.child_pid, slot.fence_pgid };
-        for (cands) |pgid| {
-            if (pgid <= 0) continue;
-            var dup = false;
-            for (pgids[0..count]) |existing| {
-                if (existing == pgid) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup and sys.processGroupAlive(pgid)) {
-                posix.kill(-pgid, .KILL) catch {};
-                if (count < pgids.len) {
-                    pgids[count] = pgid;
-                    count += 1;
-                }
-            }
-        }
-    }
-    if (count == 0) return;
-    const deadline = sys.nowMs() + 400;
-    while (sys.nowMs() < deadline) {
-        var alive: usize = 0;
-        for (pgids[0..count]) |*pgid| {
-            if (pgid.* <= 0) continue;
-            if (sys.processGroupAlive(pgid.*)) {
-                alive += 1;
-            } else {
-                pgid.* = 0;
-            }
-        }
-        if (alive == 0) return;
-        sys.sleepMs(10);
-    }
-}
-
-fn stopAll(pids: []sys.pid_t, super_slots: []const SuperSlot) void {
+fn stopAll(pids: []sys.pid_t) void {
     for (pids) |pid| {
         if (pid > 0) sys.killPid(pid, .TERM);
     }
-    const deadline = sys.nowMs() + 3200;
+    // Strictly exceeds super-node's 2.6s stopChildGraceful() budget so super-nodes finish
+    // stopping, reaping, and cleaning up xt-node/ft-node cleanly before SIGKILL escalation.
+    const deadline = sys.nowMs() + 4000;
     while (sys.nowMs() < deadline) {
         var alive: usize = 0;
         for (pids) |*pid| {
@@ -867,10 +874,7 @@ fn stopAll(pids: []sys.pid_t, super_slots: []const SuperSlot) void {
                 alive += 1;
             }
         }
-        if (alive == 0) {
-            fenceSlotProcessGroups(super_slots);
-            return;
-        }
+        if (alive == 0) return;
         sys.sleepMs(25);
     }
     for (pids) |*pid| {
@@ -878,7 +882,7 @@ fn stopAll(pids: []sys.pid_t, super_slots: []const SuperSlot) void {
             sys.killPid(pid.*, .KILL);
         }
     }
-    const kill_deadline = sys.nowMs() + 400;
+    const kill_deadline = sys.nowMs() + 500;
     while (sys.nowMs() < kill_deadline) {
         var alive: usize = 0;
         for (pids) |*pid| {
@@ -889,10 +893,7 @@ fn stopAll(pids: []sys.pid_t, super_slots: []const SuperSlot) void {
                 alive += 1;
             }
         }
-        if (alive == 0) {
-            fenceSlotProcessGroups(super_slots);
-            return;
-        }
+        if (alive == 0) return;
         sys.sleepMs(10);
     }
     for (pids) |*pid| {
@@ -901,7 +902,6 @@ fn stopAll(pids: []sys.pid_t, super_slots: []const SuperSlot) void {
             pid.* = 0;
         }
     }
-    fenceSlotProcessGroups(super_slots);
 }
 
 fn usage() noreturn {
@@ -1036,7 +1036,7 @@ pub fn main(init: std.process.Init) !void {
     var super_slot_count: usize = 0;
     var spawned: std.ArrayList(sys.pid_t) = .empty;
     defer {
-        stopAll(spawned.items, super_slots[0..super_slot_count]);
+        stopAll(spawned.items);
         spawned.deinit(alloc);
         cleanupDemoTmpDirs(io);
     }
@@ -1044,16 +1044,12 @@ pub fn main(init: std.process.Init) !void {
     // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).
     var bridge_slot: ?usize = null;
     var bridge_init_backoff_ms: u64 = 0;
-    var bridge_init_spawned_at_ms: u64 = 0;
     if (!cfg.no_xplane) {
         const pid: sys.pid_t = spawnFlightBridge(alloc, io, bridge_bin, cfg, false, lifeline.rd) catch |err| blk: {
             logError("BRIDGE_EXIT flight-bridge initial spawn failed: {any}", .{err});
             bridge_init_backoff_ms = sys.nowMs() + 1000;
             break :blk 0;
         };
-        if (pid > 0) {
-            bridge_init_spawned_at_ms = sys.nowMs();
-        }
         bridge_slot = spawned.items.len;
         try spawned.append(alloc, pid);
     }
@@ -1078,7 +1074,6 @@ pub fn main(init: std.process.Init) !void {
                 .out_target_port = xt_push_port,
                 .tcp_base_port = 32401,
                 .last_hb_ms = now_spawn,
-                .spawned_at_ms = 0,
             };
             const pid: sys.pid_t = spawnSuperNode(
                 alloc,
@@ -1100,9 +1095,6 @@ pub fn main(init: std.process.Init) !void {
                 slot.next_spawn_ms = sys.nowMs() + 1000;
                 break :blk 0;
             };
-            if (pid > 0) {
-                slot.spawned_at_ms = now_spawn;
-            }
             slot.spawned_idx = spawned.items.len;
             try spawned.append(alloc, pid);
             super_slots[super_slot_count] = slot;
@@ -1130,7 +1122,6 @@ pub fn main(init: std.process.Init) !void {
                 .out_target_port = BRIDGE_FT_PORT,
                 .tcp_base_port = 33401,
                 .last_hb_ms = now_spawn,
-                .spawned_at_ms = 0,
             };
             const pid: sys.pid_t = spawnSuperNode(
                 alloc,
@@ -1152,9 +1143,6 @@ pub fn main(init: std.process.Init) !void {
                 slot.next_spawn_ms = sys.nowMs() + 1000;
                 break :blk 0;
             };
-            if (pid > 0) {
-                slot.spawned_at_ms = now_spawn;
-            }
             slot.spawned_idx = spawned.items.len;
             try spawned.append(alloc, pid);
             super_slots[super_slot_count] = slot;
@@ -1251,9 +1239,12 @@ pub fn main(init: std.process.Init) !void {
     var bridge_ready_sent = false;
     var last_ready_send_ms: u64 = 0;
     var next_bridge_spawn_ms: u64 = bridge_init_backoff_ms;
-    var bridge_spawned_at_ms: u64 = bridge_init_spawned_at_ms;
+    var bridge_healthy_since_ms: u64 = 0;
     var bridge_crash_streak: u8 = 0;
     var bridge_killing = false;
+    var bridge_killing_since_ms: u64 = 0;
+    var bridge_last_kill_sig_ms: u64 = 0;
+    var bridge_unreapable_logged = false;
     var last_bridge_rx_ms: u64 = start_ms;
     var last_sim_state_ms: u64 = 0;
     var unpaused_since_ms: ?u64 = null;
@@ -1300,18 +1291,24 @@ pub fn main(init: std.process.Init) !void {
         last_loop_ms = t;
         if (loop_gap_ms >= 1000) {
             last_bridge_rx_ms = @min(t, last_bridge_rx_ms +| loop_gap_ms);
+            if (bridge_healthy_since_ms > 0) {
+                bridge_healthy_since_ms = @min(t, bridge_healthy_since_ms +| loop_gap_ms);
+            }
+            if (bridge_killing and bridge_killing_since_ms > 0) {
+                bridge_killing_since_ms = @min(t, bridge_killing_since_ms +| loop_gap_ms);
+            }
             for (super_slots[0..super_slot_count]) |*slot| {
                 if (spawned.items[slot.spawned_idx] > 0 and !slot.killing) {
                     slot.last_hb_ms = @min(t, slot.last_hb_ms +| loop_gap_ms);
+                    if (slot.healthy_since_ms > 0) {
+                        slot.healthy_since_ms = @min(t, slot.healthy_since_ms +| loop_gap_ms);
+                    }
                 }
                 if (slot.killing and slot.kill_escalate_ms > 0) {
                     slot.kill_escalate_ms +|= loop_gap_ms;
                 }
-                if (slot.fence_pgid > 0 and slot.fence_deadline_ms > 0) {
-                    slot.fence_deadline_ms +|= loop_gap_ms;
-                }
-                if (slot.fence_pgid > 0 and slot.fence_killed_ms > 0) {
-                    slot.fence_killed_ms = @min(t, slot.fence_killed_ms +| loop_gap_ms);
+                if (slot.killing and slot.killing_since_ms > 0) {
+                    slot.killing_since_ms = @min(t, slot.killing_since_ms +| loop_gap_ms);
                 }
             }
         }
@@ -1565,6 +1562,7 @@ pub fn main(init: std.process.Init) !void {
                 id: ?[]const u8 = null,
                 super_pid: i32 = 0,
                 child_pid: i32 = 0,
+                gate_open: bool = false,
                 detail: ?[]const u8 = null,
             };
             const parsed = std.json.parseFromSlice(DirMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
@@ -1579,7 +1577,11 @@ pub fn main(init: std.process.Init) !void {
                         const cur_pid = spawned.items[slot.spawned_idx];
                         if (cur_pid <= 0 or slot.killing or m.super_pid != cur_pid) break;
                         slot.last_hb_ms = t;
-                        slot.child_pid = if (m.child_pid > 0) @intCast(m.child_pid) else 0;
+                        if (m.gate_open) {
+                            if (slot.healthy_since_ms == 0) slot.healthy_since_ms = t;
+                        } else {
+                            slot.healthy_since_ms = 0;
+                        }
                         break;
                     }
                 }
@@ -1589,6 +1591,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, m.type, "sim_state")) {
                 last_bridge_rx_ms = t;
                 last_sim_state_ms = t;
+                if (bridge_healthy_since_ms == 0) bridge_healthy_since_ms = t;
                 if (rref_stale_alerted) {
                     logError("XPLANE_RREF_RECOVERED telemetry resumed after {d}ms", .{t -| rref_stale_since_ms});
                     rref_stale_alerted = false;
@@ -1852,9 +1855,12 @@ pub fn main(init: std.process.Init) !void {
                 if (sys.reapNonBlockStatus(bpid)) |st| {
                     const was_killing = bridge_killing;
                     bridge_killing = false;
+                    bridge_killing_since_ms = 0;
+                    bridge_last_kill_sig_ms = 0;
+                    bridge_unreapable_logged = false;
                     spawned.items[bslot] = 0;
-                    next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_spawned_at_ms, t);
-                    bridge_spawned_at_ms = 0;
+                    next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_healthy_since_ms, t);
+                    bridge_healthy_since_ms = 0;
                     if (!was_killing) {
                         var st_buf: [32]u8 = undefined;
                         const st_str = sys.formatReapStatus(st, &st_buf);
@@ -1862,12 +1868,22 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[demo] flight-bridge exited unexpectedly (pid={d} {s}) — respawning", .{ bpid, st_str });
                     }
                 } else if (bridge_killing) {
-                    sys.killPid(bpid, .KILL);
+                    if ((t -| bridge_last_kill_sig_ms) >= CHILD_KILL_RETRY_MS) {
+                        bridge_last_kill_sig_ms = t;
+                        sys.killPid(bpid, .KILL);
+                    }
+                    if (!bridge_unreapable_logged and bridge_killing_since_ms > 0 and (t -| bridge_killing_since_ms) >= CHILD_UNREAPABLE_LOG_MS) {
+                        bridge_unreapable_logged = true;
+                        logError("BRIDGE_UNREAPABLE flight-bridge pid={d} still unreapable >5s after SIGKILL", .{bpid});
+                    }
                 } else if (!cfg.no_xplane and (t -| last_bridge_rx_ms) >= bridge_hang_ms) {
                     logError("BRIDGE_EXIT flight-bridge hung (>{d}s no bridge rx, pid={d}) — killing & respawning", .{ bridge_hang_ms / 1000, bpid });
                     logCallout("[demo] flight-bridge hung (pid={d}) — killing & respawning", .{bpid});
                     sys.killPid(bpid, .KILL);
                     bridge_killing = true;
+                    bridge_killing_since_ms = t;
+                    bridge_last_kill_sig_ms = t;
+                    bridge_unreapable_logged = false;
                     last_bridge_rx_ms = t;
                 }
             }
@@ -1876,14 +1892,17 @@ pub fn main(init: std.process.Init) !void {
                 if (spawnFlightBridge(alloc, io, bridge_bin, cfg, resume_live, lifeline.rd)) |new_pid| {
                     spawned.items[bslot] = new_pid;
                     bridge_killing = false;
-                    bridge_spawned_at_ms = t;
+                    bridge_killing_since_ms = 0;
+                    bridge_last_kill_sig_ms = 0;
+                    bridge_unreapable_logged = false;
+                    bridge_healthy_since_ms = 0;
                     last_bridge_rx_ms = t;
                     logLine("[demo] flight-bridge respawned (pid={d}, resume={s})", .{
                         new_pid,
                         if (resume_live) "true" else "false",
                     });
                 } else |err| {
-                    next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_spawned_at_ms, t);
+                    next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_healthy_since_ms, t);
                     logError("BRIDGE_EXIT flight-bridge respawn failed: {any}", .{err});
                     logLine("[demo] flight-bridge respawn failed: {any}", .{err});
                 }
@@ -1895,18 +1914,14 @@ pub fn main(init: std.process.Init) !void {
             if (spid > 0) {
                 if (sys.reapNonBlockStatus(spid)) |st| {
                     const was_killing = slot.killing;
-                    const prev_child = slot.child_pid;
                     slot.killing = false;
                     slot.kill_escalate_ms = 0;
-                    slot.child_pid = 0;
+                    slot.killing_since_ms = 0;
+                    slot.last_kill_sig_ms = 0;
+                    slot.unreapable_logged = false;
                     spawned.items[slot.spawned_idx] = 0;
-                    slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.spawned_at_ms, t);
-                    slot.spawned_at_ms = 0;
-                    if (prev_child > 0 and sys.processGroupAlive(prev_child)) {
-                        slot.fence_pgid = prev_child;
-                        slot.fence_deadline_ms = t + ORPHAN_FENCE_GRACE_MS;
-                        slot.fence_killed_ms = 0;
-                    }
+                    slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.healthy_since_ms, t);
+                    slot.healthy_since_ms = 0;
                     if (!was_killing) {
                         var st_buf: [32]u8 = undefined;
                         const st_str = sys.formatReapStatus(st, &st_buf);
@@ -1919,7 +1934,17 @@ pub fn main(init: std.process.Init) !void {
                     }
                 } else if (slot.killing) {
                     if (t >= slot.kill_escalate_ms) {
-                        sys.killPid(spid, .KILL);
+                        if (slot.killing_since_ms == 0) slot.killing_since_ms = t;
+                        if (slot.last_kill_sig_ms == 0 or (t -| slot.last_kill_sig_ms) >= CHILD_KILL_RETRY_MS) {
+                            slot.last_kill_sig_ms = t;
+                            sys.killPid(spid, .KILL);
+                        }
+                        if (!slot.unreapable_logged and (t -| slot.killing_since_ms) >= CHILD_UNREAPABLE_LOG_MS) {
+                            slot.unreapable_logged = true;
+                            logError("SUPER_UNREAPABLE {s}-{s} pid={d} still unreapable >5s after SIGKILL", .{
+                                slot.kind, slot.id, spid,
+                            });
+                        }
                     }
                 } else if ((t -| slot.last_hb_ms) >= SUPER_HANG_WATCHDOG_MS) {
                     logError("SUPER_HANG {s}-{s} silent >6s (pid={d}) — killing & respawning", .{
@@ -1931,62 +1956,41 @@ pub fn main(init: std.process.Init) !void {
                     sys.killPid(spid, .TERM);
                     slot.killing = true;
                     slot.kill_escalate_ms = t + SUPER_KILL_ESCALATE_MS;
+                    slot.killing_since_ms = 0;
+                    slot.last_kill_sig_ms = 0;
+                    slot.unreapable_logged = false;
                     slot.last_hb_ms = t;
                 }
             }
-            if (spawned.items[slot.spawned_idx] == 0) {
-                if (slot.fence_pgid > 0) {
-                    if (!sys.processGroupAlive(slot.fence_pgid)) {
-                        slot.fence_pgid = 0;
-                        slot.fence_deadline_ms = 0;
-                        slot.fence_killed_ms = 0;
-                    } else if (t >= slot.fence_deadline_ms) {
-                        if (slot.fence_killed_ms == 0) {
-                            logError("ORPHAN_PGROUP_KILL {s}-{s} fencing orphaned child pgid={d}", .{
-                                slot.kind, slot.id, slot.fence_pgid,
-                            });
-                            posix.kill(-slot.fence_pgid, .KILL) catch {};
-                            slot.fence_killed_ms = t;
-                        } else if ((t -| slot.fence_killed_ms) >= ORPHAN_FENCE_KILL_TIMEOUT_MS) {
-                            logError("ORPHAN_PGROUP_TIMEOUT {s}-{s} pgid={d} still alive after kill", .{
-                                slot.kind, slot.id, slot.fence_pgid,
-                            });
-                            slot.fence_pgid = 0;
-                            slot.fence_deadline_ms = 0;
-                            slot.fence_killed_ms = 0;
-                        } else {
-                            posix.kill(-slot.fence_pgid, .KILL) catch {};
-                        }
-                    }
-                }
-                if (slot.fence_pgid == 0 and t >= slot.next_spawn_ms) {
-                    if (spawnSuperNode(
-                        alloc,
-                        io,
-                        super_bin,
-                        slot.kind,
-                        slot.id,
-                        slot.idx,
-                        slot.child_bin,
-                        slot.extra_flag,
-                        slot.extra_val,
-                        slot.bridge_bind_port,
-                        slot.out_target_port,
-                        slot.tcp_base_port,
-                        cfg.laptop_timeouts,
-                        lifeline.rd,
-                    )) |new_pid| {
-                        spawned.items[slot.spawned_idx] = new_pid;
-                        slot.killing = false;
-                        slot.kill_escalate_ms = 0;
-                        slot.child_pid = 0;
-                        slot.last_hb_ms = t;
-                        slot.spawned_at_ms = t;
-                        logLine("[demo] {s}-{s} super-node respawned (pid={d})", .{ slot.kind, slot.id, new_pid });
-                    } else |err| {
-                        slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.spawned_at_ms, t);
-                        logError("SUPER_EXIT {s}-{s} respawn failed: {any}", .{ slot.kind, slot.id, err });
-                    }
+            if (spawned.items[slot.spawned_idx] == 0 and t >= slot.next_spawn_ms) {
+                if (spawnSuperNode(
+                    alloc,
+                    io,
+                    super_bin,
+                    slot.kind,
+                    slot.id,
+                    slot.idx,
+                    slot.child_bin,
+                    slot.extra_flag,
+                    slot.extra_val,
+                    slot.bridge_bind_port,
+                    slot.out_target_port,
+                    slot.tcp_base_port,
+                    cfg.laptop_timeouts,
+                    lifeline.rd,
+                )) |new_pid| {
+                    spawned.items[slot.spawned_idx] = new_pid;
+                    slot.killing = false;
+                    slot.kill_escalate_ms = 0;
+                    slot.killing_since_ms = 0;
+                    slot.last_kill_sig_ms = 0;
+                    slot.unreapable_logged = false;
+                    slot.healthy_since_ms = 0;
+                    slot.last_hb_ms = t;
+                    logLine("[demo] {s}-{s} super-node respawned (pid={d})", .{ slot.kind, slot.id, new_pid });
+                } else |err| {
+                    slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.healthy_since_ms, t);
+                    logError("SUPER_EXIT {s}-{s} respawn failed: {any}", .{ slot.kind, slot.id, err });
                 }
             }
         }
@@ -2603,4 +2607,75 @@ pub fn main(init: std.process.Init) !void {
     }
 
     logLine("[demo] Shutting down super-nodes and flight-bridge (controls applied: {d})...", .{controls_applied});
+}
+
+test "nextBackoffMs requires 10s healthy_since_ms before resetting streak" {
+    var streak: u8 = 3;
+    // Never became healthy -> streak must not reset even at high timestamps.
+    try std.testing.expectEqual(@as(u64, 5000), nextBackoffMs(1000, &streak, 0, 50_000));
+    try std.testing.expectEqual(@as(u8, 4), streak);
+
+    // Healthy < 10s -> still backs off.
+    try std.testing.expectEqual(@as(u64, 5000), nextBackoffMs(1000, &streak, 50_000, 59_999));
+    try std.testing.expectEqual(@as(u8, 5), streak);
+
+    // Healthy >= 10s -> streak resets to 0 and returns base delay.
+    try std.testing.expectEqual(@as(u64, 1000), nextBackoffMs(1000, &streak, 50_000, 60_000));
+    try std.testing.expectEqual(@as(u8, 1), streak);
+
+    // Nested shutdown budget invariant: demo escalation strictly > super-node graceful max (2.6s).
+    try std.testing.expect(SUPER_KILL_ESCALATE_MS >= 3_500);
+}
+
+test "cleanupDemoTmpDirs preserves flock files and skips actively locked gcs dir" {
+    const io = std.testing.io;
+    const pid = std.c.getpid();
+    var tmp = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    defer tmp.close(io);
+
+    // Create a fixed Xt lock file path and ensure cleanupDemoTmpDirs does NOT unlink it.
+    var xt_lock_buf: [64]u8 = undefined;
+    const xt_lock_name = try std.fmt.bufPrint(&xt_lock_buf, "mxt-lock-xt-test-{d}.lock", .{pid});
+    {
+        const f = try tmp.createFile(io, xt_lock_name, .{});
+        f.close(io);
+    }
+    defer tmp.deleteFile(io, xt_lock_name) catch {};
+
+    // Create two Ft gcs dirs: one locked (must survive), one unlocked (must be removed).
+    var locked_dir_buf: [64]u8 = undefined;
+    const locked_dir = try std.fmt.bufPrint(&locked_dir_buf, "mxt-gcs-locked-{d}", .{pid});
+    var stale_dir_buf: [64]u8 = undefined;
+    const stale_dir = try std.fmt.bufPrint(&stale_dir_buf, "mxt-gcs-stale-{d}", .{pid});
+    try tmp.createDirPath(io, locked_dir);
+    defer tmp.deleteTree(io, locked_dir) catch {};
+    try tmp.createDirPath(io, stale_dir);
+    defer tmp.deleteTree(io, stale_dir) catch {};
+
+    var lock_path_buf: [128]u8 = @splat(0);
+    const lock_path_s = try std.fmt.bufPrint(lock_path_buf[0 .. lock_path_buf.len - 1], "/tmp/{s}/1.lock", .{locked_dir});
+    lock_path_buf[lock_path_s.len] = 0;
+    const lock_path_z: [:0]const u8 = lock_path_buf[0..lock_path_s.len :0];
+
+    const lock_fd = try posix.openat(posix.AT.FDCWD, lock_path_z, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer sys.closeFd(lock_fd);
+    const flock_fn = struct {
+        extern "c" fn flock(fd: sys.fd_t, op: c_int) c_int;
+    }.flock;
+    try std.testing.expectEqual(@as(c_int, 0), flock_fn(lock_fd, 2 | 4)); // LOCK_EX | LOCK_NB
+
+    cleanupDemoTmpDirs(io);
+
+    // Fixed Xt lock file must remain intact.
+    const xt_kept = try tmp.openFile(io, xt_lock_name, .{});
+    xt_kept.close(io);
+    // Locked gcs dir must remain intact.
+    var locked_kept = try tmp.openDir(io, locked_dir, .{});
+    locked_kept.close(io);
+    // Stale unlocked gcs dir must be deleted.
+    try std.testing.expectError(error.FileNotFound, tmp.openDir(io, stale_dir, .{}));
 }

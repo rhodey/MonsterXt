@@ -391,6 +391,34 @@ pub fn parentPipeClosed(fd: fd_t, revents: i16) bool {
 
 extern "c" fn getpgid(pid: pid_t) pid_t;
 extern "c" fn waitid(idtype: c_int, id: u32, infop: *c.siginfo_t, options: c_int) c_int;
+extern "c" fn flock(fd: fd_t, operation: c_int) c_int;
+
+/// Non-blocking probe: returns true if an existing file at `path` currently has an active flock
+/// held by another open file description (returns false if the file does not exist or is unlocked).
+pub fn isFileFlocked(path: [:0]const u8) bool {
+    const fd = posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+    }, 0) catch |err| {
+        if (err == error.FileNotFound or err == error.NotDir) return false;
+        return true;
+    };
+    defer closeFd(fd);
+
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    const LOCK_UN: c_int = 8;
+    while (true) {
+        const rc = flock(fd, LOCK_EX | LOCK_NB);
+        if (rc == 0) {
+            _ = flock(fd, LOCK_UN);
+            return false;
+        }
+        const err = c.errno(rc);
+        if (err == .INTR) continue;
+        return true;
+    }
+}
 
 pub fn killPid(pid: pid_t, sig: posix.SIG) void {
     if (pid <= 0) return;
@@ -1197,4 +1225,40 @@ test "SocketPair supports bidirectional I/O, inherit_files, and EOF on parent cl
 
     try std.testing.expect(reapBlockingBounded(pid, 2000));
     try std.testing.expect(waitProcessGroupGone(pid, 500));
+}
+
+test "isFileFlocked detects active flock without creating or unlinking lock file" {
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_flock_test_{d}.lock", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+    _ = c.unlink(path.ptr);
+    defer _ = c.unlink(path.ptr);
+
+    // Missing file is not flocked and must not be created by probe.
+    try std.testing.expect(!isFileFlocked(path));
+    try std.testing.expectEqual(@as(?u64, null), getFileSize(path, null));
+
+    const fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    var closed = false;
+    defer if (!closed) closeFd(fd);
+
+    // Unlocked existing file -> false.
+    try std.testing.expect(!isFileFlocked(path));
+
+    // Hold exclusive flock on `fd` -> separate open file description in probe sees it locked.
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    try std.testing.expectEqual(@as(c_int, 0), flock(fd, LOCK_EX | LOCK_NB));
+    try std.testing.expect(isFileFlocked(path));
+
+    // Releasing fd releases flock -> false.
+    closeFd(fd);
+    closed = true;
+    try std.testing.expect(!isFileFlocked(path));
 }

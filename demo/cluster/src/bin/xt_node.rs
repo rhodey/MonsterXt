@@ -256,41 +256,10 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     let nodes = NODES.iter().map(|id| (*id).to_owned()).collect();
     let proc = Proc::new(role, &args.id, nodes, local_send, proc_options())?;
 
-    let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel::<Error>();
     let id = args.id.clone();
     let role_name = args.role.clone();
-    let mut repair_exit_scheduled = false;
-    let mut fatal_exit_scheduled = false;
     proc.diagnostics.on_error(move |err| {
         eprintln!("[{id}/{role_name}] {err}");
-        if matches!(
-            err.code,
-            Some(
-                Code::RepairNoQuorum
-                    | Code::RepairOutside
-                    | Code::RepairNoRepl
-                    | Code::RepairOutcomeTimeout
-            )
-        ) {
-            if !repair_exit_scheduled {
-                repair_exit_scheduled = true;
-                let tx = fatal_tx.clone();
-                let e = err.clone();
-                tokio::task::spawn_local(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    let _ = tx.send(e);
-                });
-            }
-        } else if !fatal_exit_scheduled {
-            fatal_exit_scheduled = true;
-            let tx = fatal_tx.clone();
-            let e = err.clone();
-            tokio::task::spawn_local(async move {
-                // Fallback if proc.run() does not return promptly after a fatal diagnostic.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let _ = tx.send(e);
-            });
-        }
     });
 
     wait_ipc_ready(&mut ipc, &parent).await?;
@@ -327,7 +296,6 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
         biased;
         res = owner => res,
         res = network => res,
-        Some(err) = fatal_rx.recv() => Err(err),
         res = parent.closed() => {
             res?;
             Err(Error::new(Code::NodeNotOpen, "supervisor parent exited"))
@@ -354,20 +322,9 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
     };
     let apply = Apply::new(&args.id, module_hash, guest)?;
 
-    let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel::<Error>();
     let id = args.id.clone();
-    let mut fatal_exit_scheduled = false;
     apply.diagnostics().on_error(move |err| {
         eprintln!("[{id}/apply] {err}");
-        if !fatal_exit_scheduled {
-            fatal_exit_scheduled = true;
-            let tx = fatal_tx.clone();
-            let e = err.clone();
-            tokio::task::spawn_local(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let _ = tx.send(e);
-            });
-        }
     });
 
     wait_ipc_ready(&mut ipc, &parent).await?;
@@ -403,7 +360,6 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
         biased;
         res = owner => res,
         res = network => res,
-        Some(err) = fatal_rx.recv() => Err(err),
         res = parent.closed() => {
             res?;
             Err(Error::new(Code::NodeNotOpen, "supervisor parent exited"))
@@ -968,6 +924,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let mut wasm_path = PathBuf::new();
     let mut super_addr: Option<String> = None;
     let mut super_fd: Option<RawFd> = None;
+    let mut parent_fd: Option<RawFd> = None;
     let mut peers_spec = String::new();
     let mut sim_bind = String::new();
     let mut sim_addr_str = String::new();
@@ -997,6 +954,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     .map_err(|_| error(format!("invalid --super-fd: {raw}")))?;
                 super_fd = Some(fd);
             }
+            "--parent-fd" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| error("missing --parent-fd value"))?;
+                let fd: RawFd = raw
+                    .parse()
+                    .map_err(|_| error(format!("invalid --parent-fd: {raw}")))?;
+                parent_fd = Some(fd);
+            }
             "--peers" => {
                 i += 1;
                 peers_spec = args.get(i).cloned().unwrap_or_default();
@@ -1017,6 +984,13 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !NODES.contains(&id.as_str()) || !wasm_path.is_file() {
         return Err(error("valid --id (1|2|3) and --wasm <path> are required"));
     }
+    if let Some(pfd) = parent_fd {
+        node_runtime::spawn_parent_lifeline_watcher(pfd, node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE)
+            .map_err(io_error)?;
+    }
+    if super_fd.is_some() || parent_fd.is_some() {
+        node_runtime::enable_linux_pdeathsig(libc::SIGTERM);
+    }
     let _node_lock = node_runtime::acquire_exclusive_lock(&PathBuf::from(format!(
         "/tmp/mxt-lock-xt-{id}.lock"
     )))
@@ -1024,7 +998,6 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
     let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
         if let Some(fd) = super_fd {
-            node_runtime::enable_linux_pdeathsig();
             let (link, tasks) = SuperLink::from_fd(fd)?;
             (
                 ClusterMode::SuperProxy(link.clone()),
@@ -1350,10 +1323,11 @@ async fn run_parent(args: &[String]) -> Result<()> {
         }
     }
     if !open_done {
+        node_runtime::arm_shutdown_deadline(node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE);
         if !health_done {
             health_task.abort();
         }
-        let _ = finish_parent_shutdown(
+        let (close_outcome, _) = finish_parent_shutdown(
             &id,
             supervisor.close(false),
             open_driver_done,
@@ -1362,6 +1336,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
             super_tasks.take(),
         )
         .await;
+        if !matches!(close_outcome, CloseOutcome::Ok) || open_driver_done {
+            node_runtime::emergency_kill_and_reap_workers(
+                &active_workers.borrow(),
+                Duration::from_millis(150),
+            );
+            if let Some(ns) = active_ipc.borrow_mut().take() {
+                let _ = cleanup_namespace(&ns);
+                let _ = std::fs::remove_dir_all(&ns.directory);
+            }
+        }
         return open_driver_err.map_or(Ok(()), Err);
     }
 
@@ -1758,6 +1742,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         }
     }
 
+    node_runtime::arm_shutdown_deadline(node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE);
     if let Some(t) = udp_rx_task {
         t.abort();
     }
@@ -1778,6 +1763,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
         super_tasks.take(),
     )
     .await;
+    if !matches!(close_outcome, CloseOutcome::Ok) || driver_done {
+        node_runtime::emergency_kill_and_reap_workers(
+            &active_workers.borrow(),
+            Duration::from_millis(150),
+        );
+        if let Some(ns) = active_ipc.borrow_mut().take() {
+            let _ = cleanup_namespace(&ns);
+            let _ = std::fs::remove_dir_all(&ns.directory);
+        }
+    }
     if let Some(err) = shutdown_driver_err {
         driver_join_err.get_or_insert_with(|| join_error(err));
     }
@@ -1803,7 +1798,9 @@ fn main() -> Result<()> {
         args.first().map(String::as_str),
         Some("procA" | "procB" | "apply")
     );
-    if !is_worker {
+    if is_worker {
+        node_runtime::enable_linux_pdeathsig(libc::SIGKILL);
+    } else {
         node_runtime::setup_process_group().map_err(io_error)?;
     }
 
@@ -1827,7 +1824,7 @@ fn main() -> Result<()> {
 
         LocalSet::new().run_until(run_parent(&args)).await
     });
-    rt.shutdown_timeout(Duration::from_millis(150));
+    rt.shutdown_timeout(node_runtime::RUNTIME_SHUTDOWN_TIMEOUT);
     res
 }
 

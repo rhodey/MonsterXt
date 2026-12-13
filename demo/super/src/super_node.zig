@@ -9,7 +9,8 @@ const NodeKind = enum { xt, ft };
 const DiskFault = enum { none, wipe, damage };
 const ChildState = enum { idle, running, eof_grace, killing, draining_pgroup };
 const CHILD_WATCHDOG_MS: u64 = 5_000;
-const CHILD_EOF_GRACE_MS: u64 = 300;
+const CHILD_EOF_GRACE_MS: u64 = 1_800;
+const CHILD_SIGTERM_WAIT_MS: u64 = 2_000;
 const CHILD_KILL_TIMEOUT_MS: u64 = 5_000;
 const PGROUP_DRAIN_TIMEOUT_MS: u64 = 5_000;
 const XT_GATE_CLOSED_WATCHDOG_MS: u64 = 15_000;
@@ -131,12 +132,13 @@ const SuperNode = struct {
     bridge_udp_fd: sys.fd_t,
     peer_listen_fd: ?sys.fd_t = null,
 
-    // Active child Rust xt-node / ft-node process & its inherited Unix socketpair.
+    // Active child Rust xt-node / ft-node process, its inherited Unix socketpair,
+    // and the 1-way parent lifeline pipe (so child self-fences if super-node dies).
+    child_lifeline: ?sys.LifelinePipe = null,
     child_state: ChildState = .idle,
     child_pid: ?sys.pid_t = null,
     draining_pgid: sys.pid_t = 0,
     child_state_since_ms: u64 = 0,
-    initial_ipc_swept: bool = false,
     child_spawned_ms: u64 = 0,
     last_child_rx_ms: u64 = 0,
     last_gate_open_ms: u64 = 0,
@@ -184,6 +186,10 @@ const SuperNode = struct {
         self.thawFrozen();
         self.stopChildGraceful();
         self.cleanupDeadIpc();
+        if (self.child_lifeline) |*lp| {
+            lp.close();
+            self.child_lifeline = null;
+        }
 
         if (self.child_fd) |fd| sys.closeFd(fd);
         self.child_buf.deinit(self.alloc);
@@ -266,16 +272,20 @@ const SuperNode = struct {
     fn spawnChild(self: *SuperNode) !void {
         if (self.child_state != .idle or self.child_pid != null) return;
         self.cleanupDeadIpc();
-        if (!self.initial_ipc_swept) {
-            self.initial_ipc_swept = true;
-            self.cleanupNodeIpcDirs();
+        self.cleanupNodeIpcDirs();
+
+        if (self.child_lifeline == null) {
+            self.child_lifeline = try sys.LifelinePipe.open();
         }
+        const lifeline_rd = self.child_lifeline.?.rd;
 
         var sp = try sys.SocketPair.open();
         errdefer sp.close();
 
         var super_fd_buf: [16]u8 = undefined;
         const super_fd_str = try std.fmt.bufPrint(&super_fd_buf, "{d}", .{sp.child});
+        var parent_fd_buf: [16]u8 = undefined;
+        const parent_fd_str = try std.fmt.bufPrint(&parent_fd_buf, "{d}", .{lifeline_rd});
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.alloc);
@@ -285,6 +295,8 @@ const SuperNode = struct {
         try argv.append(self.alloc, self.cfg.id);
         try argv.append(self.alloc, "--super-fd");
         try argv.append(self.alloc, super_fd_str);
+        try argv.append(self.alloc, "--parent-fd");
+        try argv.append(self.alloc, parent_fd_str);
 
         switch (self.cfg.kind) {
             .xt => {
@@ -314,15 +326,19 @@ const SuperNode = struct {
             .stdout = .inherit,
             .stderr = .inherit,
             .pgid = 0,
-            .inherit_files = &.{.{ .handle = sp.child, .flags = .{ .nonblocking = true } }},
+            .inherit_files = &.{
+                .{ .handle = sp.child, .flags = .{ .nonblocking = true } },
+                .{ .handle = lifeline_rd, .flags = .{ .nonblocking = false } },
+            },
         });
         sys.closeFd(sp.child);
         sp.child = -1;
+        const pid = child.id orelse return error.SpawnNoPid;
 
         self.child_fd = sp.parent;
         sp.parent = -1;
         self.child_state = .running;
-        self.child_pid = child.id;
+        self.child_pid = pid;
         self.draining_pgid = 0;
         self.child_state_since_ms = sys.nowMs();
         self.child_spawned_ms = self.child_state_since_ms;
@@ -333,9 +349,7 @@ const SuperNode = struct {
         self.child_eof_reason = "";
         self.gate_open = false;
         self.workers.clear();
-        if (child.id) |pid| {
-            self.workers.node_pid = pid;
-        }
+        self.workers.node_pid = pid;
         self.sendDirectorHeartbeat(self.child_spawned_ms);
     }
 
@@ -393,6 +407,7 @@ const SuperNode = struct {
             self.child_state = .idle;
             self.child_state_since_ms = 0;
             self.cleanupDeadIpc();
+            self.cleanupNodeIpcDirs();
         }
         if (!was_killing and self.node_enabled) {
             self.reportUnexpectedChildExit(pid, st);
@@ -457,7 +472,7 @@ const SuperNode = struct {
             sys.killPid(pid, .KILL);
             if (sys.childExitedPeek(pid)) {
                 _ = self.beginFinishDeadChild(pid, true, now);
-            } else {
+            } else if (self.child_state != .killing) {
                 self.child_state = .killing;
                 self.child_state_since_ms = now;
             }
@@ -477,19 +492,24 @@ const SuperNode = struct {
         if (self.child_pid) |pid| {
             if (self.child_state == .running or self.child_state == .eof_grace) {
                 sys.killPid(pid, .TERM);
-                const deadline = sys.nowMs() + 1800;
+                const deadline = sys.nowMs() + CHILD_SIGTERM_WAIT_MS;
                 while (sys.nowMs() < deadline) {
                     if (sys.childExitedPeek(pid)) break;
                     sys.sleepMs(20);
                 }
             }
-            if (!sys.reapNonBlock(pid)) {
-                if (pid > 0) posix.kill(-pid, .KILL) catch {};
+            // Kill any straggling workers in the child's process group BEFORE reaping `pid`
+            // so `pid` (still running or an unreaped zombie) cannot be reused by the OS.
+            if (pid > 0) {
+                posix.kill(-pid, .KILL) catch {};
+            }
+            if (!sys.childExitedPeek(pid)) {
                 sys.killPid(pid, .KILL);
+            }
+            if (!sys.reapNonBlock(pid)) {
                 _ = sys.reapBlockingBounded(pid, 300);
             }
             if (pid > 0) {
-                posix.kill(-pid, .KILL) catch {};
                 _ = sys.waitProcessGroupGone(pid, 300);
             }
         } else if (self.child_state == .draining_pgroup and self.draining_pgid > 0) {
@@ -585,7 +605,7 @@ const SuperNode = struct {
 
     fn verifiedWorkerPid(self: *const SuperNode, pid: sys.pid_t) ?sys.pid_t {
         const pgid = self.child_pid orelse return null;
-        if (self.child_state == .killing or pid <= 0 or pid == pgid) return null;
+        if (self.child_state != .running or pid <= 0 or pid == pgid) return null;
         if (!sys.pidInProcessGroup(pid, pgid)) return null;
         return pid;
     }
@@ -1274,6 +1294,7 @@ const SuperNode = struct {
                         self.child_state = .idle;
                         self.child_state_since_ms = 0;
                         self.cleanupDeadIpc();
+                        self.cleanupNodeIpcDirs();
                         self.sendDirectorHeartbeat(now);
                     } else if (self.child_state_since_ms > 0 and (now -| self.child_state_since_ms) >= PGROUP_DRAIN_TIMEOUT_MS) {
                         std.debug.print("[super-{s}-{s}] process group {d} still alive >5s — proceeding\n", .{
@@ -1934,4 +1955,95 @@ test "adjustForHostStall extends child_eof_deadline_ms instead of clamping it to
     try std.testing.expectEqual(@as(u64, 4_800), node.last_child_rx_ms);
     // Future deadline must be extended past `after`, NOT clamped down to `after`.
     try std.testing.expectEqual(@as(u64, 5_100), node.child_eof_deadline_ms);
+}
+
+test "beginKillChild preserves killing watchdog start time and verifiedWorkerPid requires running" {
+    const gpa = std.testing.allocator;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1" },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(6),
+    };
+    defer node.deinit();
+
+    // Verify shutdown budget alignment: EOF grace >= 1.8s, SIGTERM wait >= 2.0s.
+    try std.testing.expect(CHILD_EOF_GRACE_MS >= 1_800);
+    try std.testing.expect(CHILD_SIGTERM_WAIT_MS >= 2_000);
+
+    // verifiedWorkerPid must reject non-running states (.eof_grace, .killing, .idle).
+    const self_pid = c.getpid();
+    node.child_pid = self_pid;
+    node.child_state = .eof_grace;
+    try std.testing.expectEqual(@as(?sys.pid_t, null), node.verifiedWorkerPid(self_pid + 1));
+    node.child_state = .killing;
+    try std.testing.expectEqual(@as(?sys.pid_t, null), node.verifiedWorkerPid(self_pid + 1));
+
+    // Repeated beginKillChild while already .killing must NOT reset child_state_since_ms.
+    const dummy = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const dummy_pid = dummy.id orelse return error.SpawnNoPid;
+    node.child_pid = dummy_pid;
+    node.child_state = .killing;
+    node.child_state_since_ms = 10_000;
+    node.beginKillChild(1000, 13_500);
+    if (node.child_state == .killing) {
+        try std.testing.expectEqual(@as(u64, 10_000), node.child_state_since_ms);
+    }
+    node.stopChildGraceful();
+    try std.testing.expectEqual(ChildState.idle, node.child_state);
+    try std.testing.expectEqual(@as(?sys.pid_t, null), node.child_pid);
+}
+
+test "beginFinishDeadChild sweeps unreported node IPC tempdirs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "9" },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(7),
+    };
+    defer node.deinit();
+
+    const pid = c.getpid();
+    var dir_buf: [64]u8 = undefined;
+    const dir_name = try std.fmt.bufPrint(&dir_buf, "mxt-demo-9-test-{d}", .{pid});
+    var tmp = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    defer tmp.close(io);
+    try tmp.createDirPath(io, dir_name);
+    defer tmp.deleteTree(io, dir_name) catch {};
+
+    const child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const cpid = child.id orelse return error.SpawnNoPid;
+    var tries: usize = 0;
+    while (!sys.childExitedPeek(cpid) and tries < 200) : (tries += 1) {
+        sys.sleepMs(5);
+    }
+
+    // Leave ipc_dir_len == 0 (simulating SIGKILL before TAG_WORKER_PIDS arrived).
+    node.child_pid = cpid;
+    node.child_state = .killing;
+    node.ipc_dir_len = 0;
+    _ = node.beginFinishDeadChild(cpid, true, 50_000);
+
+    try std.testing.expectEqual(ChildState.idle, node.child_state);
+    try std.testing.expectError(error.FileNotFound, tmp.openDir(io, dir_name, .{}));
 }

@@ -983,6 +983,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let mut data_dir = PathBuf::new();
     let mut super_addr: Option<String> = None;
     let mut super_fd: Option<RawFd> = None;
+    let mut parent_fd: Option<RawFd> = None;
     let mut peers_spec = String::new();
     let mut sim_bind = String::new();
     let mut sim_addr_str = String::new();
@@ -1012,6 +1013,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     .map_err(|_| error(format!("invalid --super-fd: {raw}")))?;
                 super_fd = Some(fd);
             }
+            "--parent-fd" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| error("missing --parent-fd value"))?;
+                let fd: RawFd = raw
+                    .parse()
+                    .map_err(|_| error(format!("invalid --parent-fd: {raw}")))?;
+                parent_fd = Some(fd);
+            }
             "--peers" => {
                 i += 1;
                 peers_spec = args.get(i).cloned().unwrap_or_default();
@@ -1032,12 +1043,18 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !NODES.contains(&id.as_str()) || data_dir.as_os_str().is_empty() {
         return Err(error("valid --id (1|2|3) and --data-dir are required"));
     }
+    if let Some(pfd) = parent_fd {
+        node_runtime::spawn_parent_lifeline_watcher(pfd, node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE)
+            .map_err(io_error)?;
+    }
+    if super_fd.is_some() || parent_fd.is_some() {
+        node_runtime::enable_linux_pdeathsig(libc::SIGTERM);
+    }
     let _data_lock = node_runtime::acquire_exclusive_lock(&data_dir_lock_path(&data_dir))
         .map_err(io_error)?;
 
     let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
         if let Some(fd) = super_fd {
-            node_runtime::enable_linux_pdeathsig();
             let (link, tasks) = SuperLink::from_fd(fd)?;
             (
                 ClusterMode::SuperProxy(link.clone()),
@@ -1302,11 +1319,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
         }
     }
     if !open_done {
+        node_runtime::arm_shutdown_deadline(node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE);
         if !health_done {
             health_task.abort();
         }
         let log_prefix = format!("ft-{id}");
-        let _ = finish_parent_shutdown(
+        let (close_outcome, _) = finish_parent_shutdown(
             &log_prefix,
             supervisor.close(false),
             open_driver_done,
@@ -1315,6 +1333,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
             super_tasks.take(),
         )
         .await;
+        if !matches!(close_outcome, CloseOutcome::Ok) || open_driver_done {
+            node_runtime::emergency_kill_and_reap_workers(
+                &active_workers.borrow(),
+                Duration::from_millis(150),
+            );
+            if let Some(ns) = active_ipc.borrow_mut().take() {
+                let _ = cleanup_namespace(&ns);
+                let _ = std::fs::remove_dir_all(&ns.directory);
+            }
+        }
         return open_driver_err.map_or(Ok(()), Err);
     }
 
@@ -1515,6 +1543,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         }
     }
 
+    node_runtime::arm_shutdown_deadline(node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE);
     if let Some(t) = udp_task {
         t.abort();
     }
@@ -1536,6 +1565,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
         super_tasks.take(),
     )
     .await;
+    if !matches!(close_outcome, CloseOutcome::Ok) || driver_done {
+        node_runtime::emergency_kill_and_reap_workers(
+            &active_workers.borrow(),
+            Duration::from_millis(150),
+        );
+        if let Some(ns) = active_ipc.borrow_mut().take() {
+            let _ = cleanup_namespace(&ns);
+            let _ = std::fs::remove_dir_all(&ns.directory);
+        }
+    }
     if let Some(err) = shutdown_driver_err {
         driver_join_err.get_or_insert_with(|| join_error(err));
     }
@@ -1561,7 +1600,9 @@ fn main() -> Result<()> {
         args.first().map(String::as_str),
         Some("procA" | "procB" | "procC" | "apply")
     );
-    if !is_worker {
+    if is_worker {
+        node_runtime::enable_linux_pdeathsig(libc::SIGKILL);
+    } else {
         node_runtime::setup_process_group().map_err(io_error)?;
     }
 
@@ -1586,7 +1627,7 @@ fn main() -> Result<()> {
 
         LocalSet::new().run_until(run_parent(&args)).await
     });
-    rt.shutdown_timeout(Duration::from_millis(150));
+    rt.shutdown_timeout(node_runtime::RUNTIME_SHUTDOWN_TIMEOUT);
     res
 }
 
