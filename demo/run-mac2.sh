@@ -28,7 +28,7 @@ remote_stop_previous() {
             echo \"Stopping previous detached demo (pid=\$pid)...\"
             kill -TERM \"\$pid\" 2>/dev/null || true
             i=0
-            while [ \"\$i\" -lt 50 ]; do
+            while [ \"\$i\" -lt 60 ]; do
                 if ! kill -0 \"\$pid\" 2>/dev/null; then
                     break
                 fi
@@ -36,7 +36,7 @@ remote_stop_previous() {
                 i=\$((i + 1))
             done
             if kill -0 \"\$pid\" 2>/dev/null; then
-                echo \"Demo did not exit within 5s; sending SIGKILL...\"
+                echo \"Demo did not exit within 6s; sending SIGKILL...\"
                 kill -KILL \"\$pid\" 2>/dev/null || true
                 sleep 0.2
             fi

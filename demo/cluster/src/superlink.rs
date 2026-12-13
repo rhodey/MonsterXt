@@ -23,7 +23,6 @@ pub const TAG_PING: u8 = 0x07;
 
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
-const PING_INTERVAL: Duration = Duration::from_secs(1);
 
 type PeerCallback = Rc<RefCell<Option<Box<dyn FnMut(Bytes)>>>>;
 
@@ -85,8 +84,6 @@ impl SuperLink {
         let closed_wr = closed.clone();
         let shutdown_tx_wr = shutdown_tx.clone();
         let writer = tokio::task::spawn_local(async move {
-            let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
-            ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if *shutdown_wr.borrow() || closed_wr.get() {
                     break;
@@ -102,7 +99,6 @@ impl SuperLink {
                         Some(b) => b,
                         None => break,
                     },
-                    _ = ping_ticker.tick() => build_frame(TAG_PING, &[]),
                 };
                 let write_res = tokio::select! {
                     biased;
@@ -269,6 +265,15 @@ impl SuperLink {
         }
     }
 
+    pub fn send_health(&self, gate_open: bool) {
+        if self.closed.get() {
+            return;
+        }
+        let _ = self
+            .prio_tx
+            .try_send(build_frame(TAG_PING, &[u8::from(gate_open)]));
+    }
+
     pub async fn poll<T: DeserializeOwned>(&self) -> io::Result<T> {
         self.poll_with_timeout(DEFAULT_POLL_TIMEOUT).await
     }
@@ -332,18 +337,31 @@ mod tests {
 
                 let server = tokio::task::spawn_local(async move {
                     let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut received = Vec::new();
                     let mut buf = [0u8; 256];
-                    // Read TAG_POLL_REQ + TAG_WORKER_PIDS without replying to poll.
-                    let _ = sock.read(&mut buf).await;
+                    // Read queued priority frames (send_health + TAG_WORKER_PIDS + TAG_POLL_REQ) without replying to poll.
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+                    loop {
+                        match tokio::time::timeout_at(deadline, sock.read(&mut buf)).await {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    // Priority frames must appear ahead of the 512 saturated normal frames and include both health states.
+                    assert!(received.windows(6).any(|w| w == [0, 0, 0, 2, TAG_PING, 0]));
+                    assert!(received.windows(6).any(|w| w == [0, 0, 0, 2, TAG_PING, 1]));
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 });
 
                 let (link, mut tasks) = SuperLink::connect(&addr.to_string()).await.unwrap();
-                // Saturate normal queue first, then ensure priority worker pids + poll still send.
+                // Saturate normal queue first, then ensure priority health + worker pids + poll still send.
                 for _ in 0..512 {
                     link.send_peer("2", Bytes::from_static(b"fill"))
                         .expect("queue accept");
                 }
+                link.send_health(false);
+                link.send_health(true);
                 link.publish_worker_pids(&serde_json::json!({"node_pid": 42}));
 
                 // Oversized frame is rejected.

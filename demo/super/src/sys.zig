@@ -304,9 +304,47 @@ pub fn fdWrite(fd: fd_t, data: []const u8) WriteResult {
     return .err;
 }
 
+extern "c" fn getpgid(pid: pid_t) pid_t;
+extern "c" fn waitid(idtype: c_int, id: u32, infop: *c.siginfo_t, options: c_int) c_int;
+
 pub fn killPid(pid: pid_t, sig: posix.SIG) void {
     if (pid <= 0) return;
     posix.kill(pid, sig) catch {};
+}
+
+pub fn pidAlive(pid: pid_t) bool {
+    if (pid <= 0) return false;
+    const rc = c.kill(pid, @enumFromInt(0));
+    if (rc == 0) return true;
+    return c.errno(rc) == .PERM;
+}
+
+pub fn isProcessGroupLeaderAlive(pid: pid_t) bool {
+    if (pid <= 0) return false;
+    const pgid = getpgid(pid);
+    return pgid == pid and pidAlive(pid);
+}
+
+/// Peek whether `pid` has exited without reaping it (leaving the zombie waitable via WNOWAIT).
+/// Returns true if the child has exited (or ECHILD), false if it is still running.
+pub fn childExitedPeek(pid: pid_t) bool {
+    if (pid <= 0) return true;
+    const P_PID: c_int = 1;
+    const WEXITED: c_int = 4;
+    const WNOHANG: c_int = 1;
+    const WNOWAIT: c_int = switch (builtin.os.tag) {
+        .linux => 0x1000000,
+        .macos => 0x00000020,
+        else => @compileError("unsupported OS"),
+    };
+    while (true) {
+        var info: c.siginfo_t = std.mem.zeroes(c.siginfo_t);
+        const rc = waitid(P_PID, @intCast(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+        if (rc == 0) return @intFromEnum(info.signo) != 0;
+        const err = c.errno(rc);
+        if (err == .INTR) continue;
+        return err == .CHILD;
+    }
 }
 
 /// Non-blocking waitpid(pid, WNOHANG). Returns true if the child has exited and been reaped.
@@ -646,6 +684,37 @@ test "reapNonBlock handles invalid pid and ECHILD safely" {
     try std.testing.expect(reapNonBlock(-1));
     // Non-existent child pid yields ECHILD -> reaped=true.
     try std.testing.expect(reapNonBlock(99999999));
+}
+
+test "pidAlive, isProcessGroupLeaderAlive, and childExitedPeek WNOWAIT" {
+    try std.testing.expect(!pidAlive(0));
+    try std.testing.expect(!pidAlive(-1));
+    try std.testing.expect(!pidAlive(99999999));
+    try std.testing.expect(!isProcessGroupLeaderAlive(0));
+    try std.testing.expect(!isProcessGroupLeaderAlive(99999999));
+    try std.testing.expect(pidAlive(c.getpid()));
+
+    const child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const pid = child.id orelse return error.SpawnNoPid;
+
+    var exited = false;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        if (childExitedPeek(pid)) {
+            exited = true;
+            break;
+        }
+        sleepMs(5);
+    }
+    try std.testing.expect(exited);
+    // WNOWAIT leaves the child waitable so a second peek and reapNonBlock both observe it.
+    try std.testing.expect(childExitedPeek(pid));
+    try std.testing.expect(reapNonBlock(pid));
 }
 
 test "rotateFileInPlace clones backup and truncates live fd" {

@@ -29,11 +29,12 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::OsString,
+    fs::{File, OpenOptions},
     io,
     net::{SocketAddr, UdpSocket as StdUdpSocket},
-    os::fd::RawFd,
+    os::fd::{AsRawFd, RawFd},
     panic::AssertUnwindSafe,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -41,7 +42,7 @@ use std::{
 use tokio::{
     net::UdpSocket,
     signal::unix::{SignalKind, signal},
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::LocalSet,
 };
 
@@ -67,10 +68,41 @@ fn install_sigusr1(enabled: bool) {
     }
 }
 
-fn setup_process_group() {
-    unsafe {
-        let _ = libc::setpgid(0, 0);
+fn setup_process_group() -> Result<()> {
+    let rc = unsafe { libc::setpgid(0, 0) };
+    if rc != 0 {
+        let already_leader = unsafe { libc::getpgrp() == libc::getpid() };
+        if !already_leader {
+            return Err(error(format!(
+                "setpgid(0, 0) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
     }
+    Ok(())
+}
+
+fn acquire_data_dir_lock(data_dir: &Path) -> Result<File> {
+    let mut os = data_dir.as_os_str().to_os_string();
+    os.push(".lock");
+    let lock_path = PathBuf::from(os);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return Err(error(format!(
+            "failed to acquire exclusive lock on {}: {}",
+            lock_path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(file)
 }
 
 async fn wait_ipc_ready(ipc: &mut IpcEndpoint, parent: &ParentLifetime) -> Result<()> {
@@ -974,7 +1006,6 @@ fn submit_ft_command(gate: Gate, payload: Bytes, sink: EventSink, node: String) 
 }
 
 async fn run_parent(args: &[String]) -> Result<()> {
-    setup_process_group();
     let mut id = String::new();
     let mut data_dir = PathBuf::new();
     let mut super_addr: Option<String> = None;
@@ -1017,6 +1048,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !NODES.contains(&id.as_str()) || data_dir.as_os_str().is_empty() {
         return Err(error("valid --id (1|2|3) and --data-dir are required"));
     }
+    let _data_lock = acquire_data_dir_lock(&data_dir)?;
 
     let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
         if let Some(ref addr) = super_addr {
@@ -1078,6 +1110,9 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
     let diag_id = id.clone();
     let diag_sink = sink.clone();
+    let diag_sup = supervisor.clone();
+    let health_notify = Rc::new(Notify::new());
+    let diag_notify = health_notify.clone();
     supervisor.on_error(move |err| {
         eprintln!("[ft-{diag_id}/supervisor] {err}");
         diag_sink.emit(&FtToSim::Fault {
@@ -1085,6 +1120,9 @@ async fn run_parent(args: &[String]) -> Result<()> {
             kind: "ft_supervisor_error".into(),
             detail: err.to_string(),
         });
+        if diag_sup.is_stopped() {
+            diag_notify.notify_one();
+        }
     });
 
     let open_gate_slot = active_gate.clone();
@@ -1173,7 +1211,36 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut driver_task = tokio::task::spawn_local(driver.run());
+    let health_sup = supervisor.clone();
+    let health_gate = active_gate.clone();
+    let health_link = super_link_opt.clone();
+    let health_id = id.clone();
+    let mut health_task = tokio::task::spawn_local(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick_count: u8 = 0;
+        loop {
+            let send_now = tokio::select! {
+                _ = ticker.tick() => {
+                    let due = tick_count == 0;
+                    tick_count = (tick_count + 1) % 4;
+                    due
+                }
+                _ = health_notify.notified() => false,
+            };
+            if health_sup.is_stopped() {
+                eprintln!("[ft-{health_id}] supervisor entered stopped state — exiting for respawn");
+                break;
+            }
+            if send_now && let Some(ref link) = health_link {
+                let gate_open = health_gate.borrow().as_ref().is_some_and(|g| g.is_open());
+                link.send_health(gate_open);
+            }
+        }
+    });
     let mut open_done = false;
+    let mut open_driver_done = false;
+    let mut health_done = false;
     let mut open_driver_err: Option<Error> = None;
     {
         let open_fut = supervisor.open();
@@ -1187,15 +1254,25 @@ async fn run_parent(args: &[String]) -> Result<()> {
         };
         tokio::select! {
             res = &mut open_fut => {
-                res?;
-                open_done = true;
+                match res {
+                    Ok(()) => open_done = true,
+                    Err(err) => open_driver_err = Some(err),
+                }
             }
             _ = tokio::signal::ctrl_c() => {}
             _ = sigterm.recv() => {}
             _ = super_closed_open => {
                 eprintln!("[ft-{id}] SuperLink disconnected during open — shutting down cleanly");
             }
+            res = &mut health_task => {
+                health_done = true;
+                open_driver_err = Some(match res {
+                    Ok(()) => error("supervisor stopped during open"),
+                    Err(err) => join_error(err),
+                });
+            }
             res = &mut driver_task => {
+                open_driver_done = true;
                 if let Err(err) = res {
                     open_driver_err = Some(join_error(err));
                 } else {
@@ -1205,7 +1282,20 @@ async fn run_parent(args: &[String]) -> Result<()> {
         }
     }
     if !open_done {
-        let _ = tokio::time::timeout(Duration::from_secs(1), supervisor.close(false)).await;
+        if !health_done {
+            health_task.abort();
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(1200), supervisor.close(false)).await;
+        if !open_driver_done
+            && tokio::time::timeout(Duration::from_millis(300), &mut driver_task)
+                .await
+                .is_err()
+        {
+            driver_task.abort();
+        }
+        if let Some(ref link) = super_link_opt {
+            link.shutdown();
+        }
         if let Some(tasks) = super_tasks {
             tasks.abort();
         }
@@ -1238,7 +1328,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         })
     });
 
-    let mut poll_task = super_link_opt.map(|link| {
+    let mut poll_task = super_link_opt.clone().map(|link| {
         let p_gate = active_gate.clone();
         let p_sink = sink.clone();
         let p_id = id.clone();
@@ -1351,6 +1441,13 @@ async fn run_parent(args: &[String]) -> Result<()> {
             eprintln!("[ft-{id}] heartbeat_task exited unexpectedly: {res:?}");
             task_exited_err = Some(error("heartbeat_task exited unexpectedly"));
         }
+        res = &mut health_task => {
+            health_done = true;
+            task_exited_err = Some(match res {
+                Ok(()) => error("supervisor stopped"),
+                Err(err) => join_error(err),
+            });
+        }
         res = &mut driver_task => {
             driver_done = true;
             eprintln!("[ft-{id}] Supervisor driver exited unexpectedly — exiting for super-node respawn");
@@ -1367,27 +1464,33 @@ async fn run_parent(args: &[String]) -> Result<()> {
         t.abort();
     }
     heartbeat_task.abort();
-    let closed = if tokio::time::timeout(Duration::from_secs(1), supervisor.drain_cmd())
-        .await
-        .is_ok()
-    {
-        Ok(())
-    } else {
-        eprintln!("[ft-{id}] graceful drain timed out — forcing close(false)");
-        match tokio::time::timeout(Duration::from_secs(1), supervisor.close(false)).await {
-            Ok(res) => res,
-            Err(_) => Err(error("forced supervisor.close(false) timed out")),
+    if !health_done {
+        health_task.abort();
+    }
+    let closed = match tokio::time::timeout(Duration::from_millis(1200), supervisor.close(false)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            eprintln!("[ft-{id}] supervisor.close(false) failed: {err}");
+            Err(err)
+        }
+        Err(_) => {
+            eprintln!("[ft-{id}] supervisor.close(false) timed out after 1200ms");
+            Err(error("supervisor.close(false) timed out"))
         }
     };
     if !driver_done {
-        match tokio::time::timeout(Duration::from_millis(500), driver_task).await {
+        match tokio::time::timeout(Duration::from_millis(300), &mut driver_task).await {
             Ok(res) => {
                 res.map_err(join_error)?;
             }
             Err(_) => {
-                eprintln!("[ft-{id}] driver_task did not exit within 500ms");
+                eprintln!("[ft-{id}] driver_task did not exit within 300ms — aborting");
+                driver_task.abort();
             }
         }
+    }
+    if let Some(ref link) = super_link_opt {
+        link.shutdown();
     }
     if let Some(tasks) = super_tasks {
         tasks.abort();
@@ -1401,26 +1504,51 @@ async fn run_parent(args: &[String]) -> Result<()> {
     closed
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if matches!(
+    let is_worker = matches!(
         args.first().map(String::as_str),
         Some("procA" | "procB" | "procC" | "apply")
-    ) {
-        let child = ChildArgs::parse(&args)?;
-        return LocalSet::new()
-            .run_until(async move {
-                match child.role.as_str() {
-                    "procA" => run_proc_child(child, ProcRole::A).await,
-                    "procB" => run_proc_child(child, ProcRole::B).await,
-                    "procC" => run_proc_child(child, ProcRole::C).await,
-                    "apply" => run_apply_child(child).await,
-                    other => Err(error(format!("unknown child role: {other}"))),
-                }
-            })
-            .await;
+    );
+    if !is_worker {
+        setup_process_group()?;
     }
 
-    LocalSet::new().run_until(run_parent(&args)).await
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        if is_worker {
+            let child = ChildArgs::parse(&args)?;
+            return LocalSet::new()
+                .run_until(async move {
+                    match child.role.as_str() {
+                        "procA" => run_proc_child(child, ProcRole::A).await,
+                        "procB" => run_proc_child(child, ProcRole::B).await,
+                        "procC" => run_proc_child(child, ProcRole::C).await,
+                        "apply" => run_apply_child(child).await,
+                        other => Err(error(format!("unknown child role: {other}"))),
+                    }
+                })
+                .await;
+        }
+
+        LocalSet::new().run_until(run_parent(&args)).await
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_flock_rejects_concurrent_owner_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_prefix = dir.path().join("1");
+        let guard = acquire_data_dir_lock(&data_prefix).expect("first lock should succeed");
+        assert!(acquire_data_dir_lock(&data_prefix).is_err());
+        drop(guard);
+        let guard2 = acquire_data_dir_lock(&data_prefix).expect("lock should succeed after drop");
+        drop(guard2);
+    }
 }
