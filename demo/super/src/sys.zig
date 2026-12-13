@@ -319,6 +319,46 @@ pub fn fdWrite(fd: fd_t, data: []const u8) WriteResult {
     return .err;
 }
 
+pub const LifelinePipe = struct {
+    rd: fd_t,
+    wr: fd_t,
+
+    pub fn open() !LifelinePipe {
+        var fds: [2]fd_t = .{ -1, -1 };
+        if (c.pipe(&fds) != 0) return error.PipeFailed;
+        errdefer {
+            if (fds[0] >= 0) closeFd(fds[0]);
+            if (fds[1] >= 0) closeFd(fds[1]);
+        }
+        try setCloExec(fds[0]);
+        try setCloExec(fds[1]);
+        try setNonBlock(fds[0]);
+        return .{ .rd = fds[0], .wr = fds[1] };
+    }
+
+    pub fn close(self: *LifelinePipe) void {
+        if (self.rd >= 0) closeFd(self.rd);
+        if (self.wr >= 0) closeFd(self.wr);
+        self.rd = -1;
+        self.wr = -1;
+    }
+};
+
+pub fn parentPipeClosed(fd: fd_t, revents: i16) bool {
+    if ((revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) return true;
+    if ((revents & posix.POLL.IN) != 0) {
+        var buf: [64]u8 = undefined;
+        while (true) {
+            switch (fdRead(fd, &buf)) {
+                .bytes => continue,
+                .would_block => return false,
+                .eof, .err => return true,
+            }
+        }
+    }
+    return false;
+}
+
 extern "c" fn getpgid(pid: pid_t) pid_t;
 extern "c" fn waitid(idtype: c_int, id: u32, infop: *c.siginfo_t, options: c_int) c_int;
 
@@ -332,6 +372,28 @@ pub fn pidAlive(pid: pid_t) bool {
     const rc = c.kill(pid, @enumFromInt(0));
     if (rc == 0) return true;
     return c.errno(rc) == .PERM;
+}
+
+pub fn pidInProcessGroup(pid: pid_t, pgid: pid_t) bool {
+    if (pid <= 0 or pgid <= 0) return false;
+    return getpgid(pid) == pgid;
+}
+
+pub fn processGroupAlive(pgid: pid_t) bool {
+    if (pgid <= 0) return false;
+    const rc = c.kill(-pgid, @enumFromInt(0));
+    if (rc == 0) return true;
+    return c.errno(rc) == .PERM;
+}
+
+pub fn waitProcessGroupGone(pgid: pid_t, max_ms: u32) bool {
+    if (pgid <= 0) return true;
+    const deadline = nowMs() + @as(u64, max_ms);
+    while (true) {
+        if (!processGroupAlive(pgid)) return true;
+        if (nowMs() >= deadline) return false;
+        sleepMs(5);
+    }
 }
 
 pub fn isProcessGroupLeaderAlive(pid: pid_t) bool {
@@ -1007,4 +1069,46 @@ test "rotateFileInPlace enforces O_APPEND so subsequent writes avoid sparse hole
     try std.testing.expect(rotateFileInPlace(path, backup, payload.len, fd_err));
     try std.testing.expectEqual(@as(isize, 3), c.write(fd_out, "xyz", 3));
     try std.testing.expectEqual(@as(?u64, 3), getFileSize(path, null));
+}
+
+test "LifelinePipe inherit_files, pgid=0, pidInProcessGroup, and waitProcessGroupGone" {
+    var pipe = try LifelinePipe.open();
+    errdefer pipe.close();
+
+    var pfd: [1]posix.pollfd = .{.{ .fd = pipe.rd, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try posix.poll(&pfd, 0));
+    try std.testing.expect(!parentPipeClosed(pipe.rd, pfd[0].revents));
+
+    var fd_arg_buf: [16]u8 = undefined;
+    const fd_arg = try std.fmt.bufPrint(&fd_arg_buf, "{d}", .{pipe.rd});
+
+    const child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "exec 0<&- ; read dummy <&\"$1\" ; exit 0",
+            "sh",
+            fd_arg,
+        },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+        .inherit_files = &.{.{ .handle = pipe.rd, .flags = .{ .nonblocking = true } } },
+    });
+    const pid = child.id orelse return error.SpawnNoPid;
+
+    try std.testing.expect(pidInProcessGroup(pid, pid));
+    try std.testing.expect(processGroupAlive(pid));
+
+    // Closing the parent write end wakes the child via EOF and lets it exit.
+    closeFd(pipe.wr);
+    pipe.wr = -1;
+
+    try std.testing.expect(reapBlockingBounded(pid, 2000));
+    try std.testing.expect(waitProcessGroupGone(pid, 500));
+    try std.testing.expect(!processGroupAlive(pid));
+
+    closeFd(pipe.rd);
+    pipe.rd = -1;
 }

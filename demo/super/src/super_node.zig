@@ -94,15 +94,7 @@ const WorkerPidMap = struct {
         if (std.mem.eql(u8, role, "procB")) return self.procB;
         if (std.mem.eql(u8, role, "procC")) return self.procC;
         if (std.mem.eql(u8, role, "apply")) return self.apply;
-        if (std.mem.eql(u8, role, "gate") or std.mem.eql(u8, role, "node")) return self.node_pid;
         return 0;
-    }
-
-    fn killAll(self: *const WorkerPidMap, sig: posix.SIG) void {
-        const pids = [_]sys.pid_t{ self.procA, self.procB, self.procC, self.apply, self.node_pid };
-        for (pids) |pid| {
-            if (pid > 0) sys.killPid(pid, sig);
-        }
     }
 };
 
@@ -122,6 +114,7 @@ const Config = struct {
     out_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49100 },
     director_addr: ?sys.SockAddrV4 = null,
     listen_tcp: ?sys.SockAddrV4 = null,
+    parent_fd: ?sys.fd_t = null,
     laptop_timeouts: bool = false,
 };
 
@@ -207,6 +200,7 @@ const SuperNode = struct {
         if (self.peer_listen_fd) |fd| sys.closeFd(fd);
         sys.closeFd(self.bridge_udp_fd);
         sys.closeFd(self.local_listen_fd);
+        if (self.cfg.parent_fd) |fd| sys.closeFd(fd);
     }
 
     fn tagPrefix(self: *const SuperNode) []const u8 {
@@ -306,6 +300,7 @@ const SuperNode = struct {
             .stdin = .ignore,
             .stdout = .inherit,
             .stderr = .inherit,
+            .pgid = 0,
         });
         self.child_pid = child.id;
         self.child_spawned_ms = sys.nowMs();
@@ -324,11 +319,12 @@ const SuperNode = struct {
         const dest = self.cfg.director_addr orelse return;
         self.last_hb_sent_ms = now;
         var buf: [256]u8 = undefined;
+        const super_pid: sys.pid_t = c.getpid();
         const child_pid: sys.pid_t = self.child_pid orelse 0;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"type\":\"super_hb\",\"kind\":\"{s}\",\"id\":\"{s}\",\"child_pid\":{d},\"gate_open\":{s}}}",
-            .{ self.tagPrefix(), self.cfg.id, child_pid, if (self.gate_open) "true" else "false" },
+            "{{\"type\":\"super_hb\",\"kind\":\"{s}\",\"id\":\"{s}\",\"super_pid\":{d},\"child_pid\":{d},\"gate_open\":{s}}}",
+            .{ self.tagPrefix(), self.cfg.id, super_pid, child_pid, if (self.gate_open) "true" else "false" },
         ) catch return;
         sys.udpSendTo(self.bridge_udp_fd, msg, dest);
     }
@@ -349,19 +345,11 @@ const SuperNode = struct {
         }
     }
 
-    fn killFrozenNow(self: *SuperNode) void {
-        if (self.frozen) |fr| {
-            sys.killPid(fr.pid, .CONT);
-            sys.killPid(fr.pid, .KILL);
-            self.frozen = null;
-        }
-    }
-
     fn finishDeadChild(self: *SuperNode, pid: sys.pid_t, now: u64) ?sys.ReapStatus {
-        self.killFrozenNow();
-        self.workers.killAll(.KILL);
+        self.frozen = null;
         if (pid > 0) posix.kill(-pid, .KILL) catch {};
         const st = sys.reapNonBlockStatus(pid);
+        _ = sys.waitProcessGroupGone(pid, 200);
         self.child_pid = null;
         self.child_killing = false;
         self.gate_open = false;
@@ -405,14 +393,14 @@ const SuperNode = struct {
         self.sendFault("child_unexpected_exit", detail);
     }
 
-    /// Sudden power-pull simulation (SIGKILL child, process group, & all workers immediately).
+    /// Sudden power-pull simulation (SIGKILL child process group immediately).
     fn killChildNow(self: *SuperNode, restart_ms: ?u64, now: u64) void {
-        self.killFrozenNow();
+        self.frozen = null;
         if (self.child_pid) |pid| {
-            self.workers.killAll(.KILL);
             if (pid > 0) posix.kill(-pid, .KILL) catch {};
             sys.killPid(pid, .KILL);
             if (sys.reapBlockingBounded(pid, 200)) {
+                _ = sys.waitProcessGroupGone(pid, 200);
                 self.child_pid = null;
                 self.child_killing = false;
                 self.gate_open = false;
@@ -421,7 +409,6 @@ const SuperNode = struct {
                 self.cleanupNodeIpcDirs();
                 self.sendDirectorHeartbeat(now);
             } else {
-                // Keep worker PIDs intact while child_killing retries until reaped.
                 self.child_killing = true;
             }
         } else {
@@ -441,20 +428,22 @@ const SuperNode = struct {
     fn stopChildGraceful(self: *SuperNode) void {
         self.thawFrozen();
         if (self.child_pid) |pid| {
-            sys.killPid(pid, .TERM);
-            const deadline = sys.nowMs() + 2200;
-            while (sys.nowMs() < deadline) {
-                if (sys.childExitedPeek(pid)) {
-                    _ = self.finishDeadChild(pid, sys.nowMs());
-                    return;
+            if (!self.child_killing) {
+                sys.killPid(pid, .TERM);
+                const deadline = sys.nowMs() + 2200;
+                while (sys.nowMs() < deadline) {
+                    if (sys.childExitedPeek(pid)) {
+                        _ = self.finishDeadChild(pid, sys.nowMs());
+                        return;
+                    }
+                    sys.sleepMs(20);
                 }
-                sys.sleepMs(20);
             }
-            self.killFrozenNow();
-            self.workers.killAll(.KILL);
+            self.frozen = null;
             if (pid > 0) posix.kill(-pid, .KILL) catch {};
             sys.killPid(pid, .KILL);
             _ = sys.reapBlockingBounded(pid, 300);
+            _ = sys.waitProcessGroupGone(pid, 200);
             self.workers.clear();
             self.child_pid = null;
             self.child_killing = false;
@@ -503,9 +492,18 @@ const SuperNode = struct {
         }
     }
 
+    fn verifiedWorkerPid(self: *const SuperNode, pid: sys.pid_t) ?sys.pid_t {
+        const pgid = self.child_pid orelse return null;
+        if (self.child_killing or pid <= 0 or pid == pgid) return null;
+        if (!sys.pidInProcessGroup(pid, pgid)) return null;
+        return pid;
+    }
+
     fn thawFrozen(self: *SuperNode) void {
         if (self.frozen) |fr| {
-            sys.killPid(fr.pid, .CONT);
+            if (self.verifiedWorkerPid(fr.pid)) |pid| {
+                sys.killPid(pid, .CONT);
+            }
             self.frozen = null;
         }
     }
@@ -900,7 +898,7 @@ const SuperNode = struct {
         self.workers.procC = @intCast(p.workers.procC orelse 0);
         self.workers.apply = @intCast(p.workers.apply orelse 0);
         if (self.frozen) |fr| {
-            if (!self.workers.containsPid(fr.pid) and !sys.pidAlive(fr.pid)) {
+            if (!self.workers.containsPid(fr.pid)) {
                 self.frozen = null;
             }
         }
@@ -966,24 +964,21 @@ const SuperNode = struct {
 
         // --- Fault Switchboard Commands ---
         if (std.mem.eql(u8, msg.type, "inject_bitflip")) {
-            const pid = self.workers.apply;
-            if (pid > 0) {
+            if (self.verifiedWorkerPid(self.workers.apply)) |pid| {
                 sys.killPid(pid, .USR1);
             }
             return;
         }
         if (std.mem.eql(u8, msg.type, "corrupt_proc")) {
             const role = msg.role orelse "procA";
-            const pid = self.workers.pidForRole(role);
-            if (pid > 0) {
+            if (self.verifiedWorkerPid(self.workers.pidForRole(role))) |pid| {
                 sys.killPid(pid, .USR1);
             }
             return;
         }
         if (std.mem.eql(u8, msg.type, "kill_worker")) {
             const role = msg.role orelse "procB";
-            const pid = self.workers.pidForRole(role);
-            if (pid > 0) {
+            if (self.verifiedWorkerPid(self.workers.pidForRole(role))) |pid| {
                 if (self.frozen) |fr| {
                     if (fr.pid == pid) {
                         sys.killPid(pid, .CONT);
@@ -997,9 +992,8 @@ const SuperNode = struct {
         }
         if (std.mem.eql(u8, msg.type, "freeze_worker")) {
             const role = msg.role orelse "procB";
-            const pid = self.workers.pidForRole(role);
             const dur = msg.duration_ms orelse 1500;
-            if (pid > 0) {
+            if (self.verifiedWorkerPid(self.workers.pidForRole(role))) |pid| {
                 self.thawFrozen();
                 sys.killPid(pid, .STOP);
                 self.frozen = .{ .pid = pid, .thaw_at_ms = now + dur };
@@ -1080,6 +1074,7 @@ const SuperNode = struct {
 
         var udp_buf: [65536]u8 = undefined;
         var pollfds: [32]posix.pollfd = undefined;
+        var last_loop_ms: u64 = start_ms;
 
         while (!sys.stop_requested.load(.acquire)) {
             const now = sys.nowMs();
@@ -1091,7 +1086,7 @@ const SuperNode = struct {
                 }
             }
 
-            // 2. Reap exited child, check SuperLink liveness & gate-open watchdogs, and restart if enabled.
+            // 2. Reap exited child, finish pending kills, and spawn if enabled.
             if (self.child_pid) |pid| {
                 if (sys.childExitedPeek(pid)) {
                     const was_killing = self.child_killing;
@@ -1104,35 +1099,8 @@ const SuperNode = struct {
                         self.next_spawn_ms = now + delay;
                     }
                 } else if (self.child_killing) {
-                    self.workers.killAll(.KILL);
                     if (pid > 0) posix.kill(-pid, .KILL) catch {};
                     sys.killPid(pid, .KILL);
-                } else if (self.node_enabled) {
-                    const gate_limit: u64 = if (self.cfg.kind == .ft) FT_GATE_CLOSED_WATCHDOG_MS else XT_GATE_CLOSED_WATCHDOG_MS;
-                    if (self.child_fd == null) {
-                        if ((now -| self.child_spawned_ms) >= CHILD_WATCHDOG_MS) {
-                            std.debug.print("[super-{s}-{s}] WATCHDOG: child failed to connect within 5s — restarting\n", .{
-                                self.tagPrefix(), self.cfg.id,
-                            });
-                            self.sendWatchdogFault("child connect timeout >5s");
-                            const delay = self.nextCrashDelayMs(200, now);
-                            self.killChildNow(delay, now);
-                        }
-                    } else if ((now -| self.last_child_rx_ms) >= CHILD_WATCHDOG_MS) {
-                        std.debug.print("[super-{s}-{s}] WATCHDOG: SuperLink silent >5s — restarting\n", .{
-                            self.tagPrefix(), self.cfg.id,
-                        });
-                        self.sendWatchdogFault("superlink silence >5s");
-                        const delay = self.nextCrashDelayMs(200, now);
-                        self.killChildNow(delay, now);
-                    } else if ((now -| self.last_gate_open_ms) >= gate_limit) {
-                        std.debug.print("[super-{s}-{s}] WATCHDOG: Gate closed >{d}s — restarting\n", .{
-                            self.tagPrefix(), self.cfg.id, gate_limit / 1000,
-                        });
-                        self.sendWatchdogFault("gate closed timeout");
-                        const delay = self.nextCrashDelayMs(200, now);
-                        self.killChildNow(delay, now);
-                    }
                 }
             }
             if (self.child_pid == null and self.node_enabled and now >= self.next_spawn_ms) {
@@ -1155,7 +1123,7 @@ const SuperNode = struct {
                 }
             }
 
-            // 4. Build poll() table: local listener, bridge UDP, peer listener, child fd, peers, inbounds.
+            // 4. Build poll() table: optional parent lifeline, local listener, bridge UDP, peer listener, child fd, peers, inbounds.
             var nfds: usize = 0;
             const addPoll = struct {
                 fn f(arr: *[32]posix.pollfd, count: *usize, fd: sys.fd_t, events: i16) ?usize {
@@ -1169,6 +1137,7 @@ const SuperNode = struct {
                 }
             }.f;
 
+            const parent_pfd_idx: ?usize = if (self.cfg.parent_fd) |pfd| addPoll(&pollfds, &nfds, pfd, posix.POLL.IN) else null;
             _ = addPoll(&pollfds, &nfds, self.local_listen_fd, posix.POLL.IN);
             _ = addPoll(&pollfds, &nfds, self.bridge_udp_fd, posix.POLL.IN);
             if (self.peer_listen_fd) |fd| _ = addPoll(&pollfds, &nfds, fd, posix.POLL.IN);
@@ -1191,7 +1160,25 @@ const SuperNode = struct {
 
             _ = posix.poll(pollfds[0..nfds], 10) catch 0;
             if (sys.stop_requested.load(.acquire)) break;
+            if (parent_pfd_idx) |pidx| {
+                if (sys.parentPipeClosed(self.cfg.parent_fd.?, pollfds[pidx].revents)) {
+                    std.debug.print("[super-{s}-{s}] parent exited — shutting down\n", .{
+                        self.tagPrefix(), self.cfg.id,
+                    });
+                    sys.stop_requested.store(true, .release);
+                    break;
+                }
+            }
             const after = sys.nowMs();
+            const loop_gap_ms = after -| last_loop_ms;
+            last_loop_ms = after;
+            if (loop_gap_ms >= 1000) {
+                self.child_spawned_ms = @min(after, self.child_spawned_ms +| loop_gap_ms);
+                if (self.last_child_rx_ms > 0) {
+                    self.last_child_rx_ms = @min(after, self.last_child_rx_ms +| loop_gap_ms);
+                }
+                self.last_gate_open_ms = @min(after, self.last_gate_open_ms +| loop_gap_ms);
+            }
 
             // 5. Accept child local TCP connection (ignoring stale/stray connects).
             while (sys.tcpAccept(self.local_listen_fd)) |new_fd| {
@@ -1265,6 +1252,47 @@ const SuperNode = struct {
                         self.handleChildFrame(self.frame_scratch.items, after);
                     }
                     self.child_buf.maybeShrink(self.alloc);
+                }
+            }
+
+            // 8b. Evaluate SuperLink & gate-open watchdogs *after* draining ready socket frames.
+            if (self.child_pid) |pid| {
+                if (sys.childExitedPeek(pid)) {
+                    const was_killing = self.child_killing;
+                    const st = self.finishDeadChild(pid, after);
+                    if (!was_killing and self.node_enabled) {
+                        self.reportUnexpectedChildExit(pid, st);
+                    }
+                    if (self.node_enabled and self.next_spawn_ms <= after) {
+                        const delay = if (was_killing) 75 else self.nextCrashDelayMs(75, after);
+                        self.next_spawn_ms = after + delay;
+                    }
+                } else if (!self.child_killing and self.node_enabled) {
+                    const gate_limit: u64 = if (self.cfg.kind == .ft) FT_GATE_CLOSED_WATCHDOG_MS else XT_GATE_CLOSED_WATCHDOG_MS;
+                    if (self.child_fd == null) {
+                        if ((after -| self.child_spawned_ms) >= CHILD_WATCHDOG_MS) {
+                            std.debug.print("[super-{s}-{s}] WATCHDOG: child failed to connect within 5s — restarting\n", .{
+                                self.tagPrefix(), self.cfg.id,
+                            });
+                            self.sendWatchdogFault("child connect timeout >5s");
+                            const delay = self.nextCrashDelayMs(200, after);
+                            self.killChildNow(delay, after);
+                        }
+                    } else if ((after -| self.last_child_rx_ms) >= CHILD_WATCHDOG_MS) {
+                        std.debug.print("[super-{s}-{s}] WATCHDOG: SuperLink silent >5s — restarting\n", .{
+                            self.tagPrefix(), self.cfg.id,
+                        });
+                        self.sendWatchdogFault("superlink silence >5s");
+                        const delay = self.nextCrashDelayMs(200, after);
+                        self.killChildNow(delay, after);
+                    } else if ((after -| self.last_gate_open_ms) >= gate_limit) {
+                        std.debug.print("[super-{s}-{s}] WATCHDOG: Gate closed >{d}s — restarting\n", .{
+                            self.tagPrefix(), self.cfg.id, gate_limit / 1000,
+                        });
+                        self.sendWatchdogFault("gate closed timeout");
+                        const delay = self.nextCrashDelayMs(200, after);
+                        self.killChildNow(delay, after);
+                    }
                 }
             }
 
@@ -1461,6 +1489,7 @@ fn usage() noreturn {
         \\  --listen-tcp IP:PORT            TCP listen address for peer super-nodes (optional)
         \\  --peer ID=tcp://IP:PORT         Add TCP peer link (repeatable)
         \\  --peer ID=uart:///dev/ttySC0@921600  Add UART peer link (repeatable)
+        \\  --parent-fd FD                  Optional inherited parent lifeline pipe fd
         \\  --laptop-timeouts               Set MONSTERXT_LAPTOP_TIMEOUTS=1 for child
         \\
     , .{});
@@ -1513,6 +1542,12 @@ pub fn main(init: std.process.Init) !void {
             cfg.listen_tcp = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--peer")) {
             try peers.append(alloc, try parsePeerSpec(next(args, &i)));
+        } else if (std.mem.eql(u8, a, "--parent-fd")) {
+            const pfd = try std.fmt.parseInt(sys.fd_t, next(args, &i), 10);
+            if (pfd < 3) usage();
+            try sys.setCloExec(pfd);
+            try sys.setNonBlock(pfd);
+            cfg.parent_fd = pfd;
         } else if (std.mem.eql(u8, a, "--laptop-timeouts")) {
             cfg.laptop_timeouts = true;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {

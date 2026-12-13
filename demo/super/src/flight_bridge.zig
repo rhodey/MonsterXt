@@ -26,6 +26,7 @@ const Config = struct {
     xp_bind: sys.SockAddrV4 = xplane.DEFAULT_LOCAL_BIND,
     xp_bind_explicit: bool = false,
     director_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49300 },
+    parent_fd: ?sys.fd_t = null,
     xt_addrs: [3]sys.SockAddrV4 = .{
         .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
         .{ .ip = .{ 127, 0, 0, 1 }, .port = 49102 },
@@ -103,6 +104,7 @@ fn usage() noreturn {
         \\  --time SPEC             Time of day: daylight|morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default daylight)
         \\  --weather PRESET        Weather: clear|fair|cloudy|storm|keep (default fair)
         \\  --physics-visual N      X-Plane 3D aero force overlay level (0=off, 1=forces, 2=streamlines, ...)
+        \\  --parent-fd FD          Optional inherited parent lifeline pipe fd
         \\
     , .{});
     std.process.exit(2);
@@ -163,6 +165,12 @@ pub fn main(init: std.process.Init) !void {
             cfg.weather = try xplane.WeatherPreset.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--physics-visual")) {
             cfg.physics_visual = try std.fmt.parseInt(u32, next(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--parent-fd")) {
+            const pfd = try std.fmt.parseInt(sys.fd_t, next(args, &i), 10);
+            if (pfd < 3) usage();
+            try sys.setCloExec(pfd);
+            try sys.setNonBlock(pfd);
+            cfg.parent_fd = pfd;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             usage();
         } else {
@@ -176,6 +184,7 @@ pub fn main(init: std.process.Init) !void {
 
     const ctrl_udp = try sys.udpBind(cfg.ctrl_bind);
     defer sys.closeFd(ctrl_udp);
+    defer if (cfg.parent_fd) |pfd| sys.closeFd(pfd);
 
     var state: xplane.FlightState = .{};
     var xp = xplane.XPlaneUdp.open(cfg.xplane_addr, cfg.xp_bind) catch |err| blk: {
@@ -248,15 +257,27 @@ pub fn main(init: std.process.Init) !void {
     var last_disagree_warn_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
-    var pollfds: [3]posix.pollfd = undefined;
+    var pollfds: [4]posix.pollfd = undefined;
     var last_loop_ms: u64 = sys.nowMs();
 
     while (!sys.stop_requested.load(.acquire)) {
         pollfds[0] = .{ .fd = xt_udp, .events = posix.POLL.IN, .revents = 0 };
         pollfds[1] = .{ .fd = ctrl_udp, .events = posix.POLL.IN, .revents = 0 };
         pollfds[2] = .{ .fd = xp.fd, .events = posix.POLL.IN, .revents = 0 };
-        _ = posix.poll(&pollfds, 10) catch 0;
+        var nfds: usize = 3;
+        if (cfg.parent_fd) |pfd| {
+            pollfds[3] = .{ .fd = pfd, .events = posix.POLL.IN, .revents = 0 };
+            nfds = 4;
+        }
+        _ = posix.poll(pollfds[0..nfds], 10) catch 0;
         if (sys.stop_requested.load(.acquire)) break;
+        if (cfg.parent_fd) |pfd| {
+            if (sys.parentPipeClosed(pfd, pollfds[3].revents)) {
+                std.debug.print("[BRIDGE] parent exited — shutting down\n", .{});
+                sys.stop_requested.store(true, .release);
+                break;
+            }
+        }
         const t = sys.nowMs();
         const loop_gap_ms = t -| last_loop_ms;
         last_loop_ms = t;
