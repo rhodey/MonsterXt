@@ -21,6 +21,11 @@ use monsterxt_demo_cluster::{
         encode_command_input_with_crc, encode_sensor_input, imu_sample_crc32, imu_sample_is_valid,
         verify_command_crc,
     },
+    node_runtime::{
+        self, CloseOutcome, WORKER_DRAIN_DELAY, endpoints, finish_parent_shutdown,
+        finish_worker_owner, forward_ipc_to_worker, laptop_timeouts_enabled, make_worker_pids,
+        record_attempt_is_crash_loop, run_health_loop,
+    },
     protocol::{
         NodeToSim, PollXtReply, SamplePayload, SimToNode, WorkerPids, decode_sample_wire,
         encode_imu_sample, encode_rf_cmd_sample,
@@ -38,7 +43,6 @@ use std::{
     panic::AssertUnwindSafe,
     path::PathBuf,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -74,48 +78,8 @@ fn next_tdma_delay(gate: Option<&Gate>, period_ns: u64, phase_ns: u64) -> Durati
     Duration::from_nanos(period_ns)
 }
 
-static CORRUPT_NEXT: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_sigusr1(_sig: libc::c_int) {
-    CORRUPT_NEXT.store(true, Ordering::SeqCst);
-}
-
-fn install_sigusr1(enabled: bool) {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = if enabled {
-            on_sigusr1 as *const () as libc::sighandler_t
-        } else {
-            libc::SIG_IGN
-        };
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
-    }
-}
-
-fn install_sighup_ignore() {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = libc::SIG_IGN;
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
-    }
-}
-
-fn setup_process_group() -> Result<()> {
-    let rc = unsafe { libc::setpgid(0, 0) };
-    if rc != 0 {
-        let already_leader = unsafe { libc::getpgrp() == libc::getpid() };
-        if !already_leader {
-            return Err(error(format!(
-                "setpgid(0, 0) failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-    }
-    Ok(())
+fn io_error(err: io::Error) -> Error {
+    Error::new(Code::SupervisorError, err.to_string())
 }
 
 async fn wait_ipc_ready(ipc: &mut IpcEndpoint, parent: &ParentLifetime) -> Result<()> {
@@ -138,14 +102,6 @@ fn send_error(err: std::io::Error) -> Error {
 
 fn join_error(err: tokio::task::JoinError) -> Error {
     Error::new(Code::SupervisorError, err.to_string())
-}
-
-fn endpoints(role: &str) -> (String, String) {
-    (format!("gate-{role}"), format!("{role}-gate"))
-}
-
-fn laptop_timeouts_enabled() -> bool {
-    env::var_os("MONSTERXT_LAPTOP_TIMEOUTS").is_some()
 }
 
 fn proc_options() -> monsterxt::proc::Options {
@@ -229,30 +185,6 @@ fn parent_lifetime(args: &ChildArgs) -> Result<ParentLifetime> {
     Ok(unsafe { ParentLifetime::from_inherited(args.parent_fd) }?)
 }
 
-const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(10);
-const CRASH_LOOP_MAX_ATTEMPTS: usize = 6;
-
-fn record_attempt_is_crash_loop(starts: &mut VecDeque<Instant>, now: Instant) -> bool {
-    while let Some(&front) = starts.front() {
-        if now.duration_since(front) > CRASH_LOOP_WINDOW {
-            starts.pop_front();
-        } else {
-            break;
-        }
-    }
-    starts.push_back(now);
-    starts.len() >= CRASH_LOOP_MAX_ATTEMPTS
-}
-
-fn make_worker_pids(namespace: &IpcNamespace, workers: &BTreeMap<String, u32>) -> WorkerPids {
-    WorkerPids {
-        node_pid: std::process::id(),
-        ipc_dir: namespace.directory.to_string_lossy().into_owned(),
-        ipc_prefix: namespace.prefix.clone(),
-        workers: workers.clone(),
-    }
-}
-
 /// Wraps WasmGuest so SIGUSR1 flips a real bit in WASM linear memory on the next step,
 /// forcing MonsterXt's RAM hash check to detect corruption and run live online repair.
 struct FaultableGuest {
@@ -267,7 +199,7 @@ impl Guest for FaultableGuest {
 
     async fn step(&mut self, input: &[u8], seq: u64, idx: u32) -> Result<Bytes> {
         let mut out = self.inner.step(input, seq, idx).await?;
-        if CORRUPT_NEXT.swap(false, Ordering::SeqCst) {
+        if node_runtime::take_corrupt_next() {
             eprintln!(
                 "[{}/apply] COSMIC RAY HIT: flipping bit in WASM RAM & output!",
                 self.id
@@ -303,14 +235,14 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     let parent = parent_lifetime(&args)?;
 
     // Install SIGUSR1 handler before signalling readiness so Chaos signals never race default termination.
-    install_sigusr1(role == ProcRole::A);
+    node_runtime::install_sigusr1(role == ProcRole::A);
 
     let mut ipc = child_endpoint(&args, &args.role)?;
     let sender = ipc.sender();
     let corrupt_id = args.id.clone();
     let corrupt_role = args.role.clone();
     let local_send: SendFrame = Box::new(move |_, mut frame| {
-        if role == ProcRole::A && CORRUPT_NEXT.swap(false, Ordering::SeqCst) && !frame.is_empty() {
+        if role == ProcRole::A && node_runtime::take_corrupt_next() && !frame.is_empty() {
             eprintln!(
                 "[{corrupt_id}/{corrupt_role}] LOCAL FAULT: flipping bit in reply frame to Gate!"
             );
@@ -354,8 +286,8 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
             let tx = fatal_tx.clone();
             let e = err.clone();
             tokio::task::spawn_local(async move {
-                // Allow LocalReply::Err frames to enqueue/flush over IPC before exiting.
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                // Fallback if proc.run() does not return promptly after a fatal diagnostic.
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 let _ = tx.send(e);
             });
         }
@@ -363,24 +295,36 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
 
     wait_ipc_ready(&mut ipc, &parent).await?;
     let (incoming, receiver) = mpsc::channel(1024);
-    let owner = async {
-        proc.run(receiver).await?;
-        std::future::pending::<Result<()>>().await
+    let draining = Rc::new(Cell::new(false));
+    let log_prefix = format!("{}/{}", args.id, args.role);
+    let owner_role = args.role.clone();
+    let owner_draining = draining.clone();
+    let owner = async move {
+        let res = proc.run(receiver).await;
+        let exit_err = finish_worker_owner(
+            &log_prefix,
+            &owner_draining,
+            WORKER_DRAIN_DELAY,
+            res,
+            || error(format!("{owner_role} stopped unexpectedly")),
+        )
+        .await;
+        Err::<(), Error>(exit_err)
     };
-    let network = async {
-        loop {
-            let frame = ipc.recv().await?;
+    let network = forward_ipc_to_worker(
+        &draining,
+        async || Ok(ipc.recv().await?),
+        |frame| {
             incoming
                 .try_send(Received {
                     from: "gate".into(),
                     frame,
                 })
-                .map_err(|e| Error::new(Code::SendError, e.to_string()))?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
-    };
+                .map_err(|e| Error::new(Code::SendError, e.to_string()))
+        },
+    );
     tokio::select! {
+        biased;
         res = owner => res,
         res = network => res,
         Some(err) = fatal_rx.recv() => Err(err),
@@ -394,7 +338,7 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
 async fn run_apply_child(args: ChildArgs) -> Result<()> {
     let parent = parent_lifetime(&args)?;
 
-    install_sigusr1(true);
+    node_runtime::install_sigusr1(true);
 
     let mut ipc = child_endpoint(&args, "apply")?;
     let sender = ipc.sender();
@@ -420,7 +364,7 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
             let tx = fatal_tx.clone();
             let e = err.clone();
             tokio::task::spawn_local(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 let _ = tx.send(e);
             });
         }
@@ -428,24 +372,35 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
 
     wait_ipc_ready(&mut ipc, &parent).await?;
     let (incoming, receiver) = mpsc::channel(1024);
-    let owner = async {
-        apply.run(receiver, local_send).await?;
-        std::future::pending::<Result<()>>().await
+    let draining = Rc::new(Cell::new(false));
+    let log_prefix = format!("{}/apply", args.id);
+    let owner_draining = draining.clone();
+    let owner = async move {
+        let res = apply.run(receiver, local_send).await;
+        let exit_err = finish_worker_owner(
+            &log_prefix,
+            &owner_draining,
+            WORKER_DRAIN_DELAY,
+            res,
+            || error("apply stopped unexpectedly"),
+        )
+        .await;
+        Err::<(), Error>(exit_err)
     };
-    let network = async {
-        loop {
-            let frame = ipc.recv().await?;
+    let network = forward_ipc_to_worker(
+        &draining,
+        async || Ok(ipc.recv().await?),
+        |frame| {
             incoming
                 .try_send(Received {
                     from: "gate".into(),
                     frame,
                 })
-                .map_err(|e| Error::new(Code::SendError, e.to_string()))?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
-    };
+                .map_err(|e| Error::new(Code::SendError, e.to_string()))
+        },
+    );
     tokio::select! {
+        biased;
         res = owner => res,
         res = network => res,
         Some(err) = fatal_rx.recv() => Err(err),
@@ -550,7 +505,7 @@ async fn setup_attempt(
     *active_ipc.borrow_mut() = Some(namespace.clone());
     active_workers.borrow_mut().clear();
     if let ClusterMode::SuperProxy(ref link) = cluster {
-        link.publish_worker_pids(&make_worker_pids(&namespace, &BTreeMap::new()));
+        link.publish_worker_pids(&make_worker_pids(&namespace.directory, &namespace.prefix, &BTreeMap::new()));
     }
 
     let mut tcp = match &cluster {
@@ -794,7 +749,11 @@ async fn setup_attempt(
                 .collect();
             *ready_workers.borrow_mut() = workers.clone();
             if let Some(ref link) = ready_proxy {
-                link.publish_worker_pids(&make_worker_pids(&ready_ns, &workers));
+                link.publish_worker_pids(&make_worker_pids(
+                    &ready_ns.directory,
+                    &ready_ns.prefix,
+                    &workers,
+                ));
             }
             Ok(())
         })
@@ -1058,13 +1017,14 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !NODES.contains(&id.as_str()) || !wasm_path.is_file() {
         return Err(error("valid --id (1|2|3) and --wasm <path> are required"));
     }
+    let _node_lock = node_runtime::acquire_exclusive_lock(&PathBuf::from(format!(
+        "/tmp/mxt-lock-xt-{id}.lock"
+    )))
+    .map_err(io_error)?;
 
     let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
         if let Some(fd) = super_fd {
-            #[cfg(target_os = "linux")]
-            unsafe {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            }
+            node_runtime::enable_linux_pdeathsig();
             let (link, tasks) = SuperLink::from_fd(fd)?;
             (
                 ClusterMode::SuperProxy(link.clone()),
@@ -1207,7 +1167,11 @@ async fn run_parent(args: &[String]) -> Result<()> {
         *open_gate_slot.borrow_mut() = Some(gate.clone());
 
         if let (Some(link), Some(ns)) = (&open_super, open_ipc.borrow().as_ref()) {
-            link.publish_worker_pids(&make_worker_pids(ns, &open_workers.borrow()));
+            link.publish_worker_pids(&make_worker_pids(
+                &ns.directory,
+                &ns.prefix,
+                &open_workers.borrow(),
+            ));
         }
 
         let mut lids = open_listeners.borrow_mut();
@@ -1328,35 +1292,15 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let health_id = id.clone();
     let health_crash_loop = crash_loop.clone();
     let mut health_task = tokio::task::spawn_local(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(250));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tick_count: u8 = 0;
-        let mut link_failed_logged = false;
-        loop {
-            let send_now = tokio::select! {
-                _ = ticker.tick() => {
-                    let due = tick_count == 0;
-                    tick_count = (tick_count + 1) % 4;
-                    due
-                }
-                _ = health_notify.notified() => false,
-            };
-            if health_crash_loop.get() {
-                eprintln!("[{health_id}] hot crash-restart loop detected — exiting for respawn");
-                break;
-            }
-            if health_sup.is_stopped() {
-                eprintln!("[{health_id}] supervisor entered stopped state — exiting for respawn");
-                break;
-            }
-            if send_now && let Some(ref link) = health_link {
-                let gate_open = health_gate.borrow().as_ref().is_some_and(|g| g.is_open());
-                if !link.send_health(gate_open) && !link_failed_logged {
-                    link_failed_logged = true;
-                    eprintln!("[{health_id}] SuperLink health check failed — closing link");
-                }
-            }
-        }
+        run_health_loop(
+            health_id,
+            health_crash_loop,
+            move || health_sup.is_stopped(),
+            move || health_gate.borrow().as_ref().is_some_and(|g| g.is_open()),
+            health_link,
+            health_notify,
+        )
+        .await;
     });
     let mut open_done = false;
     let mut open_driver_done = false;
@@ -1409,17 +1353,15 @@ async fn run_parent(args: &[String]) -> Result<()> {
         if !health_done {
             health_task.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_millis(1000), supervisor.close(false)).await;
-        if !open_driver_done
-            && tokio::time::timeout(Duration::from_millis(300), &mut driver_task)
-                .await
-                .is_err()
-        {
-            driver_task.abort();
-        }
-        if let (Some(link), Some(tasks)) = (super_link_opt.as_ref(), super_tasks.take()) {
-            link.shutdown_graceful(tasks, Duration::from_millis(100)).await;
-        }
+        let _ = finish_parent_shutdown(
+            &id,
+            supervisor.close(false),
+            open_driver_done,
+            &mut driver_task,
+            super_link_opt.as_ref(),
+            super_tasks.take(),
+        )
+        .await;
         return open_driver_err.map_or(Ok(()), Err);
     }
 
@@ -1827,32 +1769,23 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !health_done {
         health_task.abort();
     }
-    let closed = match tokio::time::timeout(Duration::from_millis(1000), supervisor.close(false)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => {
-            eprintln!("[{id}] supervisor.close(false) failed: {err}");
-            Err(err)
-        }
-        Err(_) => {
-            eprintln!("[{id}] supervisor.close(false) timed out after 1000ms");
-            Err(error("supervisor.close(false) timed out"))
-        }
+    let (close_outcome, shutdown_driver_err) = finish_parent_shutdown(
+        &id,
+        supervisor.close(false),
+        driver_done,
+        &mut driver_task,
+        super_link_opt.as_ref(),
+        super_tasks.take(),
+    )
+    .await;
+    if let Some(err) = shutdown_driver_err {
+        driver_join_err.get_or_insert_with(|| join_error(err));
+    }
+    let closed = match close_outcome {
+        CloseOutcome::Ok => Ok(()),
+        CloseOutcome::Err(err) => Err(err),
+        CloseOutcome::TimedOut => Err(error("supervisor.close(false) timed out")),
     };
-    if !driver_done {
-        match tokio::time::timeout(Duration::from_millis(300), &mut driver_task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                driver_join_err.get_or_insert_with(|| join_error(err));
-            }
-            Err(_) => {
-                eprintln!("[{id}] driver_task did not exit within 300ms — aborting");
-                driver_task.abort();
-            }
-        }
-    }
-    if let (Some(link), Some(tasks)) = (super_link_opt.as_ref(), super_tasks.take()) {
-        link.shutdown_graceful(tasks, Duration::from_millis(100)).await;
-    }
     if let Some(err) = driver_join_err.or(task_exited_err) {
         return Err(err);
     }
@@ -1863,15 +1796,15 @@ async fn run_parent(args: &[String]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    install_sigusr1(false);
-    install_sighup_ignore();
+    node_runtime::install_sigusr1(false);
+    node_runtime::install_sighup_ignore();
     let args: Vec<String> = env::args().skip(1).collect();
     let is_worker = matches!(
         args.first().map(String::as_str),
         Some("procA" | "procB" | "apply")
     );
     if !is_worker {
-        setup_process_group()?;
+        node_runtime::setup_process_group().map_err(io_error)?;
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1947,28 +1880,5 @@ mod tests {
         assert_eq!(batch3.len(), 2);
         assert!(batch3.iter().all(|s| s.roll_deg < 10.0));
         assert_eq!(last_tick3, 1);
-    }
-
-    #[test]
-    fn crash_loop_detector_trips_on_rapid_restarts_and_prunes_old_window() {
-        let t0 = Instant::now();
-        let mut starts = VecDeque::new();
-        for i in 0..5 {
-            assert!(!record_attempt_is_crash_loop(
-                &mut starts,
-                t0 + Duration::from_secs(i)
-            ));
-        }
-        // Sixth attempt inside 10s window trips the circuit breaker.
-        assert!(record_attempt_is_crash_loop(
-            &mut starts,
-            t0 + Duration::from_secs(5)
-        ));
-
-        // Once the window advances past old attempts, count resets below threshold.
-        assert!(!record_attempt_is_crash_loop(
-            &mut starts,
-            t0 + Duration::from_secs(16)
-        ));
     }
 }

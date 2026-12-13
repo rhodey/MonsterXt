@@ -20,6 +20,11 @@ use monsterft::{
 };
 use monsterxt_demo_cluster::{
     autopilot::command_crc32,
+    node_runtime::{
+        self, CloseOutcome, endpoints, finish_parent_shutdown, finish_worker_owner,
+        forward_ipc_to_worker, laptop_timeouts_enabled, make_worker_pids,
+        record_attempt_is_crash_loop, run_health_loop,
+    },
     protocol::{FtToSim, PollFtReply, SimToFt, WorkerPids},
     superlink::SuperLink,
 };
@@ -29,14 +34,12 @@ use std::{
     collections::{BTreeMap, VecDeque},
     env,
     ffi::OsString,
-    fs::{File, OpenOptions},
     io,
     net::{SocketAddr, UdpSocket as StdUdpSocket},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::RawFd,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -48,71 +51,14 @@ use tokio::{
 
 const NODES: [&str; 3] = ["1", "2", "3"];
 
-static CORRUPT_NEXT: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_sigusr1(_sig: libc::c_int) {
-    CORRUPT_NEXT.store(true, Ordering::SeqCst);
+fn io_error(err: io::Error) -> Error {
+    Error::new(Code::SupervisorError, err.to_string())
 }
 
-fn install_sigusr1(enabled: bool) {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = if enabled {
-            on_sigusr1 as *const () as libc::sighandler_t
-        } else {
-            libc::SIG_IGN
-        };
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
-    }
-}
-
-fn install_sighup_ignore() {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = libc::SIG_IGN;
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
-    }
-}
-
-fn setup_process_group() -> Result<()> {
-    let rc = unsafe { libc::setpgid(0, 0) };
-    if rc != 0 {
-        let already_leader = unsafe { libc::getpgrp() == libc::getpid() };
-        if !already_leader {
-            return Err(error(format!(
-                "setpgid(0, 0) failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn acquire_data_dir_lock(data_dir: &Path) -> Result<File> {
+fn data_dir_lock_path(data_dir: &Path) -> PathBuf {
     let mut os = data_dir.as_os_str().to_os_string();
     os.push(".lock");
-    let lock_path = PathBuf::from(os);
-    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        return Err(error(format!(
-            "failed to acquire exclusive lock on {}: {}",
-            lock_path.display(),
-            io::Error::last_os_error()
-        )));
-    }
-    Ok(file)
+    PathBuf::from(os)
 }
 
 async fn wait_ipc_ready(ipc: &mut IpcEndpoint, parent: &ParentLifetime) -> Result<()> {
@@ -135,14 +81,6 @@ fn send_error(err: std::io::Error) -> Error {
 
 fn join_error(err: tokio::task::JoinError) -> Error {
     Error::new(Code::SupervisorError, err.to_string())
-}
-
-fn endpoints(role: &str) -> (String, String) {
-    (format!("gate-{role}"), format!("{role}-gate"))
-}
-
-fn laptop_timeouts_enabled() -> bool {
-    env::var_os("MONSTERXT_LAPTOP_TIMEOUTS").is_some()
 }
 
 fn proc_options() -> ProcOptions {
@@ -234,30 +172,6 @@ fn child_endpoint(args: &ChildArgs, role: &str) -> Result<IpcEndpoint> {
 fn parent_lifetime(args: &ChildArgs) -> Result<ParentLifetime> {
     // SAFETY: Parent maps lifeline pipe read end to args.parent_fd.
     Ok(unsafe { ParentLifetime::from_inherited(args.parent_fd) }?)
-}
-
-const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(10);
-const CRASH_LOOP_MAX_ATTEMPTS: usize = 6;
-
-fn record_attempt_is_crash_loop(starts: &mut VecDeque<Instant>, now: Instant) -> bool {
-    while let Some(&front) = starts.front() {
-        if now.duration_since(front) > CRASH_LOOP_WINDOW {
-            starts.pop_front();
-        } else {
-            break;
-        }
-    }
-    starts.push_back(now);
-    starts.len() >= CRASH_LOOP_MAX_ATTEMPTS
-}
-
-fn make_worker_pids(namespace: &IpcNamespace, workers: &BTreeMap<String, u32>) -> WorkerPids {
-    WorkerPids {
-        node_pid: std::process::id(),
-        ipc_dir: namespace.directory.to_string_lossy().into_owned(),
-        ipc_prefix: namespace.prefix.clone(),
-        workers: workers.clone(),
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -436,14 +350,14 @@ fn query_stats(db: &Connection) -> Result<DbResult> {
 
 async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     let parent = parent_lifetime(&args)?;
-    install_sigusr1(role == ProcRole::A);
+    node_runtime::install_sigusr1(role == ProcRole::A);
 
     let mut ipc = child_endpoint(&args, &args.role)?;
     let sender = ipc.sender();
     let corrupt_id = args.id.clone();
     let corrupt_role = args.role.clone();
     let local_send: SendFrame = Box::new(move |_, mut frame| {
-        if role == ProcRole::A && CORRUPT_NEXT.swap(false, Ordering::SeqCst) && !frame.is_empty() {
+        if role == ProcRole::A && node_runtime::take_corrupt_next() && !frame.is_empty() {
             eprintln!(
                 "[ft-{corrupt_id}/{corrupt_role}] LOCAL FAULT: flipping bit in reply frame to Gate!"
             );
@@ -473,34 +387,37 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
 
     wait_ipc_ready(&mut ipc, &parent).await?;
     let (incoming, receiver) = mpsc::channel(1024);
-    let owner_id = args.id.clone();
+    let draining = Rc::new(Cell::new(false));
+    let log_prefix = format!("ft-{}/{}", args.id, args.role);
     let owner_role = args.role.clone();
-    let owner = async {
-        let exit_err = match proc.run(receiver).await {
-            Ok(()) => error(format!("{owner_role} stopped unexpectedly")),
-            Err(err) => {
-                eprintln!("[ft-{owner_id}/{owner_role}] stopped: {err}");
-                err
-            }
-        };
+    let owner_draining = draining.clone();
+    let owner = async move {
+        let res = proc.run(receiver).await;
         // Briefly allow Gate to read any final RepairStartup / error reply over IPC before exit.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        Err(exit_err)
+        let exit_err = finish_worker_owner(
+            &log_prefix,
+            &owner_draining,
+            Duration::from_millis(200),
+            res,
+            || error(format!("{owner_role} stopped unexpectedly")),
+        )
+        .await;
+        Err::<(), Error>(exit_err)
     };
-    let network = async {
-        loop {
-            let frame = ipc.recv().await?;
+    let network = forward_ipc_to_worker(
+        &draining,
+        async || Ok(ipc.recv().await?),
+        |frame| {
             incoming
                 .try_send(Received {
                     from: "gate".into(),
                     frame,
                 })
-                .map_err(|e| Error::new(Code::SendError, e.to_string()))?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
-    };
+                .map_err(|e| Error::new(Code::SendError, e.to_string()))
+        },
+    );
     tokio::select! {
+        biased;
         res = owner => res,
         res = network => res,
         res = parent.closed() => {
@@ -512,7 +429,7 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
 
 async fn run_apply_child(args: ChildArgs) -> Result<()> {
     let parent = parent_lifetime(&args)?;
-    install_sigusr1(false);
+    node_runtime::install_sigusr1(false);
 
     let mut ipc = child_endpoint(&args, "apply")?;
     let sender = ipc.sender();
@@ -528,33 +445,36 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
 
     wait_ipc_ready(&mut ipc, &parent).await?;
     let (incoming, receiver) = mpsc::channel(1024);
-    let owner_id = args.id.clone();
-    let owner = async {
-        let exit_err = match apply.run(receiver, local_send).await {
-            Ok(()) => error("apply stopped unexpectedly"),
-            Err(err) => {
-                eprintln!("[ft-{owner_id}/apply] stopped: {err}");
-                err
-            }
-        };
+    let draining = Rc::new(Cell::new(false));
+    let log_prefix = format!("ft-{}/apply", args.id);
+    let owner_draining = draining.clone();
+    let owner = async move {
+        let res = apply.run(receiver, local_send).await;
         // Briefly allow Gate to read any final error/repair reply over IPC before exit.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        Err(exit_err)
+        let exit_err = finish_worker_owner(
+            &log_prefix,
+            &owner_draining,
+            Duration::from_millis(200),
+            res,
+            || error("apply stopped unexpectedly"),
+        )
+        .await;
+        Err::<(), Error>(exit_err)
     };
-    let network = async {
-        loop {
-            let frame = ipc.recv().await?;
+    let network = forward_ipc_to_worker(
+        &draining,
+        async || Ok(ipc.recv().await?),
+        |frame| {
             incoming
                 .try_send(Received {
                     from: "gate".into(),
                     frame,
                 })
-                .map_err(|e| Error::new(Code::SendError, e.to_string()))?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), Error>(())
-    };
+                .map_err(|e| Error::new(Code::SendError, e.to_string()))
+        },
+    );
     tokio::select! {
+        biased;
         res = owner => res,
         res = network => res,
         res = parent.closed() => {
@@ -656,7 +576,11 @@ async fn setup_attempt(
     *active_ipc.borrow_mut() = Some(namespace.clone());
     active_workers.borrow_mut().clear();
     if let ClusterMode::SuperProxy(ref link) = cluster {
-        link.publish_worker_pids(&make_worker_pids(&namespace, &BTreeMap::new()));
+        link.publish_worker_pids(&make_worker_pids(
+            &namespace.directory,
+            &namespace.prefix,
+            &BTreeMap::new(),
+        ));
     }
 
     let mut tcp = match &cluster {
@@ -898,7 +822,11 @@ async fn setup_attempt(
                 .collect();
             *ready_workers.borrow_mut() = workers.clone();
             if let Some(ref link) = ready_proxy {
-                link.publish_worker_pids(&make_worker_pids(&ready_ns, &workers));
+                link.publish_worker_pids(&make_worker_pids(
+                    &ready_ns.directory,
+                    &ready_ns.prefix,
+                    &workers,
+                ));
             }
             Ok(())
         })
@@ -1104,14 +1032,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !NODES.contains(&id.as_str()) || data_dir.as_os_str().is_empty() {
         return Err(error("valid --id (1|2|3) and --data-dir are required"));
     }
-    let _data_lock = acquire_data_dir_lock(&data_dir)?;
+    let _data_lock = node_runtime::acquire_exclusive_lock(&data_dir_lock_path(&data_dir))
+        .map_err(io_error)?;
 
     let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
         if let Some(fd) = super_fd {
-            #[cfg(target_os = "linux")]
-            unsafe {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            }
+            node_runtime::enable_linux_pdeathsig();
             let (link, tasks) = SuperLink::from_fd(fd)?;
             (
                 ClusterMode::SuperProxy(link.clone()),
@@ -1243,7 +1169,11 @@ async fn run_parent(args: &[String]) -> Result<()> {
         }
         *open_gate_slot.borrow_mut() = Some(gate.clone());
         if let (Some(link), Some(ns)) = (&open_super, open_ipc.borrow().as_ref()) {
-            link.publish_worker_pids(&make_worker_pids(ns, &open_workers.borrow()));
+            link.publish_worker_pids(&make_worker_pids(
+                &ns.directory,
+                &ns.prefix,
+                &open_workers.borrow(),
+            ));
         }
 
         let mut lids = open_listeners.borrow_mut();
@@ -1311,38 +1241,18 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let health_sup = supervisor.clone();
     let health_gate = active_gate.clone();
     let health_link = super_link_opt.clone();
-    let health_id = id.clone();
+    let health_id = format!("ft-{id}");
     let health_crash_loop = crash_loop.clone();
     let mut health_task = tokio::task::spawn_local(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(250));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tick_count: u8 = 0;
-        let mut link_failed_logged = false;
-        loop {
-            let send_now = tokio::select! {
-                _ = ticker.tick() => {
-                    let due = tick_count == 0;
-                    tick_count = (tick_count + 1) % 4;
-                    due
-                }
-                _ = health_notify.notified() => false,
-            };
-            if health_crash_loop.get() {
-                eprintln!("[ft-{health_id}] hot crash-restart loop detected — exiting for respawn");
-                break;
-            }
-            if health_sup.is_stopped() {
-                eprintln!("[ft-{health_id}] supervisor entered stopped state — exiting for respawn");
-                break;
-            }
-            if send_now && let Some(ref link) = health_link {
-                let gate_open = health_gate.borrow().as_ref().is_some_and(|g| g.is_open());
-                if !link.send_health(gate_open) && !link_failed_logged {
-                    link_failed_logged = true;
-                    eprintln!("[ft-{health_id}] SuperLink health check failed — closing link");
-                }
-            }
-        }
+        run_health_loop(
+            health_id,
+            health_crash_loop,
+            move || health_sup.is_stopped(),
+            move || health_gate.borrow().as_ref().is_some_and(|g| g.is_open()),
+            health_link,
+            health_notify,
+        )
+        .await;
     });
     let mut open_done = false;
     let mut open_driver_done = false;
@@ -1395,17 +1305,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
         if !health_done {
             health_task.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_millis(1000), supervisor.close(false)).await;
-        if !open_driver_done
-            && tokio::time::timeout(Duration::from_millis(300), &mut driver_task)
-                .await
-                .is_err()
-        {
-            driver_task.abort();
-        }
-        if let (Some(link), Some(tasks)) = (super_link_opt.as_ref(), super_tasks.take()) {
-            link.shutdown_graceful(tasks, Duration::from_millis(100)).await;
-        }
+        let log_prefix = format!("ft-{id}");
+        let _ = finish_parent_shutdown(
+            &log_prefix,
+            supervisor.close(false),
+            open_driver_done,
+            &mut driver_task,
+            super_link_opt.as_ref(),
+            super_tasks.take(),
+        )
+        .await;
         return open_driver_err.map_or(Ok(()), Err);
     }
 
@@ -1617,32 +1526,24 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !health_done {
         health_task.abort();
     }
-    let closed = match tokio::time::timeout(Duration::from_millis(1000), supervisor.close(false)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => {
-            eprintln!("[ft-{id}] supervisor.close(false) failed: {err}");
-            Err(err)
-        }
-        Err(_) => {
-            eprintln!("[ft-{id}] supervisor.close(false) timed out after 1000ms");
-            Err(error("supervisor.close(false) timed out"))
-        }
+    let log_prefix = format!("ft-{id}");
+    let (close_outcome, shutdown_driver_err) = finish_parent_shutdown(
+        &log_prefix,
+        supervisor.close(false),
+        driver_done,
+        &mut driver_task,
+        super_link_opt.as_ref(),
+        super_tasks.take(),
+    )
+    .await;
+    if let Some(err) = shutdown_driver_err {
+        driver_join_err.get_or_insert_with(|| join_error(err));
+    }
+    let closed = match close_outcome {
+        CloseOutcome::Ok => Ok(()),
+        CloseOutcome::Err(err) => Err(err),
+        CloseOutcome::TimedOut => Err(error("supervisor.close(false) timed out")),
     };
-    if !driver_done {
-        match tokio::time::timeout(Duration::from_millis(300), &mut driver_task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                driver_join_err.get_or_insert_with(|| join_error(err));
-            }
-            Err(_) => {
-                eprintln!("[ft-{id}] driver_task did not exit within 300ms — aborting");
-                driver_task.abort();
-            }
-        }
-    }
-    if let (Some(link), Some(tasks)) = (super_link_opt.as_ref(), super_tasks.take()) {
-        link.shutdown_graceful(tasks, Duration::from_millis(100)).await;
-    }
     if let Some(err) = driver_join_err.or(task_exited_err) {
         return Err(err);
     }
@@ -1653,15 +1554,15 @@ async fn run_parent(args: &[String]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    install_sigusr1(false);
-    install_sighup_ignore();
+    node_runtime::install_sigusr1(false);
+    node_runtime::install_sighup_ignore();
     let args: Vec<String> = env::args().skip(1).collect();
     let is_worker = matches!(
         args.first().map(String::as_str),
         Some("procA" | "procB" | "procC" | "apply")
     );
     if !is_worker {
-        setup_process_group()?;
+        node_runtime::setup_process_group().map_err(io_error)?;
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1697,30 +1598,13 @@ mod tests {
     fn data_dir_flock_rejects_concurrent_owner_and_releases_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let data_prefix = dir.path().join("1");
-        let guard = acquire_data_dir_lock(&data_prefix).expect("first lock should succeed");
-        assert!(acquire_data_dir_lock(&data_prefix).is_err());
+        let lock_path = data_dir_lock_path(&data_prefix);
+        let guard =
+            node_runtime::acquire_exclusive_lock(&lock_path).expect("first lock should succeed");
+        assert!(node_runtime::acquire_exclusive_lock(&lock_path).is_err());
         drop(guard);
-        let guard2 = acquire_data_dir_lock(&data_prefix).expect("lock should succeed after drop");
+        let guard2 = node_runtime::acquire_exclusive_lock(&lock_path)
+            .expect("lock should succeed after drop");
         drop(guard2);
-    }
-
-    #[test]
-    fn crash_loop_detector_trips_on_rapid_restarts_and_prunes_old_window() {
-        let t0 = Instant::now();
-        let mut starts = VecDeque::new();
-        for i in 0..5 {
-            assert!(!record_attempt_is_crash_loop(
-                &mut starts,
-                t0 + Duration::from_secs(i)
-            ));
-        }
-        assert!(record_attempt_is_crash_loop(
-            &mut starts,
-            t0 + Duration::from_secs(5)
-        ));
-        assert!(!record_attempt_is_crash_loop(
-            &mut starts,
-            t0 + Duration::from_secs(16)
-        ));
     }
 }

@@ -25,8 +25,8 @@ pub const TAG_PING: u8 = 0x07;
 pub const TAG_PONG: u8 = 0x08;
 
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
-const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
-const KEEPALIVE_RX_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_MAX_MISSED_PINGS: u32 = 8;
 
 type PeerCallback = Rc<RefCell<Option<Box<dyn FnMut(Bytes)>>>>;
 
@@ -40,7 +40,9 @@ pub struct SuperLink {
     peer_cb: PeerCallback,
     pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>>,
     closed: Rc<Cell<bool>>,
-    last_rx_at: Rc<Cell<Instant>>,
+    rx_seq: Rc<Cell<u64>>,
+    last_ping_rx_seq: Rc<Cell<u64>>,
+    missed_pings: Rc<Cell<u32>>,
     drain_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -124,7 +126,9 @@ impl SuperLink {
         let pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>> =
             Rc::new(RefCell::new(None));
         let closed = Rc::new(Cell::new(false));
-        let last_rx_at = Rc::new(Cell::new(Instant::now()));
+        let rx_seq = Rc::new(Cell::new(0u64));
+        let last_ping_rx_seq = Rc::new(Cell::new(0u64));
+        let missed_pings = Rc::new(Cell::new(0u32));
         let (drain_tx, mut drain_wr) = watch::channel(false);
         let (shutdown_tx, mut shutdown_wr) = watch::channel(false);
         let mut shutdown_rd = shutdown_tx.subscribe();
@@ -193,7 +197,7 @@ impl SuperLink {
         let cb_slot = peer_cb.clone();
         let poll_slot = pending_poll.clone();
         let closed_rd = closed.clone();
-        let last_rx_at_rd = last_rx_at.clone();
+        let rx_seq_rd = rx_seq.clone();
         let shutdown_tx_rd = shutdown_tx.clone();
         let reader = tokio::task::spawn_local(async move {
             let mut len_buf = [0u8; 4];
@@ -226,19 +230,19 @@ impl SuperLink {
                 let payload = &body[1..];
                 match tag {
                     TAG_PEER_RECV => {
-                        last_rx_at_rd.set(Instant::now());
+                        rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
                         if let Some(cb) = cb_slot.borrow_mut().as_mut() {
                             cb(Bytes::copy_from_slice(payload));
                         }
                     }
                     TAG_POLL_RES => {
-                        last_rx_at_rd.set(Instant::now());
+                        rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
                         if let Some(reply) = poll_slot.borrow_mut().take() {
                             let _ = reply.send(payload.to_vec());
                         }
                     }
                     TAG_PONG => {
-                        last_rx_at_rd.set(Instant::now());
+                        rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
                     }
                     _ => {}
                 }
@@ -256,7 +260,9 @@ impl SuperLink {
                 peer_cb,
                 pending_poll,
                 closed,
-                last_rx_at,
+                rx_seq,
+                last_ping_rx_seq,
+                missed_pings,
                 drain_tx,
                 shutdown_tx,
             },
@@ -371,16 +377,24 @@ impl SuperLink {
     }
 
     pub fn send_health(&self, gate_open: bool) -> bool {
-        self.send_health_with_timeout(gate_open, KEEPALIVE_RX_TIMEOUT)
+        self.send_health_with_limit(gate_open, DEFAULT_MAX_MISSED_PINGS)
     }
 
-    pub fn send_health_with_timeout(&self, gate_open: bool, rx_timeout: Duration) -> bool {
+    pub fn send_health_with_limit(&self, gate_open: bool, max_missed_pings: u32) -> bool {
         if self.closed.get() {
             return false;
         }
-        if self.last_rx_at.get().elapsed() >= rx_timeout {
-            self.shutdown();
-            return false;
+        let cur = self.rx_seq.get();
+        if cur != self.last_ping_rx_seq.get() {
+            self.last_ping_rx_seq.set(cur);
+            self.missed_pings.set(0);
+        } else {
+            let missed = self.missed_pings.get().saturating_add(1);
+            self.missed_pings.set(missed);
+            if missed >= max_missed_pings {
+                self.shutdown();
+                return false;
+            }
         }
         if self
             .prio_tx
@@ -407,33 +421,71 @@ impl SuperLink {
                 "super-node link closed",
             ));
         }
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         *self.pending_poll.borrow_mut() = Some(tx);
-        let io_res = tokio::time::timeout(timeout, async {
+        if let Err(err) = tokio::time::timeout(timeout, async {
             self.prio_tx
                 .send(build_frame(TAG_POLL_REQ, &[]))
                 .await
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::BrokenPipe, "super-node disconnected")
-                })?;
-            rx.await.map_err(|_| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "super-node poll cancelled")
-            })
+                })
         })
-        .await;
-        let bytes = match io_res {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(err)) => {
+        .await
+        {
+            let _ = err;
+            let _ = self.pending_poll.borrow_mut().take();
+            self.shutdown();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "super-node poll request send timed out",
+            ));
+        } else if self.pending_poll.borrow().is_none() && self.closed.get() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "super-node disconnected",
+            ));
+        }
+
+        let slice = timeout.min(Duration::from_secs(1));
+        let total_slices: u32 = ((timeout.as_millis() + 999) / 1000).max(1) as u32;
+        let mut expired_slices: u32 = 0;
+        let bytes = loop {
+            if self.closed.get() {
                 let _ = self.pending_poll.borrow_mut().take();
-                self.shutdown();
-                return Err(err);
-            }
-            Err(_) => {
-                self.shutdown();
                 return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "super-node poll timed out",
+                    io::ErrorKind::BrokenPipe,
+                    "super-node link closed",
                 ));
+            }
+            let slice_start = Instant::now();
+            match tokio::time::timeout(slice, &mut rx).await {
+                Ok(Ok(bytes)) => break bytes,
+                Ok(Err(_)) => {
+                    let _ = self.pending_poll.borrow_mut().take();
+                    self.shutdown();
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "super-node poll cancelled",
+                    ));
+                }
+                Err(_) => {
+                    // If a host CPU stall delayed wakeup well past `slice`, yield once and
+                    // do not count this stalled slice toward timeout so reader can drain TAG_POLL_RES.
+                    if slice_start.elapsed() > slice + Duration::from_millis(500) {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    expired_slices += 1;
+                    if expired_slices >= total_slices {
+                        let _ = self.pending_poll.borrow_mut().take();
+                        self.shutdown();
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "super-node poll timed out",
+                        ));
+                    }
+                }
             }
         };
         serde_json::from_slice(&bytes)
@@ -563,8 +615,8 @@ mod tests {
                 let mut parent = UnixStream::from_std(parent_std).unwrap();
                 let (link, mut tasks) = SuperLink::from_fd(child_std.into_raw_fd()).unwrap();
 
-                // Peer responds with TAG_PONG -> keeps link healthy past timeout window.
-                assert!(link.send_health_with_timeout(true, Duration::from_millis(40)));
+                // Peer responds with TAG_PONG -> keeps link healthy across ticks.
+                assert!(link.send_health_with_limit(true, 3));
                 let mut hdr = [0u8; 4];
                 parent.read_exact(&mut hdr).await.unwrap();
                 let len = u32::from_be_bytes(hdr) as usize;
@@ -572,14 +624,16 @@ mod tests {
                 parent.read_exact(&mut body).await.unwrap();
                 assert_eq!(body, [TAG_PING, 1]);
 
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                // One silent tick does not trip limit=3, and a PONG resets missed count to 0.
+                assert!(link.send_health_with_limit(true, 3));
                 parent.write_all(&build_frame(TAG_PONG, &[])).await.unwrap();
-                tokio::task::yield_now().await;
-                assert!(link.send_health_with_timeout(true, Duration::from_millis(40)));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert!(link.send_health_with_limit(true, 3));
 
-                // If peer goes silent past rx_timeout, send_health shuts down the link.
-                tokio::time::sleep(Duration::from_millis(55)).await;
-                assert!(!link.send_health_with_timeout(true, Duration::from_millis(40)));
+                // 3 consecutive silent health ticks shut down the link.
+                assert!(link.send_health_with_limit(true, 3));
+                assert!(link.send_health_with_limit(true, 3));
+                assert!(!link.send_health_with_limit(true, 3));
                 assert!(link.is_closed());
                 tasks.wait_disconnected().await;
 
