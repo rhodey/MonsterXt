@@ -7,6 +7,8 @@ const voter_mod = @import("voter.zig");
 
 const NodeKind = enum { xt, ft };
 const DiskFault = enum { none, wipe, damage };
+const CHILD_WATCHDOG_MS: u64 = 5_000;
+const INBOUND_IDLE_EVICT_MS: u64 = 5_000;
 
 const PeerKind = union(enum) {
     tcp: sys.SockAddrV4,
@@ -32,13 +34,14 @@ const PeerLink = struct {
         self.buf.deinit(alloc);
     }
 
-    fn close(self: *PeerLink) void {
+    fn close(self: *PeerLink, alloc: std.mem.Allocator) void {
         if (self.fd) |fd| sys.closeFd(fd);
         self.fd = null;
         self.connecting = false;
         self.connect_start_ms = 0;
         self.pfd_idx = null;
         self.buf.clear();
+        self.buf.maybeShrink(alloc);
     }
 };
 
@@ -127,7 +130,7 @@ const SuperNode = struct {
     child_pid: ?sys.pid_t = null,
     child_spawned_ms: u64 = 0,
     last_child_rx_ms: u64 = 0,
-    child_seen_rx: bool = false,
+    child_killing: bool = false,
     node_enabled: bool = true,
     next_spawn_ms: u64 = 0,
     child_fd: ?sys.fd_t = null,
@@ -290,7 +293,7 @@ const SuperNode = struct {
         self.child_pid = child.id;
         self.child_spawned_ms = sys.nowMs();
         self.last_child_rx_ms = 0;
-        self.child_seen_rx = false;
+        self.child_killing = false;
         self.workers.clear();
         if (child.id) |pid| {
             self.workers.node_pid = pid;
@@ -310,15 +313,20 @@ const SuperNode = struct {
     /// Sudden power-pull simulation (SIGKILL child, process group, & all workers immediately).
     fn killChildNow(self: *SuperNode, restart_ms: ?u64, now: u64) void {
         self.thawFrozen();
-        self.workers.killAll(.KILL);
         if (self.child_pid) |pid| {
+            self.workers.killAll(.KILL);
             if (pid > 0) posix.kill(-pid, .KILL) catch {};
             sys.killPid(pid, .KILL);
             if (sys.reapBlockingBounded(pid, 200)) {
                 self.child_pid = null;
+                self.child_killing = false;
                 self.cleanupDeadIpc();
                 self.cleanupNodeIpcDirs();
+            } else {
+                self.child_killing = true;
             }
+        } else {
+            self.child_killing = false;
         }
         self.workers.clear();
         self.dropChildSocket();
@@ -334,12 +342,13 @@ const SuperNode = struct {
         self.thawFrozen();
         if (self.child_pid) |pid| {
             sys.killPid(pid, .TERM);
-            const deadline = sys.nowMs() + 1500;
+            const deadline = sys.nowMs() + 2000;
             while (sys.nowMs() < deadline) {
                 if (sys.reapNonBlock(pid)) {
-                    self.workers.killAll(.KILL);
+                    if (pid > 0) posix.kill(-pid, .KILL) catch {};
                     self.workers.clear();
                     self.child_pid = null;
+                    self.child_killing = false;
                     self.cleanupDeadIpc();
                     self.cleanupNodeIpcDirs();
                     return;
@@ -352,6 +361,7 @@ const SuperNode = struct {
             _ = sys.reapBlockingBounded(pid, 500);
             self.workers.clear();
             self.child_pid = null;
+            self.child_killing = false;
             self.cleanupDeadIpc();
             self.cleanupNodeIpcDirs();
         }
@@ -361,8 +371,8 @@ const SuperNode = struct {
         if (self.child_fd) |fd| sys.closeFd(fd);
         self.child_fd = null;
         self.last_child_rx_ms = 0;
-        self.child_seen_rx = false;
         self.child_buf.clear();
+        self.child_buf.maybeShrink(self.alloc);
     }
 
     /// Log an unexpected SuperLink error and restart the child cleanly so a node can
@@ -373,8 +383,9 @@ const SuperNode = struct {
             // If the child already exited normally/intentionally, reap it quietly instead of logging a link error.
             if (sys.reapNonBlock(pid)) {
                 self.thawFrozen();
-                self.workers.killAll(.KILL);
+                if (pid > 0) posix.kill(-pid, .KILL) catch {};
                 self.child_pid = null;
+                self.child_killing = false;
                 self.workers.clear();
                 self.cleanupDeadIpc();
                 self.cleanupNodeIpcDirs();
@@ -383,10 +394,11 @@ const SuperNode = struct {
                 }
                 return;
             }
-            if (self.node_enabled) {
+            if (self.node_enabled and !self.child_killing) {
                 std.debug.print("[super-{s}-{s}] SuperLink dropped ({s}) — restarting node\n", .{
                     self.tagPrefix(), self.cfg.id, reason,
                 });
+                self.sendWatchdogFault(reason);
                 self.killChildNow(100, now);
             }
         }
@@ -444,8 +456,17 @@ const SuperNode = struct {
                         self.reply_scratch.appendSlice(self.alloc, self.cfg.id) catch return;
                         self.reply_scratch.appendSlice(self.alloc, frame) catch return;
                         p.buf.pushLenFrame(self.alloc, self.reply_scratch.items) catch return;
+                        if (self.reply_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
+                            self.reply_scratch.shrinkAndFree(self.alloc, 0);
+                        } else {
+                            self.reply_scratch.clearRetainingCapacity();
+                        }
                         if (!p.connecting) {
-                            if (!p.buf.flushToFd(p.fd.?)) p.close();
+                            if (!p.buf.flushToFd(p.fd.?)) {
+                                p.close(self.alloc);
+                            } else {
+                                p.buf.maybeShrink(self.alloc);
+                            }
                         }
                     }
                 },
@@ -626,7 +647,6 @@ const SuperNode = struct {
     fn handleChildFrame(self: *SuperNode, raw: []const u8, now: u64) void {
         if (raw.len == 0) return;
         self.last_child_rx_ms = now;
-        self.child_seen_rx = true;
         const tag = raw[0];
         const payload = raw[1..];
 
@@ -649,6 +669,7 @@ const SuperNode = struct {
             wire.TAG_WORKER_PIDS => {
                 self.updateWorkerPids(payload);
             },
+            wire.TAG_PING => {},
             else => {},
         }
     }
@@ -921,12 +942,13 @@ const SuperNode = struct {
                 }
             }
 
-            // 2. Reap exited child, check startup/SuperLink liveness watchdogs, and restart if enabled.
+            // 2. Reap exited child, check unified 5s startup/SuperLink liveness watchdog, and restart if enabled.
             if (self.child_pid) |pid| {
                 if (sys.reapNonBlock(pid)) {
                     self.thawFrozen();
-                    self.workers.killAll(.KILL);
+                    if (pid > 0) posix.kill(-pid, .KILL) catch {};
                     self.child_pid = null;
+                    self.child_killing = false;
                     self.workers.clear();
                     self.dropChildSocket();
                     self.cleanupDeadIpc();
@@ -934,24 +956,24 @@ const SuperNode = struct {
                     if (self.node_enabled and self.next_spawn_ms <= now) {
                         self.next_spawn_ms = now + 75;
                     }
+                } else if (self.child_killing) {
+                    if (pid > 0) posix.kill(-pid, .KILL) catch {};
+                    sys.killPid(pid, .KILL);
                 } else if (self.node_enabled) {
                     if (self.child_fd == null) {
-                        if ((now -| self.child_spawned_ms) >= 10_000) {
-                            std.debug.print("[super-{s}-{s}] WATCHDOG: child failed to connect within 10s — restarting\n", .{
+                        if ((now -| self.child_spawned_ms) >= CHILD_WATCHDOG_MS) {
+                            std.debug.print("[super-{s}-{s}] WATCHDOG: child failed to connect within 5s — restarting\n", .{
                                 self.tagPrefix(), self.cfg.id,
                             });
-                            self.sendWatchdogFault("child connect timeout >10s");
+                            self.sendWatchdogFault("child connect timeout >5s");
                             self.killChildNow(200, now);
                         }
-                    } else {
-                        const watchdog_ms: u64 = if (self.child_seen_rx) 5_000 else 12_000;
-                        if ((now -| self.last_child_rx_ms) >= watchdog_ms) {
-                            std.debug.print("[super-{s}-{s}] WATCHDOG: SuperLink silent >{d}ms — restarting\n", .{
-                                self.tagPrefix(), self.cfg.id, watchdog_ms,
-                            });
-                            self.sendWatchdogFault(if (self.child_seen_rx) "superlink silence >5s" else "superlink startup >12s");
-                            self.killChildNow(200, now);
-                        }
+                    } else if ((now -| self.last_child_rx_ms) >= CHILD_WATCHDOG_MS) {
+                        std.debug.print("[super-{s}-{s}] WATCHDOG: SuperLink silent >5s — restarting\n", .{
+                            self.tagPrefix(), self.cfg.id,
+                        });
+                        self.sendWatchdogFault("superlink silence >5s");
+                        self.killChildNow(200, now);
                     }
                 }
             }
@@ -1015,17 +1037,16 @@ const SuperNode = struct {
                 self.dropChildSocket();
                 self.child_fd = new_fd;
                 self.last_child_rx_ms = after;
-                self.child_seen_rx = false;
             }
 
-            // 6. Accept incoming peer TCP connections, evicting idle (>30s) or stalest slots if >= 12.
+            // 6. Accept incoming peer TCP connections, evicting idle (>5s) or stalest slots if >= 12.
             if (self.peer_listen_fd) |lfd| {
                 while (sys.tcpAccept(lfd)) |new_fd| {
                     if (self.inbounds.items.len >= 12) {
                         var evicted = false;
                         var j: usize = 0;
                         while (j < self.inbounds.items.len) {
-                            if ((after -| self.inbounds.items[j].last_rx_ms) >= 30_000) {
+                            if ((after -| self.inbounds.items[j].last_rx_ms) >= INBOUND_IDLE_EVICT_MS) {
                                 var old = self.inbounds.swapRemove(j);
                                 sys.closeFd(old.fd);
                                 old.buf.deinit(self.alloc);
@@ -1087,12 +1108,12 @@ const SuperNode = struct {
                                 p.connecting = false;
                                 p.connect_start_ms = 0;
                             } else {
-                                p.close();
+                                p.close(self.alloc);
                             }
                         }
                     }
                     if (p.connecting and p.connect_start_ms > 0 and (after -| p.connect_start_ms) >= 3000) {
-                        p.close();
+                        p.close(self.alloc);
                     }
                     if (p.fd == null or p.connecting) continue;
                 } else if (p.kind == .tcp) {
@@ -1102,12 +1123,12 @@ const SuperNode = struct {
                             var tmp: [256]u8 = undefined;
                             switch (sys.fdRead(fd, &tmp)) {
                                 .eof, .err => {
-                                    p.close();
+                                    p.close(self.alloc);
                                     continue;
                                 },
                                 .bytes, .would_block => {
                                     if ((pfd.revents & (posix.POLL.ERR | posix.POLL.HUP)) != 0) {
-                                        p.close();
+                                        p.close(self.alloc);
                                         continue;
                                     }
                                 },
@@ -1118,25 +1139,32 @@ const SuperNode = struct {
 
                 if (p.buf.tx.items.len > 0) {
                     if (!p.buf.flushToFd(fd)) {
-                        p.close();
+                        p.close(self.alloc);
                         continue;
                     }
                     p.buf.maybeShrink(self.alloc);
                 }
 
                 if (p.kind == .uart) {
-                    if (!p.buf.readFromFd(self.alloc, fd)) {
-                        p.close();
+                    const revents: i16 = if (p.pfd_idx) |pidx| pollfds[pidx].revents else 0;
+                    if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) {
+                        p.close(self.alloc);
                         continue;
                     }
-                    while (true) {
-                        const got = p.buf.popUartFrame(self.alloc, &self.frame_scratch) catch false;
-                        if (!got) break;
-                        if (!self.isLinkBlocked(p.id, after)) {
-                            self.deliverToChild(self.frame_scratch.items);
+                    if ((revents & posix.POLL.IN) != 0) {
+                        if (!p.buf.readFromUartFd(self.alloc, fd)) {
+                            p.close(self.alloc);
+                            continue;
                         }
+                        while (true) {
+                            const got = p.buf.popUartFrame(self.alloc, &self.frame_scratch) catch false;
+                            if (!got) break;
+                            if (!self.isLinkBlocked(p.id, after)) {
+                                self.deliverToChild(self.frame_scratch.items);
+                            }
+                        }
+                        p.buf.maybeShrink(self.alloc);
                     }
-                    p.buf.maybeShrink(self.alloc);
                 }
             }
 

@@ -124,7 +124,7 @@ pub const CRASH_DATAREF_COUNT: usize = 2;
 pub const CRASH_BASE_INDEX: i32 = CAMERA_BASE_INDEX + @as(i32, @intCast(CAMERA_DATAREF_COUNT));
 pub const CRASH_DATAREFS = [CRASH_DATAREF_COUNT][]const u8{
     "sim/flightmodel2/misc/has_crashed",
-    "sim/flightmodel2/gear/onground_any",
+    "sim/flightmodel/failures/onground_any",
 };
 
 pub const FlightState = struct {
@@ -201,11 +201,11 @@ pub const FlightState = struct {
             } else if (slot < 6) {
                 self.aircraft_pos[slot - 3] = value;
             } else {
-                const rounded = @round(value);
-                if (rounded >= @as(f32, @floatFromInt(std.math.minInt(i32))) and
-                    rounded <= @as(f32, @floatFromInt(std.math.maxInt(i32))))
+                const r64: f64 = @floatCast(@round(value));
+                if (r64 >= @as(f64, @floatFromInt(std.math.minInt(i32))) and
+                    r64 <= @as(f64, @floatFromInt(std.math.maxInt(i32))))
                 {
-                    self.view_type = @intFromFloat(rounded);
+                    self.view_type = @intFromFloat(r64);
                 }
             }
             return;
@@ -606,8 +606,14 @@ test "FlightState rejects NaN/Inf and out-of-range view_type, and decodes crash 
     st.apply(0, std.math.nan(f32));
     st.apply(6, std.math.inf(f32));
     st.apply(CAMERA_BASE_INDEX + 6, 1.0e20);
+    st.apply(CAMERA_BASE_INDEX + 6, @as(f32, @floatFromInt(std.math.maxInt(i32))));
     try std.testing.expectEqual(@as(u32, 0), st.seen_mask);
     try std.testing.expectEqual(@as(?i32, null), st.view_type);
+
+    st.apply(CAMERA_BASE_INDEX + 6, @as(f32, @floatFromInt(std.math.minInt(i32))));
+    try std.testing.expectEqual(@as(?i32, std.math.minInt(i32)), st.view_type);
+    st.apply(CAMERA_BASE_INDEX + 6, 1018.0);
+    try std.testing.expectEqual(@as(?i32, 1018), st.view_type);
 
     st.apply(CRASH_BASE_INDEX, 1.0);
     st.apply(CRASH_BASE_INDEX + 1, 1.0);

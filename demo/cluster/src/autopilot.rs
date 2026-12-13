@@ -226,8 +226,15 @@ pub fn imu_sample_is_valid(s: &ImuSample) -> bool {
     .into_iter()
     .all(f32::is_finite);
     finite
+        && (-360.0..=360.0).contains(&s.roll_deg)
+        && (-180.0..=180.0).contains(&s.pitch_deg)
+        && (-360.0..=360.0).contains(&s.heading_deg)
+        && (-1000.0..=1000.0).contains(&s.roll_rate_dps)
+        && (-1000.0..=1000.0).contains(&s.pitch_rate_dps)
+        && (-1000.0..=1000.0).contains(&s.yaw_rate_dps)
         && (-50.0..=1200.0).contains(&s.ias_kt)
         && (-2000.0..=100_000.0).contains(&s.alt_ft)
+        && (-60_000.0..=60_000.0).contains(&s.vsi_fpm)
         && (-90.0..=90.0).contains(&s.lat_deg)
         && (-180.0..=180.0).contains(&s.lon_deg)
 }
@@ -817,6 +824,53 @@ mod tests {
         }
         assert!(out_inv.roll < -0.3, "expected strong roll toward upright, got {}", out_inv.roll);
         assert!(out_inv.pitch <= 0.2, "expected unloaded pitch while inverted, got {}", out_inv.pitch);
+
+        // Circular roll/heading voting across +/-180 and 0/360 seam (with outlier rejection),
+        // plus circular 2-sample average and unconditional inverted pitch unload at pitch >= dive_limit.
+        let mut ap4 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let wrap_a = ImuSample {
+            roll_deg: 179.0,
+            heading_deg: 359.0,
+            ias_kt: 340.0,
+            alt_ft: 8500.0,
+            ..Default::default()
+        };
+        let wrap_b = ImuSample {
+            roll_deg: -179.0,
+            heading_deg: 1.0,
+            ias_kt: 340.0,
+            alt_ft: 8500.0,
+            ..Default::default()
+        };
+        let wrap_bad = ImuSample {
+            roll_deg: 0.0,
+            heading_deg: 180.0,
+            ias_kt: 340.0,
+            alt_ft: 8500.0,
+            ..Default::default()
+        };
+        // Even with the outlier in slot 0, circular median picks one of +/-179 (rolling wings-level),
+        // and inverted pitch unload triggers even with pitch_deg == 0.0 >= dive_limit.
+        let mut out_wrap = ap4.step_sensor(0.05, &[wrap_bad, wrap_a, wrap_b]).unwrap();
+        for _ in 0..4 {
+            out_wrap = ap4.step_sensor(0.05, &[wrap_bad, wrap_a, wrap_b]).unwrap();
+        }
+        assert!(out_wrap.roll.abs() > 0.3, "expected roll toward upright at +/-179 bank, got {}", out_wrap.roll);
+        assert!(out_wrap.pitch <= 0.1, "expected unloaded pitch while inverted even at level pitch, got {}", out_wrap.pitch);
+
+        // Two-sample average across +/-180 seam: 179 and -179 average to +/-180, NOT 0 deg upright.
+        let mut ap5 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let mut out_pair = ap5.step_sensor(0.05, &[wrap_a, wrap_b]).unwrap();
+        for _ in 0..4 {
+            out_pair = ap5.step_sensor(0.05, &[wrap_a, wrap_b]).unwrap();
+        }
+        assert!(out_pair.roll.abs() > 0.3, "expected roll toward upright on 179/-179 pair, got {}", out_pair.roll);
+
+        // imu_sample_is_valid rejects out-of-range rates/angles matching step.c.
+        let bad_rate = ImuSample { roll_rate_dps: 5000.0, ..good };
+        assert!(!imu_sample_is_valid(&bad_rate));
+        let bad_vsi = ImuSample { vsi_fpm: 100_000.0, ..good };
+        assert!(!imu_sample_is_valid(&bad_vsi));
 
         // decode_control_output rejects bad CRC and non-finite fields.
         let mut raw = [0u8; CONTROL_OUTPUT_SIZE];

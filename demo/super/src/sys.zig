@@ -337,6 +337,16 @@ pub fn reapBlockingBounded(pid: pid_t, max_ms: u32) bool {
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
 pub fn getFileSize(path: [:0]const u8, fd_opt: ?fd_t) ?u64 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx: linux.Statx = undefined;
+        const rc = if (fd_opt) |fd|
+            c.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stx)
+        else
+            c.statx(posix.AT.FDCWD, path.ptr, 0, .{ .SIZE = true }, &stx);
+        if (rc != 0) return null;
+        return stx.size;
+    }
     var st: c.Stat = undefined;
     const rc = if (fd_opt) |fd| c.fstat(fd, &st) else c.stat(path.ptr, &st);
     if (rc != 0 or st.size < 0) return null;
@@ -380,6 +390,24 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
     }
 }
 
+fn fdMatchesPath(fd: fd_t, path: [:0]const u8) bool {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st_fd: linux.Statx = undefined;
+        var st_path: linux.Statx = undefined;
+        if (c.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st_fd) != 0) return false;
+        if (c.statx(posix.AT.FDCWD, path.ptr, 0, .{ .INO = true }, &st_path) != 0) return false;
+        return st_fd.dev_major == st_path.dev_major and
+            st_fd.dev_minor == st_path.dev_minor and
+            st_fd.ino == st_path.ino;
+    }
+    var st_fd: c.Stat = undefined;
+    var st_path: c.Stat = undefined;
+    if (c.fstat(fd, &st_fd) != 0) return false;
+    if (c.stat(path.ptr, &st_path) != 0) return false;
+    return st_fd.dev == st_path.dev and st_fd.ino == st_path.ino;
+}
+
 /// Rotate `path` to `backup_path` in place when size >= `max_bytes`, keeping inherited O_APPEND fds valid.
 /// Returns true if rotation occurred.
 pub fn rotateFileInPlace(
@@ -388,16 +416,31 @@ pub fn rotateFileInPlace(
     max_bytes: u64,
     truncate_fd: ?fd_t,
 ) bool {
-    const size = getFileSize(path, truncate_fd) orelse return false;
+    const use_fd: ?fd_t = if (truncate_fd) |fd| (if (fdMatchesPath(fd, path)) fd else null) else null;
+    const size = getFileSize(path, use_fd) orelse return false;
     if (size < max_bytes) return false;
 
-    _ = c.unlink(backup_path.ptr);
-    const cloned = if (builtin.os.tag == .macos) clonefile(path.ptr, backup_path.ptr, 0) == 0 else false;
+    var tmp_buf: [4096]u8 = undefined;
+    if (backup_path.len + 5 > tmp_buf.len) return false;
+    @memcpy(tmp_buf[0..backup_path.len], backup_path);
+    @memcpy(tmp_buf[backup_path.len .. backup_path.len + 4], ".tmp");
+    tmp_buf[backup_path.len + 4] = 0;
+    const tmp_path: [:0]const u8 = tmp_buf[0 .. backup_path.len + 4 :0];
+
+    _ = c.unlink(tmp_path.ptr);
+    const cloned = if (builtin.os.tag == .macos) clonefile(path.ptr, tmp_path.ptr, 0) == 0 else false;
     if (!cloned) {
-        if (!copyFileFallback(path, backup_path)) return false;
+        if (!copyFileFallback(path, tmp_path)) {
+            _ = c.unlink(tmp_path.ptr);
+            return false;
+        }
+    }
+    if (c.rename(tmp_path.ptr, backup_path.ptr) != 0) {
+        _ = c.unlink(tmp_path.ptr);
+        return false;
     }
 
-    if (truncate_fd) |fd| {
+    if (use_fd) |fd| {
         while (true) {
             const rc = c.ftruncate(fd, 0);
             if (rc == 0) break;
@@ -414,6 +457,9 @@ pub fn rotateFileInPlace(
     }
     return true;
 }
+
+extern "c" fn cfsetispeed(termios_p: *posix.termios, speed: posix.speed_t) c_int;
+extern "c" fn cfsetospeed(termios_p: *posix.termios, speed: posix.speed_t) c_int;
 
 /// Open a POSIX UART serial device (e.g. /dev/ttySC0) in raw 8N1 non-blocking mode.
 /// Supports SC16IS752 SPI-UART speeds up to 921600 / 1000000 baud on Raspberry Pi OS.
@@ -436,6 +482,9 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
     tio.cflag.CLOCAL = true;
     tio.cflag.PARENB = false;
     tio.cflag.CSTOPB = false;
+    if (@hasField(@TypeOf(tio.cflag), "CRTSCTS")) {
+        tio.cflag.CRTSCTS = false;
+    }
     tio.cc[@intFromEnum(posix.V.MIN)] = 0;
     tio.cc[@intFromEnum(posix.V.TIME)] = 0;
 
@@ -448,8 +497,9 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
             1000000 => .B1000000,
             else => return error.UnsupportedBaudRate,
         };
-        tio.ispeed = speed;
-        tio.ospeed = speed;
+        if (cfsetispeed(&tio, speed) != 0 or cfsetospeed(&tio, speed) != 0) {
+            return error.UnsupportedBaudRate;
+        }
     } else if (builtin.os.tag == .macos) {
         // On macOS, speed_t is the literal integer baud rate in termios.
         tio.ispeed = @enumFromInt(baud);
@@ -629,4 +679,72 @@ test "rotateFileInPlace clones backup and truncates live fd" {
 
     try std.testing.expectEqual(@as(isize, 3), c.write(fd, "xyz", 3));
     try std.testing.expectEqual(@as(?u64, 3), getFileSize(path, fd));
+}
+
+test "rotateFileInPlace preserves existing backup on failure and guards mismatched fd" {
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    var m_buf: [96]u8 = @splat(0);
+    var b_buf: [96]u8 = @splat(0);
+    var w_buf: [96]u8 = @splat(0);
+
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_rot2_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+
+    const m_s = try std.fmt.bufPrint(m_buf[0 .. m_buf.len - 1], "/tmp/mxt_rot2_{d}_missing.log", .{pid});
+    m_buf[m_s.len] = 0;
+    const missing_path: [:0]const u8 = m_buf[0..m_s.len :0];
+
+    const b_s = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "/tmp/mxt_rot2_{d}.log.1", .{pid});
+    b_buf[b_s.len] = 0;
+    const backup: [:0]const u8 = b_buf[0..b_s.len :0];
+
+    const w_s = try std.fmt.bufPrint(w_buf[0 .. w_buf.len - 1], "/tmp/mxt_rot2_{d}_wrong.log", .{pid});
+    w_buf[w_s.len] = 0;
+    const wrong_path: [:0]const u8 = w_buf[0..w_s.len :0];
+
+    _ = c.unlink(missing_path.ptr);
+    defer _ = c.unlink(path.ptr);
+    defer _ = c.unlink(backup.ptr);
+    defer _ = c.unlink(wrong_path.ptr);
+
+    // Seed existing backup that must survive a failed rotation.
+    const b_fd = try posix.openat(posix.AT.FDCWD, backup, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    try std.testing.expectEqual(@as(isize, 7), c.write(b_fd, "keep-me", 7));
+    closeFd(b_fd);
+
+    const wrong_fd = try posix.openat(posix.AT.FDCWD, wrong_path, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer closeFd(wrong_fd);
+    try std.testing.expectEqual(@as(isize, 16), c.write(wrong_fd, "0123456789abcdef", 16));
+
+    // Passing wrong_fd for a missing path must fail and keep both backup and wrong_fd intact.
+    try std.testing.expect(!rotateFileInPlace(missing_path, backup, 1, wrong_fd));
+    try std.testing.expectEqual(@as(?u64, 7), getFileSize(backup, null));
+    try std.testing.expectEqual(@as(?u64, 16), getFileSize(wrong_path, wrong_fd));
+
+    // Passing wrong_fd for an oversized real path rotates path without truncating wrong_fd.
+    const p_fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    try std.testing.expectEqual(@as(isize, 10), c.write(p_fd, "newpayload", 10));
+    closeFd(p_fd);
+
+    try std.testing.expect(rotateFileInPlace(path, backup, 10, wrong_fd));
+    try std.testing.expectEqual(@as(?u64, 0), getFileSize(path, null));
+    try std.testing.expectEqual(@as(?u64, 10), getFileSize(backup, null));
+    try std.testing.expectEqual(@as(?u64, 16), getFileSize(wrong_path, wrong_fd));
 }

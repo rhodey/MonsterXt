@@ -226,21 +226,21 @@ pub const HudServer = struct {
             switch (cl.mode) {
                 .free => {},
                 .reading_req => {
-                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS or now -| cl.created_ms >= CLIENT_IDLE_TIMEOUT_MS) {
                         cl.close();
                         continue;
                     }
                     self.serviceRead(cl);
                 },
                 .sending_html => {
-                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS or now -| cl.created_ms >= CLIENT_IDLE_TIMEOUT_MS) {
                         cl.close();
                         continue;
                     }
                     self.serviceWriteHtml(cl);
                 },
                 .sending_small => {
-                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS or now -| cl.created_ms >= CLIENT_IDLE_TIMEOUT_MS) {
                         cl.close();
                         continue;
                     }

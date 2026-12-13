@@ -189,10 +189,11 @@ pub fn main(init: std.process.Init) !void {
     var last_control_ms: ?u64 = null;
     var failsafe_last_ms: ?u64 = null;
     var last_rref_ms: u64 = sys.nowMs();
-    var last_rref_resub_ms: u64 = 0;
+    var last_rref_resub_ms: u64 = sys.nowMs();
     var crash_since_ms: ?u64 = null;
     var last_crash_reset_ms: u64 = 0;
     var gear_retracted = false;
+    var gear_retract_at_ms: ?u64 = null;
     var target_fuel_kg: [xplane.FUEL_TANK_COUNT]f32 = @splat(0);
     var last_refuel_ms: u64 = sys.nowMs();
     var last_daylight_wrap_ms: u64 = 0;
@@ -204,6 +205,7 @@ pub fn main(init: std.process.Init) !void {
     var boot_pause_sent_ms: ?u64 = if (cfg.resume_live) sys.nowMs() else null;
     var ready_to_fly = cfg.resume_live;
     var auto_unpaused = cfg.resume_live;
+    var resume_unpause_done = !cfg.resume_live;
     var unpause_sent_ms: ?u64 = null;
     var camera_dist_done = cfg.resume_live;
     var camera_rref_subscribed = false;
@@ -362,8 +364,11 @@ pub fn main(init: std.process.Init) !void {
         if (state.paused) {
             last_control_ms = null;
             failsafe_last_ms = null;
-            crash_since_ms = null;
-        } else if (ready_to_fly and !control_fresh and (failsafe_last_ms == null or (t -| failsafe_last_ms.?) >= 33)) {
+            if (!state.has_crashed) crash_since_ms = null;
+        } else if (ready_to_fly and !control_fresh and
+            state.hasPauseState() and state.attitude_updates > 0 and (t -| last_rref_ms) < 2000 and
+            (failsafe_last_ms == null or (t -| failsafe_last_ms.?) >= 33))
+        {
             failsafe_last_ms = t;
             const roll_deg = wrap180(state.roll_deg);
             const roll_cmd = std.math.clamp(-0.025 * roll_deg - 0.008 * state.roll_rate_dps, -0.85, 0.85);
@@ -380,7 +385,9 @@ pub fn main(init: std.process.Init) !void {
                 break :blk std.math.clamp(0.025 * (target_pitch - state.pitch_deg) - 0.012 * state.pitch_rate_dps, -0.75, 0.75);
             };
             const yaw_cmd = std.math.clamp(-0.010 * state.yaw_rate_dps, -0.40, 0.40);
-            const thr_cmd: f32 = if (state.ias_kt < 260.0)
+            const thr_cmd: f32 = if (state.pitch_deg < -12.0)
+                0.02
+            else if (state.ias_kt < 260.0)
                 0.90
             else if (state.ias_kt > 440.0)
                 0.25
@@ -400,9 +407,15 @@ pub fn main(init: std.process.Init) !void {
         if (fields > 0) {
             last_rref_ms = t;
         } else {
-            const core_seen = (state.seen_mask & 0x7ff) == 0x7ff;
-            if (((t -| last_rref_ms) >= 2000 or !core_seen) and (t -| last_rref_resub_ms) >= 2000) {
+            const CORE_SEEN_MASK: u32 = 0x1c3ff;
+            const core_seen = (state.seen_mask & CORE_SEEN_MASK) == CORE_SEEN_MASK and (state.crash_seen_mask & 0x3) == 0x3;
+            const rref_silent = (t -| last_rref_ms) >= 2000;
+            if ((rref_silent or !core_seen) and (t -| last_rref_resub_ms) >= 2000) {
                 last_rref_resub_ms = t;
+                if (rref_silent) {
+                    state.seen_mask = 0;
+                    state.crash_seen_mask = 0;
+                }
                 xp.subscribeDatarefs(cfg.hz);
                 xp.setJoystickOverride(true);
                 sendJson(
@@ -447,13 +460,17 @@ pub fn main(init: std.process.Init) !void {
                 xp.retractLandingGear();
                 xp.setCircleView();
             }
-            if (cfg.resume_live and state.paused) {
-                const retry_ok = if (unpause_sent_ms) |at| (t -| at) >= 4000 else true;
-                if (retry_ok) {
-                    unpause_sent_ms = t;
-                    xp.setJoystickOverride(true);
-                    xp.setCircleView();
-                    xp.togglePause();
+            if (cfg.resume_live and !resume_unpause_done) {
+                if (!state.paused) {
+                    resume_unpause_done = true;
+                } else {
+                    const retry_ok = if (unpause_sent_ms) |at| (t -| at) >= 4000 else true;
+                    if (retry_ok) {
+                        unpause_sent_ms = t;
+                        xp.setJoystickOverride(true);
+                        xp.setCircleView();
+                        xp.togglePause();
+                    }
                 }
             } else if (teleport_done and ready_to_fly and !auto_unpaused and (t -| teleport_at_ms) >= 1500) {
                 if (!state.paused) {
@@ -476,20 +493,20 @@ pub fn main(init: std.process.Init) !void {
             .{ if (state.paused) "true" else "false", state.altFt(), state.ias_kt, state.roll_deg, state.pitch_deg, state.heading_deg, state.lat_deg, state.lon_deg },
         );
 
-        if (state.paused) {
-            last_step_ms = null;
-            gear_retracted = false;
-            crash_since_ms = null;
-            continue;
-        }
-
-        if (!gear_retracted) {
+        if (!state.paused and !gear_retracted) {
             gear_retracted = true;
             xp.retractLandingGear();
         }
+        if (gear_retract_at_ms) |due| {
+            if (!state.paused and t >= due) {
+                gear_retract_at_ms = null;
+                xp.retractLandingGear();
+            }
+        }
 
-        // Automatic crash / water-impact recovery reset (>3s sustained crash or onground/low-speed water state).
-        if (ready_to_fly and allow_crash_reset) {
+        // Automatic crash / water-impact recovery reset (>3s sustained crash or onground/low-speed water state,
+        // including when X-Plane auto-pauses on crash with has_crashed == true).
+        if (ready_to_fly and allow_crash_reset and (!state.paused or state.has_crashed)) {
             const crashed_or_water = state.has_crashed or state.onground_any or
                 (state.hasPauseState() and state.attitude_updates > 10 and state.altFt() < 150.0 and state.ias_kt < 120.0);
             if (crashed_or_water) {
@@ -505,14 +522,27 @@ pub fn main(init: std.process.Init) !void {
                         .{ state.altFt(), state.ias_kt, if (state.has_crashed) "true" else "false", if (state.onground_any) "true" else "false" },
                     );
                     xp.fixAllSystems();
+                    if (state.paused) xp.togglePause();
                     xp.sendPrel(SF_LAT_DEG, SF_LON_DEG, SF_ELE_MTR, SF_PSI_TRU, SF_SPD_MSC);
                     xp.retractLandingGear();
+                    gear_retracted = false;
+                    gear_retract_at_ms = t + 1000;
                     xp.setJoystickOverride(true);
                     xp.setCircleView();
                 }
             } else {
                 crash_since_ms = null;
             }
+        }
+
+        if (state.paused) {
+            last_step_ms = null;
+            if (!state.has_crashed) {
+                gear_retracted = false;
+                gear_retract_at_ms = null;
+                crash_since_ms = null;
+            }
+            continue;
         }
 
         // One-time closed-loop startup adjustment of Circle-view camera distance to match live framing.

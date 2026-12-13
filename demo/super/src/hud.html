@@ -735,13 +735,6 @@
     }
   }
 
-  function escapeHtml(s) {
-    return String(s)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-  }
-
   function formatSignedDeg(v) {
     const r = Math.round(v);
     return (r > 0 ? '+' : '') + r + '°';
@@ -958,12 +951,14 @@
     lastMsgAt = Date.now();
 
     es.onopen = () => {
+      if (activeEs !== es) return;
       lastMsgAt = Date.now();
     };
     es.addEventListener('version', (ev) => {
+      if (activeEs !== es) return;
       lastMsgAt = Date.now();
       if (seenVersion !== null && ev.data !== seenVersion) {
-        if (activeEs === es) activeEs = null;
+        activeEs = null;
         es.close();
         window.location.reload();
         return;
@@ -971,13 +966,15 @@
       seenVersion = ev.data;
     });
     es.onmessage = (ev) => {
+      if (activeEs !== es) return;
       lastMsgAt = Date.now();
       try {
         applyState(JSON.parse(ev.data));
       } catch (_) {}
     };
     es.onerror = () => {
-      if (activeEs === es) activeEs = null;
+      if (activeEs !== es) return;
+      activeEs = null;
       es.close();
       scheduleReconnect(1000);
     };

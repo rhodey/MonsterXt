@@ -119,10 +119,11 @@ fn insideStartBox(alt_ft: f32) bool {
     return alt_ft >= 7000.0 and alt_ft <= 12000.0;
 }
 
-fn nodeIndex(id: []const u8) usize {
+fn nodeIndex(id: []const u8) ?usize {
     if (std.mem.eql(u8, id, "1")) return 0;
     if (std.mem.eql(u8, id, "2")) return 1;
-    return 2;
+    if (std.mem.eql(u8, id, "3")) return 2;
+    return null;
 }
 
 fn pickFollower(leader: ?[]const u8, turn: usize) []const u8 {
@@ -285,8 +286,9 @@ fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
     while (it.next()) |entry| {
         const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidAddrMap;
         const id = entry[0..eq];
+        const idx = nodeIndex(id) orelse return error.InvalidAddrMap;
         const addr = try sys.SockAddrV4.parse(entry[eq + 1 ..]);
-        out[nodeIndex(id)] = addr;
+        out[idx] = addr;
     }
 }
 
@@ -299,7 +301,6 @@ fn openErrorLog() ?sys.fd_t {
     return posix.openat(posix.AT.FDCWD, "error.txt", .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
-        .TRUNC = true,
         .APPEND = true,
         .CLOEXEC = true,
     }, 0o644) catch |err| {
@@ -308,32 +309,70 @@ fn openErrorLog() ?sys.fd_t {
     };
 }
 
-fn rotateLogsIfNeeded(log_file: ?[]const u8) void {
-    _ = sys.rotateFileInPlace("error.txt", "error.txt.1", LOG_ROTATE_BYTES, error_log_fd);
-    if (log_file) |lf| {
-        if (lf.len == 0 or lf.len > 240) return;
-        var p_buf: [256]u8 = @splat(0);
-        var b_buf: [260]u8 = @splat(0);
-        @memcpy(p_buf[0..lf.len], lf);
-        const path: [:0]const u8 = p_buf[0..lf.len :0];
-        @memcpy(b_buf[0..lf.len], lf);
-        b_buf[lf.len] = '.';
-        b_buf[lf.len + 1] = '1';
-        const backup: [:0]const u8 = b_buf[0 .. lf.len + 2 :0];
-        _ = sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, posix.STDERR_FILENO);
+fn rotateLogsIfNeeded(log_file: ?[]const u8) bool {
+    var ok = true;
+    if ((sys.getFileSize("error.txt", error_log_fd) orelse 0) >= LOG_ROTATE_BYTES) {
+        if (!sys.rotateFileInPlace("error.txt", "error.txt.1", LOG_ROTATE_BYTES, error_log_fd)) {
+            ok = false;
+        }
     }
+    if (log_file) |lf| {
+        if (lf.len > 0 and lf.len <= 240) {
+            var p_buf: [256]u8 = @splat(0);
+            var b_buf: [260]u8 = @splat(0);
+            @memcpy(p_buf[0..lf.len], lf);
+            const path: [:0]const u8 = p_buf[0..lf.len :0];
+            @memcpy(b_buf[0..lf.len], lf);
+            b_buf[lf.len] = '.';
+            b_buf[lf.len + 1] = '1';
+            const backup: [:0]const u8 = b_buf[0 .. lf.len + 2 :0];
+            if ((sys.getFileSize(path, null) orelse 0) >= LOG_ROTATE_BYTES) {
+                if (!sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, posix.STDERR_FILENO)) {
+                    ok = false;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+fn formatErrorLine(buf: *[512]u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    var date_buf: [10]u8 = undefined;
+    var ts_buf: [11]u8 = undefined;
+    var fbs: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
+    fbs.print("{s} {s} ", .{ sys.formatUtcDate(&date_buf), sys.formatUtcTime(&ts_buf) }) catch {};
+    var len = fbs.end;
+    if (fbs.print(fmt, args)) |_| {
+        len = fbs.end;
+    } else |_| {
+        const cap = @min(fbs.end, buf.len - 4);
+        @memcpy(buf[cap .. cap + 3], "...");
+        len = cap + 3;
+    }
+    buf[len] = '\n';
+    return buf[0 .. len + 1];
 }
 
 fn logError(comptime fmt: []const u8, args: anytype) void {
     const fd = error_log_fd orelse return;
-    var date_buf: [10]u8 = undefined;
-    var ts_buf: [11]u8 = undefined;
     var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "{s} {s} " ++ fmt ++ "\n", .{
-        sys.formatUtcDate(&date_buf),
-        sys.formatUtcTime(&ts_buf),
-    } ++ args) catch return;
-    _ = sys.fdWrite(fd, line);
+    const line = formatErrorLine(&buf, fmt, args);
+    var off: usize = 0;
+    var retries: usize = 0;
+    while (off < line.len) {
+        switch (sys.fdWrite(fd, line[off..])) {
+            .bytes => |n| {
+                if (n == 0) break;
+                off += n;
+                retries = 0;
+            },
+            .would_block => {
+                retries += 1;
+                if (retries >= 16) break;
+            },
+            .err => break,
+        }
+    }
 }
 
 fn setFollowerMask(mask: *[3]bool, list: []const []const u8) void {
@@ -655,7 +694,8 @@ fn spawnFlightBridge(
     }
     if (resume_live) {
         try argv.append(alloc, "--resume");
-    } else if (!cfg.teleport) {
+    }
+    if (!cfg.teleport) {
         try argv.append(alloc, "--no-teleport");
     }
     try argv.append(alloc, "--time");
@@ -771,7 +811,12 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, a, "--addr")) {
             cfg.xplane_addr = next(args, &i);
         } else if (std.mem.eql(u8, a, "--hz")) {
-            cfg.hz = try std.fmt.parseInt(i32, next(args, &i), 10);
+            const hz = try std.fmt.parseInt(i32, next(args, &i), 10);
+            if (hz < 1 or hz > 120) {
+                std.debug.print("invalid --hz {d}: must be 1..120\n", .{hz});
+                return error.InvalidHz;
+            }
+            cfg.hz = hz;
         } else if (std.mem.eql(u8, a, "--seconds")) {
             cfg.seconds = try std.fmt.parseInt(u64, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--chaos")) {
@@ -814,8 +859,10 @@ pub fn main(init: std.process.Init) !void {
     const exe_dir = std.fs.path.dirname(exe_path) orelse ".";
     const super_bin = try std.fs.path.join(arena, &.{ exe_dir, "super-node" });
     const bridge_bin = try std.fs.path.join(arena, &.{ exe_dir, "flight-bridge" });
-    const cluster_dir = cfg.cluster_bin_dir orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../cluster/target/release" });
-    const wasm_path = cfg.wasm_path orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../autopilot/target/step.wasm" });
+    const raw_cluster_dir = cfg.cluster_bin_dir orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../cluster/target/release" });
+    const cluster_dir = try std.fs.path.resolve(arena, &.{raw_cluster_dir});
+    const raw_wasm_path = cfg.wasm_path orelse try std.fs.path.join(arena, &.{ exe_dir, "../../../autopilot/target/step.wasm" });
+    const wasm_path = try std.fs.path.resolve(arena, &.{raw_wasm_path});
     const xt_bin = try std.fs.path.join(arena, &.{ cluster_dir, "xt-node" });
     const ft_bin = try std.fs.path.join(arena, &.{ cluster_dir, "ft-node" });
 
@@ -1038,9 +1085,11 @@ pub fn main(init: std.process.Init) !void {
     var bridge_ready_sent = false;
     var last_ready_send_ms: u64 = 0;
     var next_bridge_spawn_ms: u64 = 0;
+    var last_bridge_rx_ms: u64 = 0;
     var last_sim_state_ms: u64 = 0;
+    var unpaused_since_ms: ?u64 = null;
     var last_loop_ms: u64 = sys.nowMs();
-    var last_rotate_check_ms: u64 = sys.nowMs();
+    var next_rotate_check_ms: u64 = sys.nowMs() + 5000;
     var blackout_alerted = false;
     var blackout_since_ms: u64 = 0;
     var last_xt_recovery_ms: u64 = 0;
@@ -1064,9 +1113,12 @@ pub fn main(init: std.process.Init) !void {
         _ = posix.poll(pollfds[0..nfds], 10) catch 0;
         if (sys.stop_requested.load(.acquire)) break;
         const t = sys.nowMs();
-        if ((t -| last_rotate_check_ms) >= 5000) {
-            last_rotate_check_ms = t;
-            rotateLogsIfNeeded(cfg.log_file);
+        if (t >= next_rotate_check_ms) {
+            if (rotateLogsIfNeeded(cfg.log_file)) {
+                next_rotate_check_ms = t +| 5000;
+            } else {
+                next_rotate_check_ms = t +| 60_000;
+            }
         }
         const loop_gap_ms = t -| last_loop_ms;
         last_loop_ms = t;
@@ -1079,7 +1131,7 @@ pub fn main(init: std.process.Init) !void {
         }
         hud.tick();
 
-        // 0a. Supervise flight-bridge: kill hung bridges (>10s silent after unpause) & respawn with --resume.
+        // 0a. Supervise flight-bridge: kill hung bridges (>5s silent after unpause) & respawn with --resume.
         if (bridge_slot) |bslot| {
             const bpid = spawned.items[bslot];
             if (bpid > 0 and sys.reapNonBlock(bpid)) {
@@ -1087,27 +1139,28 @@ pub fn main(init: std.process.Init) !void {
                 next_bridge_spawn_ms = t +| 250;
                 logError("BRIDGE_EXIT flight-bridge exited unexpectedly (pid={d}, alt={d:.0}ft)", .{ bpid, sim.alt_ft });
                 logCallout("[demo] flight-bridge exited unexpectedly (pid={d}) — respawning", .{bpid});
-            } else if (bpid > 0 and !cfg.no_xplane and ever_unpaused and last_sim_state_ms > 0 and (t -| last_sim_state_ms) >= 10_000) {
-                logError("BRIDGE_EXIT flight-bridge hung (>10s no sim_state, pid={d}) — killing & respawning", .{bpid});
+            } else if (bpid > 0 and !cfg.no_xplane and ever_unpaused and last_bridge_rx_ms > 0 and (t -| last_bridge_rx_ms) >= 5_000) {
+                logError("BRIDGE_EXIT flight-bridge hung (>5s no bridge rx, pid={d}) — killing & respawning", .{bpid});
                 logCallout("[demo] flight-bridge hung (pid={d}) — killing & respawning", .{bpid});
                 sys.killPid(bpid, .KILL);
                 if (sys.reapBlockingBounded(bpid, 200)) {
                     spawned.items[bslot] = 0;
                     next_bridge_spawn_ms = t +| 250;
                 }
-                last_sim_state_ms = t;
+                last_bridge_rx_ms = t;
             }
             if (spawned.items[bslot] == 0 and t >= next_bridge_spawn_ms) {
                 const resume_live = ever_unpaused;
                 if (spawnFlightBridge(alloc, io, bridge_bin, cfg, resume_live)) |new_pid| {
                     spawned.items[bslot] = new_pid;
-                    last_sim_state_ms = t;
+                    last_bridge_rx_ms = t;
                     logLine("[demo] flight-bridge respawned (pid={d}, resume={s})", .{
                         new_pid,
                         if (resume_live) "true" else "false",
                     });
                 } else |err| {
                     next_bridge_spawn_ms = t +| 1000;
+                    logError("BRIDGE_EXIT flight-bridge respawn failed: {any}", .{err});
                     logLine("[demo] flight-bridge respawn failed: {any}", .{err});
                 }
             }
@@ -1118,7 +1171,7 @@ pub fn main(init: std.process.Init) !void {
             const spid = spawned.items[slot.spawned_idx];
             if (spid > 0 and sys.reapNonBlock(spid)) {
                 spawned.items[slot.spawned_idx] = 0;
-                slot.next_spawn_ms = t +| 250;
+                slot.next_spawn_ms = t +| 1000;
                 logError("SUPER_EXIT {s}-{s} exited unexpectedly (pid={d}, alt={d:.0}ft) — respawning", .{
                     slot.kind, slot.id, spid, sim.alt_ft,
                 });
@@ -1156,18 +1209,18 @@ pub fn main(init: std.process.Init) !void {
         if (corrupt_imu_node != null and t >= corrupt_imu_until_ms) {
             const bad = corrupt_imu_node.?;
             logCallout("[CHAOS] <<< IMU corruption cleared on Xt node {s} >>>", .{bad});
-            xt_node_notes[nodeIndex(bad)].clear();
+            if (nodeIndex(bad)) |idx| xt_node_notes[idx].clear();
             hud_dirty = true;
             corrupt_imu_node = null;
         }
         if (corrupt_imu_crc_node != null and t >= corrupt_imu_crc_until_ms) {
             const bad = corrupt_imu_crc_node.?;
-            xt_node_notes[nodeIndex(bad)].clear();
+            if (nodeIndex(bad)) |idx| xt_node_notes[idx].clear();
             hud_dirty = true;
             corrupt_imu_crc_node = null;
         }
         if (!rf_drop_node.isEmpty() and t >= rf_drop_until_ms) {
-            xt_node_notes[nodeIndex(rf_drop_node.slice())].clear();
+            if (nodeIndex(rf_drop_node.slice())) |idx| xt_node_notes[idx].clear();
             rf_drop_node.clear();
             hud_dirty = true;
         }
@@ -1217,10 +1270,10 @@ pub fn main(init: std.process.Init) !void {
             defer parsed.deinit();
             const m = parsed.value;
             const from = m.from orelse "?";
-            last_ft_activity_ms = t;
 
             if (std.mem.eql(u8, m.type, "ft_change")) {
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    last_ft_activity_ms = t;
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
                     const leader_changed = !ft_leader.eql(from);
@@ -1238,10 +1291,20 @@ pub fn main(init: std.process.Init) !void {
                         logLine("[FT-GCS] FOLLOWERS leader=ft-{s} followers={s}", .{ from, f_str.slice() });
                         hud_dirty = true;
                     }
-                } else if (m.leader) |l| {
-                    if (ft_leader.isEmpty()) ft_leader.set(l);
+                } else {
+                    if (ft_leader.eql(from)) {
+                        ft_leader.clear();
+                        ft_follower_count = 0;
+                        ft_follower_mask = .{ false, false, false };
+                        hud_dirty = true;
+                    } else if (m.leader) |l| {
+                        if (ft_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
+                            ft_leader.set(l);
+                        }
+                    }
                 }
             } else if (std.mem.eql(u8, m.type, "maneuver_committed")) {
+                if (ft_leader.eql(from)) last_ft_activity_ms = t;
                 const is_new = m.mission_seq > last_ft_mission_seq;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
                 const rf_cmd = PendingRfCmd{
@@ -1283,6 +1346,7 @@ pub fn main(init: std.process.Init) !void {
                     pending_rf_cmd = rf_cmd;
                 }
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
+                if (ft_leader.eql(from)) last_ft_activity_ms = t;
                 ft_missions = m.missions;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
             } else if (std.mem.eql(u8, m.type, "fault")) {
@@ -1343,6 +1407,7 @@ pub fn main(init: std.process.Init) !void {
             const m = parsed.value;
 
             if (std.mem.eql(u8, m.type, "sim_state")) {
+                last_bridge_rx_ms = t;
                 last_sim_state_ms = t;
                 sim = .{
                     .paused = m.paused,
@@ -1355,6 +1420,7 @@ pub fn main(init: std.process.Init) !void {
                     .lon_deg = m.lon_deg,
                 };
                 if (sim.paused) {
+                    unpaused_since_ms = null;
                     show_idle_since_ms = null;
                     last_control_ms = null;
                     stale_logged = false;
@@ -1363,10 +1429,12 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             }
             if (std.mem.eql(u8, m.type, "rref_stale")) {
+                last_bridge_rx_ms = t;
                 logError("XPLANE_RREF_STALE telemetry silent for {d}ms — resubscribed RREF", .{m.stale_ms});
                 continue;
             }
             if (std.mem.eql(u8, m.type, "crash_reset")) {
+                last_bridge_rx_ms = t;
                 logError(
                     "AIRCRAFT_CRASH_RESET alt={d:.1}ft ias={d:.1}kt has_crashed={s} onground={s} — teleported to SF Bay",
                     .{ m.alt_ft, m.ias_kt, if (m.has_crashed) "true" else "false", if (m.onground) "true" else "false" },
@@ -1375,6 +1443,7 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             }
             if (std.mem.eql(u8, m.type, "bridge_stall")) {
+                last_bridge_rx_ms = t;
                 if (ever_unpaused and m.stall_ms >= 300) {
                     logError("BRIDGE_STALL flight-bridge loop stalled {d}ms (alt={d:.0}ft ias={d:.0}kt)", .{
                         m.stall_ms,
@@ -1385,6 +1454,7 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             }
             if (std.mem.eql(u8, m.type, "actuator_voted")) {
+                last_bridge_rx_ms = t;
                 actuator_voters = m.voters;
                 if (m.applied) {
                     if (blackout_alerted) {
@@ -1493,7 +1563,9 @@ pub fn main(init: std.process.Init) !void {
                         );
                         hud_dirty = true;
                         if (rf_up and !ft_leader.isEmpty()) {
-                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, "leader_elected", run_s);
+                            if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                                sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_idx], "xt", from, "leader_elected", run_s);
+                            }
                         }
                     } else if (followers_changed) {
                         logLine("[XT-FC] FOLLOWERS leader=xt-{s} followers={s}", .{ from, f_str.slice() });
@@ -1538,7 +1610,9 @@ pub fn main(init: std.process.Init) !void {
                     logError("CHILD_WATCHDOG_KILL xt-{s}: {s}", .{ from, detail_s });
                 }
                 if (rf_up and !ft_leader.isEmpty()) {
-                    sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
+                    if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                        sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_idx], "xt", from, kind_s, detail_s);
+                    }
                 }
             }
         }
@@ -1578,6 +1652,7 @@ pub fn main(init: std.process.Init) !void {
             logLine("[XT-FC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects", .{});
         }
         if (!sim.paused) {
+            if (unpaused_since_ms == null) unpaused_since_ms = t;
             if (last_control_ms) |at| {
                 const gap_ms = t -| at;
                 if (gap_ms >= 2500 and !blackout_alerted) {
@@ -1591,7 +1666,9 @@ pub fn main(init: std.process.Init) !void {
                         sim.roll_deg,
                     });
                 }
-                if (blackout_alerted and (t -| blackout_since_ms) >= 15_000 and (t -| last_xt_recovery_ms) >= 20_000) {
+                const unpaused_long_enough = if (unpaused_since_ms) |us| (t -| us) >= 10_000 else false;
+                const sim_state_fresh = cfg.no_xplane or (last_sim_state_ms > 0 and (t -| last_sim_state_ms) < 5_000);
+                if (blackout_alerted and unpaused_long_enough and sim_state_fresh and (t -| blackout_since_ms) >= 10_000 and (t -| last_xt_recovery_ms) >= 15_000) {
                     last_xt_recovery_ms = t;
                     const total_ms = t -| blackout_since_ms;
                     logError("XT_RECOVERY_RESTART prolonged blackout ({d}ms, alt={d:.0}ft) — staggered Xt restart", .{
@@ -1620,6 +1697,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (sim.paused) {
+            unpaused_since_ms = null;
             if ((t -| last_print_ms) >= 1000) {
                 last_print_ms = t;
                 logLine(
@@ -1664,16 +1742,18 @@ pub fn main(init: std.process.Init) !void {
         // 6. Periodic 1.5s black-box downlink: Xt -> Radio -> Ft SQLite.
         if (rf_up and control_fresh and (t -| last_ft_black_box_ms) >= 1500 and !ft_leader.isEmpty()) {
             if (last_control) |out| {
-                last_ft_black_box_ms = t;
-                sendFtRecordBlackBox(
-                    ft_udp,
-                    cfg.ft_addrs[nodeIndex(ft_leader.slice())],
-                    if (xt_run.isEmpty()) "-" else xt_run.slice(),
-                    last_control_seq,
-                    modeName(out.mode),
-                    sim,
-                    last_control_samples,
-                );
+                if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                    last_ft_black_box_ms = t;
+                    sendFtRecordBlackBox(
+                        ft_udp,
+                        cfg.ft_addrs[ft_idx],
+                        if (xt_run.isEmpty()) "-" else xt_run.slice(),
+                        last_control_seq,
+                        modeName(out.mode),
+                        sim,
+                        last_control_samples,
+                    );
+                }
             }
         }
 
@@ -1713,13 +1793,15 @@ pub fn main(init: std.process.Init) !void {
                         show_idle_since_ms = null;
 
                         if (!ft_leader.isEmpty()) {
-                            ft_maneuver_inflight_ms = t;
-                            sendFtIssueManeuver(
-                                ft_udp,
-                                cfg.ft_addrs[nodeIndex(ft_leader.slice())],
-                                next_mode,
-                                dir,
-                            );
+                            if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                                ft_maneuver_inflight_ms = t;
+                                sendFtIssueManeuver(
+                                    ft_udp,
+                                    cfg.ft_addrs[ft_idx],
+                                    next_mode,
+                                    dir,
+                                );
+                            }
                         }
                     }
                 } else {
@@ -1730,7 +1812,7 @@ pub fn main(init: std.process.Init) !void {
 
         // 8. 24-Fault Chaos Director: fires only when both clusters are healthy & prior fault settled.
         const xt_healthy = control_fresh and !xt_leader.isEmpty() and corrupt_imu_node == null and corrupt_imu_crc_node == null and rf_drop_node.isEmpty() and last_control_samples == 3 and t >= chaos_busy_until_ms;
-        const ft_healthy = !ft_leader.isEmpty() and ft_follower_count == 2 and (t -| last_ft_activity_ms) < 15_000;
+        const ft_healthy = !ft_leader.isEmpty() and ft_follower_count == 2 and (t -| last_ft_activity_ms) < 5_000;
         if (cfg.chaos and xt_healthy and ft_healthy and rf_up) {
             const scheduled = next_chaos_ms orelse blk: {
                 next_chaos_ms = t + 10_000;
@@ -1743,7 +1825,8 @@ pub fn main(init: std.process.Init) !void {
 
                 const xt_l_opt: ?[]const u8 = if (xt_leader.isEmpty()) null else xt_leader.slice();
                 const xt_f = pickFollower(xt_l_opt, chaos_step);
-                const xt_f_addr = cfg.xt_addrs[nodeIndex(xt_f)];
+                const xt_f_idx = nodeIndex(xt_f) orelse 0;
+                const xt_f_addr = cfg.xt_addrs[xt_f_idx];
 
                 const ft_l_opt: ?[]const u8 = if (ft_leader.isEmpty()) null else ft_leader.slice();
 
@@ -1752,7 +1835,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> IMU BAD (+90 deg roll spike) on Xt node {s} for 4s (triplex median voter!) <<<", .{xt_f});
                         corrupt_imu_node = xt_f;
                         corrupt_imu_until_ms = t + 4000;
-                        xt_node_notes[nodeIndex(xt_f)].set("imu +90°", t, 4500);
+                        xt_node_notes[xt_f_idx].set("imu +90°", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: IMU Bad (+90° diff) on xt-{s}", .{xt_f}) catch "CHAOS: IMU Bad";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1764,7 +1847,7 @@ pub fn main(init: std.process.Init) !void {
                         logCallout("[CHAOS] >>> IMU CRC BAD on Xt node {s} for 4s (step.c CRC32 rejection) <<<", .{xt_f});
                         corrupt_imu_crc_node = xt_f;
                         corrupt_imu_crc_until_ms = t + 4000;
-                        xt_node_notes[nodeIndex(xt_f)].set("imu crc", t, 4500);
+                        xt_node_notes[xt_f_idx].set("imu crc", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: IMU CRC Bad on xt-{s}", .{xt_f}) catch "CHAOS: IMU CRC Bad";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1774,7 +1857,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_bitflip => {
                         logCallout("[CHAOS] >>> COSMIC RAY BIT-FLIP (SIGUSR1 -> apply WASM RAM) on Xt node {s} <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("bit-flip", t, 4500);
+                        xt_node_notes[xt_f_idx].set("bit-flip", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Cosmic Ray Bit-Flip on xt-{s}", .{xt_f}) catch "CHAOS: Bit-Flip";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1783,7 +1866,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_worker_damage => {
                         logCallout("[CHAOS] >>> WORKER DAMAGE (SIGUSR1 -> procA reply bit-flip) on Xt node {s} <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("procA dmg", t, 4500);
+                        xt_node_notes[xt_f_idx].set("procA dmg", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Damage (procA) on xt-{s}", .{xt_f}) catch "CHAOS: Worker Damage";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1792,7 +1875,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_worker_crash => {
                         logCallout("[CHAOS] >>> WORKER CRASH (SIGKILL -> procB OS process) on Xt node {s} <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("procB crash", t, 4500);
+                        xt_node_notes[xt_f_idx].set("procB crash", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Crash (procB) on xt-{s}", .{xt_f}) catch "CHAOS: Worker Crash";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1801,7 +1884,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_worker_freeze => {
                         logCallout("[CHAOS] >>> WORKER FREEZE (SIGSTOP -> procB 1.5s) on Xt node {s} <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("freeze", t, 4500);
+                        xt_node_notes[xt_f_idx].set("freeze", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Freeze (procB) on xt-{s}", .{xt_f}) catch "CHAOS: Worker Freeze";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1810,7 +1893,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_net_partition => {
                         logCallout("[CHAOS] >>> NET PARTITION (cut_net 4s) on Xt node {s} <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("cut-net", t, 4500);
+                        xt_node_notes[xt_f_idx].set("cut-net", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Net Partition (4s) on xt-{s}", .{xt_f}) catch "CHAOS: Net Partition";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1819,7 +1902,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_packet_loss => {
                         logCallout("[CHAOS] >>> PACKET LOSS (35% for 4.5s) on Xt node {s} <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("35% loss", t, 4500);
+                        xt_node_notes[xt_f_idx].set("35% loss", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Packet Loss (35%) on xt-{s}", .{xt_f}) catch "CHAOS: Packet Loss";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1828,7 +1911,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_actuator_crc_bad => {
                         logCallout("[CHAOS] >>> ACTUATOR CRC BAD on Xt node {s} for 4s (bridge drops bad CRC32) <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("out crc", t, 4500);
+                        xt_node_notes[xt_f_idx].set("out crc", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Actuator CRC Bad on xt-{s}", .{xt_f}) catch "CHAOS: Actuator CRC Bad";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1837,7 +1920,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_actuator_disagree => {
                         logCallout("[CHAOS] >>> ACTUATOR DISAGREE (rogue roll=-1.0 valid CRC32) on Xt node {s} for 4s <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("out rogue", t, 4500);
+                        xt_node_notes[xt_f_idx].set("out rogue", t, 4500);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Actuator Disagree on xt-{s}", .{xt_f}) catch "CHAOS: Actuator Disagree";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1846,13 +1929,15 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_leader_rf_fail => {
                         const xt_l = xt_leader.slice();
-                        logCallout("[CHAOS] >>> LEADER-ONLY RF FAILURE on Xt leader xt-{s} (10s — followers relay via gate.sample!) <<<", .{xt_l});
-                        rf_drop_node.set(xt_l);
-                        rf_drop_until_ms = t + 10_000;
-                        xt_node_notes[nodeIndex(xt_l)].set("rf down", t, 10_000);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Leader-Only RF Failure on xt-{s}", .{xt_l}) catch "CHAOS: Leader RF Failure";
-                        hud_toast.show(.warn, ttl_txt, "", t, 6000);
-                        hud_dirty = true;
+                        if (nodeIndex(xt_l)) |xt_l_idx| {
+                            logCallout("[CHAOS] >>> LEADER-ONLY RF FAILURE on Xt leader xt-{s} (10s — followers relay via gate.sample!) <<<", .{xt_l});
+                            rf_drop_node.set(xt_l);
+                            rf_drop_until_ms = t + 10_000;
+                            xt_node_notes[xt_l_idx].set("rf down", t, 10_000);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Leader-Only RF Failure on xt-{s}", .{xt_l}) catch "CHAOS: Leader RF Failure";
+                            hud_toast.show(.warn, ttl_txt, "", t, 6000);
+                            hud_dirty = true;
+                        }
                     },
                     .rf_crc_bad => {
                         const spoof_seq: u64 = @intCast(ft_missions + 100);
@@ -1863,7 +1948,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_power_off_follower => {
                         logCallout("[CHAOS] >>> POWER-OFF Xt FOLLOWER node {s} (3s via super-node) <<<", .{xt_f});
-                        xt_node_notes[nodeIndex(xt_f)].set("power-off", t, 4200);
+                        xt_node_notes[xt_f_idx].set("power-off", t, 4200);
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Xt Follower xt-{s}", .{xt_f}) catch "CHAOS: Power-Off Follower";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -1872,122 +1957,142 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .xt_power_off_leader => {
                         const xt_l = xt_leader.slice();
-                        logCallout("[CHAOS] >>> POWER-OFF Xt LEADER node {s} (3s mid-flight failover) <<<", .{xt_l});
-                        xt_node_notes[nodeIndex(xt_l)].set("power-off", t, 4200);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Xt Leader xt-{s}", .{xt_l}) catch "CHAOS: Power-Off Leader";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(dir_udp, cfg.xt_addrs[nodeIndex(xt_l)], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
-                        chaos_busy_until_ms = t + 5000;
+                        if (nodeIndex(xt_l)) |xt_l_idx| {
+                            logCallout("[CHAOS] >>> POWER-OFF Xt LEADER node {s} (3s mid-flight failover) <<<", .{xt_l});
+                            xt_node_notes[xt_l_idx].set("power-off", t, 4200);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Xt Leader xt-{s}", .{xt_l}) catch "CHAOS: Power-Off Leader";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(dir_udp, cfg.xt_addrs[xt_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
+                            chaos_busy_until_ms = t + 5000;
+                        }
                     },
                     .ft_worker_damage => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> WORKER DAMAGE (SIGUSR1 -> procA reply bit-flip) on Ft node {s} <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("procA dmg", t, 4500);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Damage (procA) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Damage";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"corrupt_proc\",\"role\":\"procA\"}}", .{});
-                        chaos_busy_until_ms = t + 5000;
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> WORKER DAMAGE (SIGUSR1 -> procA reply bit-flip) on Ft node {s} <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("procA dmg", t, 4500);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Damage (procA) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Damage";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"corrupt_proc\",\"role\":\"procA\"}}", .{});
+                            chaos_busy_until_ms = t + 5000;
+                        }
                     },
                     .ft_worker_crash => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> WORKER CRASH (SIGKILL -> procB OS process) on Ft node {s} <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("procB crash", t, 4500);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Crash (procB) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Crash";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"kill_worker\",\"role\":\"procB\"}}", .{});
-                        chaos_busy_until_ms = t + 5000;
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> WORKER CRASH (SIGKILL -> procB OS process) on Ft node {s} <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("procB crash", t, 4500);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Crash (procB) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Crash";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"kill_worker\",\"role\":\"procB\"}}", .{});
+                            chaos_busy_until_ms = t + 5000;
+                        }
                     },
                     .ft_worker_freeze => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> WORKER FREEZE (SIGSTOP -> procB 1.8s) on Ft node {s} <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("freeze", t, 4500);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Freeze (procB) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Freeze";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"freeze_worker\",\"role\":\"procB\",\"duration_ms\":1800}}", .{});
-                        chaos_busy_until_ms = t + 6000;
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> WORKER FREEZE (SIGSTOP -> procB 1.8s) on Ft node {s} <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("freeze", t, 4500);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Worker Freeze (procB) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Worker Freeze";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"freeze_worker\",\"role\":\"procB\",\"duration_ms\":1800}}", .{});
+                            chaos_busy_until_ms = t + 6000;
+                        }
                     },
                     .ft_net_partition => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> NET PARTITION (cut_net 4s) on Ft node {s} <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("cut-net", t, 4500);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Net Partition (4s) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Net Partition";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"cut_net\",\"peer\":\"*\",\"duration_ms\":4000}}", .{});
-                        chaos_busy_until_ms = t + 5500;
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> NET PARTITION (cut_net 4s) on Ft node {s} <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("cut-net", t, 4500);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Net Partition (4s) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Net Partition";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"cut_net\",\"peer\":\"*\",\"duration_ms\":4000}}", .{});
+                            chaos_busy_until_ms = t + 5500;
+                        }
                     },
                     .ft_packet_loss => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> PACKET LOSS (35% for 4.5s) on Ft node {s} <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("35% loss", t, 4500);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Packet Loss (35%) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Packet Loss";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"drop_rate\",\"pct\":35,\"duration_ms\":4500}}", .{});
-                        chaos_busy_until_ms = t + 5500;
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> PACKET LOSS (35% for 4.5s) on Ft node {s} <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("35% loss", t, 4500);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Packet Loss (35%) on ft-{s}", .{ft_f}) catch "CHAOS: Ft Packet Loss";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"drop_rate\",\"pct\":35,\"duration_ms\":4500}}", .{});
+                            chaos_busy_until_ms = t + 5500;
+                        }
                     },
                     .ft_power_off_follower => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> POWER-OFF Ft FOLLOWER node {s} (SQLite 2/3, 4s restart) <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("power-off", t, 4500);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Follower ft-{s}", .{ft_f}) catch "CHAOS: Power-Off Ft";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
-                        chaos_busy_until_ms = t + 6000;
-                        if (!ft_leader.isEmpty()) {
-                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "ft", ft_f, "node_power_off", "GCS follower power-off 4s");
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> POWER-OFF Ft FOLLOWER node {s} (SQLite 2/3, 4s restart) <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("power-off", t, 4500);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Follower ft-{s}", .{ft_f}) catch "CHAOS: Power-Off Ft";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
+                            chaos_busy_until_ms = t + 6000;
+                            if (nodeIndex(ft_leader.slice())) |ft_l_idx| {
+                                sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_l_idx], "ft", ft_f, "node_power_off", "GCS follower power-off 4s");
+                            }
                         }
                     },
                     .ft_power_off_leader => {
                         const ft_l = ft_leader.slice();
-                        logCallout("[CHAOS] >>> POWER-OFF Ft LEADER node {s} (SQLite failover, 4s restart) <<<", .{ft_l});
-                        ft_node_notes[nodeIndex(ft_l)].set("power-off", t, 4500);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Leader ft-{s}", .{ft_l}) catch "CHAOS: Power-Off Ft Leader";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5000);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_l)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
-                        ft_leader.clear();
-                        ft_follower_count = 0;
-                        ft_follower_mask = .{ false, false, false };
-                        chaos_busy_until_ms = t + 6500;
+                        if (nodeIndex(ft_l)) |ft_l_idx| {
+                            logCallout("[CHAOS] >>> POWER-OFF Ft LEADER node {s} (SQLite failover, 4s restart) <<<", .{ft_l});
+                            ft_node_notes[ft_l_idx].set("power-off", t, 4500);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Leader ft-{s}", .{ft_l}) catch "CHAOS: Power-Off Ft Leader";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5000);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
+                            ft_leader.clear();
+                            ft_follower_count = 0;
+                            ft_follower_mask = .{ false, false, false };
+                            chaos_busy_until_ms = t + 6500;
+                        }
                     },
                     .ft_sqlite_gone => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> SQLITE DISK GONE on Ft node {s} (wiping DB files, online peer rebuild) <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("disk gone", t, 6000);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Gone on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Gone";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5500);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"wipe_sqlite\",\"restart_ms\":3000}}", .{});
-                        chaos_busy_until_ms = t + 7500;
-                        if (!ft_leader.isEmpty()) {
-                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "ft", ft_f, "sqlite_disk_gone", "DB files wiped, peer rebuild");
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> SQLITE DISK GONE on Ft node {s} (wiping DB files, online peer rebuild) <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("disk gone", t, 6000);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Gone on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Gone";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5500);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"wipe_sqlite\",\"restart_ms\":3000}}", .{});
+                            chaos_busy_until_ms = t + 7500;
+                            if (nodeIndex(ft_leader.slice())) |ft_l_idx| {
+                                sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_l_idx], "ft", ft_f, "sqlite_disk_gone", "DB files wiped, peer rebuild");
+                            }
                         }
                     },
                     .ft_sqlite_damage => {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
-                        logCallout("[CHAOS] >>> SQLITE DISK DAMAGE on Ft node {s} (corrupting DB2, online repair) <<<", .{ft_f});
-                        ft_node_notes[nodeIndex(ft_f)].set("disk dmg", t, 6000);
-                        const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Damage on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Damage";
-                        hud_toast.show(.warn, ttl_txt, "", t, 5500);
-                        hud_dirty = true;
-                        sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_f)], "{{\"type\":\"damage_sqlite\",\"restart_ms\":3000}}", .{});
-                        chaos_busy_until_ms = t + 7500;
-                        if (!ft_leader.isEmpty()) {
-                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "ft", ft_f, "sqlite_disk_damage", "DB2 corrupted, online repair");
+                        if (nodeIndex(ft_f)) |ft_f_idx| {
+                            logCallout("[CHAOS] >>> SQLITE DISK DAMAGE on Ft node {s} (corrupting DB2, online repair) <<<", .{ft_f});
+                            ft_node_notes[ft_f_idx].set("disk dmg", t, 6000);
+                            const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Damage on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Damage";
+                            hud_toast.show(.warn, ttl_txt, "", t, 5500);
+                            hud_dirty = true;
+                            sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"damage_sqlite\",\"restart_ms\":3000}}", .{});
+                            chaos_busy_until_ms = t + 7500;
+                            if (nodeIndex(ft_leader.slice())) |ft_l_idx| {
+                                sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_l_idx], "ft", ft_f, "sqlite_disk_damage", "DB2 corrupted, online repair");
+                            }
                         }
                     },
                     .rf_blackout => {
@@ -1996,8 +2101,8 @@ pub fn main(init: std.process.Init) !void {
                         rf_restore_ms = t + 6000;
                         hud_toast.show(.warn, "CHAOS: RF Link Blackout (6s)", "", t, 6000);
                         hud_dirty = true;
-                        if (!ft_leader.isEmpty()) {
-                            sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "radio", "rf", "rf_blackout", "6s blackout");
+                        if (nodeIndex(ft_leader.slice())) |ft_l_idx| {
+                            sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_l_idx], "radio", "rf", "rf_blackout", "6s blackout");
                         }
                     },
                 }

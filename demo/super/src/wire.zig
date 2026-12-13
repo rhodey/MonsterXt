@@ -9,6 +9,7 @@ pub const TAG_POLL_REQ: u8 = 0x03; // payload: empty
 pub const TAG_POLL_RES: u8 = 0x04; // payload: JSON (PollXtReply or PollFtReply)
 pub const TAG_OUT_SEND: u8 = 0x05; // payload: JSON forwarded to --out-addr over UDP
 pub const TAG_WORKER_PIDS: u8 = 0x06; // payload: JSON (WorkerPids)
+pub const TAG_PING: u8 = 0x07; // payload: empty (1s child keepalive)
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (matches superlink.rs; room for multi-hour SQLite DB1/DB2 repair snapshots)
 
@@ -106,9 +107,19 @@ pub const SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
         }
     }
 
-    /// Drain available bytes from a non-blocking fd into `rx`.
+    /// Drain available bytes from a non-blocking stream fd into `rx`.
     /// Returns false if the peer closed or errored.
     pub fn readFromFd(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t) bool {
+        return self.readFromFdOpts(alloc, fd, false);
+    }
+
+    /// Drain available bytes from a non-blocking UART tty fd into `rx`.
+    /// On Linux with VMIN=0/VTIME=0, read() returns 0 when idle rather than EAGAIN.
+    pub fn readFromUartFd(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t) bool {
+        return self.readFromFdOpts(alloc, fd, true);
+    }
+
+    fn readFromFdOpts(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t, eof_is_empty: bool) bool {
         var tmp: [8192]u8 = undefined;
         while (true) {
             switch (sys.fdRead(fd, &tmp)) {
@@ -117,7 +128,8 @@ pub const SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
                     self.rx.appendSlice(alloc, tmp[0..n]) catch return false;
                 },
                 .would_block => return true,
-                .eof, .err => return false,
+                .eof => return eof_is_empty,
+                .err => return false,
             }
         }
     }

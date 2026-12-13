@@ -137,7 +137,7 @@ fn supervisor_options() -> SupervisorOptions {
         ..SupervisorOptions::default()
     };
     if laptop_timeouts_enabled() {
-        opts.startup_timeout = opts.startup_timeout.max(Duration::from_secs(8));
+        opts.startup_timeout = opts.startup_timeout.max(Duration::from_secs(5));
     }
     opts
 }
@@ -588,12 +588,19 @@ async fn setup_attempt(
     }
 
     let mut tcp = match &cluster {
-        ClusterMode::DirectTcp(peers) => {
-            let t = TcpCluster::open(&id, peers.clone(), TcpOptions::default()).await?;
-            let diag_id = id.clone();
-            t.on_error(move |err| eprintln!("[ft-{diag_id}/tcp] {err}"));
-            Some(t)
-        }
+        ClusterMode::DirectTcp(peers) => match TcpCluster::open(&id, peers.clone(), TcpOptions::default()).await {
+            Ok(t) => {
+                let diag_id = id.clone();
+                t.on_error(move |err| eprintln!("[ft-{diag_id}/tcp] {err}"));
+                Some(t)
+            }
+            Err(err) => {
+                *active_ipc.borrow_mut() = None;
+                let _ = cleanup_namespace(&namespace);
+                let _ = directory.close();
+                return Err(err.into());
+            }
+        },
         ClusterMode::SuperProxy(_) => None,
     };
     let tcp_sender = tcp.as_ref().map(|t| t.sender());
@@ -798,6 +805,8 @@ async fn setup_attempt(
     let stop_mark = last_stop_at.clone();
     let stop_gate = active_gate.clone();
     let stop_listeners = active_listeners.clone();
+    let stop_dir = namespace.directory.to_string_lossy().into_owned();
+    let stop_prefix = namespace.prefix.clone();
     let cleanup_ipc = active_ipc.clone();
     let cleanup_id = id.clone();
     let cleanup_sink = sink.clone();
@@ -828,6 +837,12 @@ async fn setup_attempt(
             }
             if let Some(ref link) = stop_proxy {
                 link.clear_peer_handler();
+                link.publish_worker_pids(&WorkerPids {
+                    node_pid: std::process::id(),
+                    ipc_dir: stop_dir,
+                    ipc_prefix: stop_prefix,
+                    workers: BTreeMap::new(),
+                });
             }
             if let Some(ref ts) = tcp_sender {
                 ts.stop();
@@ -1352,15 +1367,27 @@ async fn run_parent(args: &[String]) -> Result<()> {
         t.abort();
     }
     heartbeat_task.abort();
-    let closed = match tokio::time::timeout(Duration::from_secs(1), supervisor.close(true)).await {
-        Ok(res) => res,
-        Err(_) => {
-            eprintln!("[ft-{id}] graceful supervisor.close timed out — forcing fast close");
-            supervisor.close(false).await
+    let closed = if tokio::time::timeout(Duration::from_secs(1), supervisor.drain_cmd())
+        .await
+        .is_ok()
+    {
+        Ok(())
+    } else {
+        eprintln!("[ft-{id}] graceful drain timed out — forcing close(false)");
+        match tokio::time::timeout(Duration::from_secs(1), supervisor.close(false)).await {
+            Ok(res) => res,
+            Err(_) => Err(error("forced supervisor.close(false) timed out")),
         }
     };
     if !driver_done {
-        driver_task.await.map_err(join_error)?;
+        match tokio::time::timeout(Duration::from_millis(500), driver_task).await {
+            Ok(res) => {
+                res.map_err(join_error)?;
+            }
+            Err(_) => {
+                eprintln!("[ft-{id}] driver_task did not exit within 500ms");
+            }
+        }
     }
     if let Some(tasks) = super_tasks {
         tasks.abort();

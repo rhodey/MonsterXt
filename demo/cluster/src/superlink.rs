@@ -9,7 +9,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::{Notify, mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -19,9 +19,11 @@ pub const TAG_POLL_REQ: u8 = 0x03;
 pub const TAG_POLL_RES: u8 = 0x04;
 pub const TAG_OUT_SEND: u8 = 0x05;
 pub const TAG_WORKER_PIDS: u8 = 0x06;
+pub const TAG_PING: u8 = 0x07;
 
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_INTERVAL: Duration = Duration::from_secs(1);
 
 type PeerCallback = Rc<RefCell<Option<Box<dyn FnMut(Bytes)>>>>;
 
@@ -34,7 +36,7 @@ pub struct SuperLink {
     peer_cb: PeerCallback,
     pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>>,
     closed: Rc<Cell<bool>>,
-    shutdown: Rc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 pub struct SuperLinkTasks {
@@ -77,15 +79,21 @@ impl SuperLink {
         let pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>> =
             Rc::new(RefCell::new(None));
         let closed = Rc::new(Cell::new(false));
-        let shutdown = Rc::new(Notify::new());
+        let (shutdown_tx, mut shutdown_wr) = watch::channel(false);
+        let mut shutdown_rd = shutdown_tx.subscribe();
 
         let closed_wr = closed.clone();
-        let shutdown_wr = shutdown.clone();
+        let shutdown_tx_wr = shutdown_tx.clone();
         let writer = tokio::task::spawn_local(async move {
+            let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
+            ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                if *shutdown_wr.borrow() || closed_wr.get() {
+                    break;
+                }
                 let buf = tokio::select! {
                     biased;
-                    _ = shutdown_wr.notified() => break,
+                    _ = shutdown_wr.wait_for(|&v| v) => break,
                     res = prio_rx.recv() => match res {
                         Some(b) => b,
                         None => break,
@@ -94,24 +102,34 @@ impl SuperLink {
                         Some(b) => b,
                         None => break,
                     },
+                    _ = ping_ticker.tick() => build_frame(TAG_PING, &[]),
                 };
-                if wr.write_all(&buf).await.is_err() {
+                let write_res = tokio::select! {
+                    biased;
+                    _ = shutdown_wr.wait_for(|&v| v) => break,
+                    res = wr.write_all(&buf) => res,
+                };
+                if write_res.is_err() {
                     break;
                 }
             }
             closed_wr.set(true);
-            shutdown_wr.notify_waiters();
+            let _ = shutdown_tx_wr.send(true);
         });
 
         let cb_slot = peer_cb.clone();
         let poll_slot = pending_poll.clone();
         let closed_rd = closed.clone();
-        let shutdown_rd = shutdown.clone();
+        let shutdown_tx_rd = shutdown_tx.clone();
         let reader = tokio::task::spawn_local(async move {
             let mut len_buf = [0u8; 4];
             loop {
+                if *shutdown_rd.borrow() || closed_rd.get() {
+                    break;
+                }
                 let rd_res = tokio::select! {
-                    _ = shutdown_rd.notified() => break,
+                    biased;
+                    _ = shutdown_rd.wait_for(|&v| v) => break,
                     res = rd.read_exact(&mut len_buf) => res,
                 };
                 if rd_res.is_err() {
@@ -123,7 +141,8 @@ impl SuperLink {
                 }
                 let mut body = vec![0u8; len];
                 let body_res = tokio::select! {
-                    _ = shutdown_rd.notified() => break,
+                    biased;
+                    _ = shutdown_rd.wait_for(|&v| v) => break,
                     res = rd.read_exact(&mut body) => res,
                 };
                 if body_res.is_err() {
@@ -148,7 +167,7 @@ impl SuperLink {
             // Drop any waiter on disconnect and ensure writer closes too.
             closed_rd.set(true);
             let _ = poll_slot.borrow_mut().take();
-            shutdown_rd.notify_waiters();
+            let _ = shutdown_tx_rd.send(true);
         });
 
         Ok((
@@ -158,7 +177,7 @@ impl SuperLink {
                 peer_cb,
                 pending_poll,
                 closed,
-                shutdown,
+                shutdown_tx,
             },
             SuperLinkTasks { reader, writer },
         ))
@@ -167,7 +186,7 @@ impl SuperLink {
     pub fn shutdown(&self) {
         self.closed.set(true);
         let _ = self.pending_poll.borrow_mut().take();
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -266,27 +285,24 @@ impl SuperLink {
         }
         let (tx, rx) = oneshot::channel();
         *self.pending_poll.borrow_mut() = Some(tx);
-        if self
-            .prio_tx
-            .send(build_frame(TAG_POLL_REQ, &[]))
-            .await
-            .is_err()
-        {
-            let _ = self.pending_poll.borrow_mut().take();
-            self.shutdown();
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "super-node disconnected",
-            ));
-        }
-        let bytes = match tokio::time::timeout(timeout, rx).await {
+        let io_res = tokio::time::timeout(timeout, async {
+            self.prio_tx
+                .send(build_frame(TAG_POLL_REQ, &[]))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "super-node disconnected")
+                })?;
+            rx.await.map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "super-node poll cancelled")
+            })
+        })
+        .await;
+        let bytes = match io_res {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => {
+            Ok(Err(err)) => {
+                let _ = self.pending_poll.borrow_mut().take();
                 self.shutdown();
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "super-node poll cancelled",
-                ));
+                return Err(err);
             }
             Err(_) => {
                 self.shutdown();

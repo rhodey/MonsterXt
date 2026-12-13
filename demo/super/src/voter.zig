@@ -37,7 +37,10 @@ pub const ActuatorCmd = struct {
 
     pub fn matches(self: ActuatorCmd, other: ActuatorCmd) bool {
         const eps: f32 = 1e-4;
-        return @abs(self.roll - other.roll) <= eps and
+        return self.mode == other.mode and
+            self.phase == other.phase and
+            self.mission_seq == other.mission_seq and
+            @abs(self.roll - other.roll) <= eps and
             @abs(self.pitch - other.pitch) <= eps and
             @abs(self.yaw - other.yaw) <= eps and
             @abs(self.throttle - other.throttle) <= eps;
@@ -268,7 +271,13 @@ pub const ActuatorVoter = struct {
                 victim = idx;
             } else if (s_rank == cur_rank) {
                 if (s_rank == 2) {
-                    if (s.seq < cur.seq or (s.seq == cur.seq and s.order < cur.order)) {
+                    const same_run = s.run_len == cur.run_len and
+                        std.mem.eql(u8, s.run_buf[0..s.run_len], cur.run_buf[0..cur.run_len]);
+                    if (same_run) {
+                        if (s.seq < cur.seq or (s.seq == cur.seq and s.order < cur.order)) {
+                            victim = idx;
+                        }
+                    } else if (s.order < cur.order) {
                         victim = idx;
                     }
                 } else if (s.order < cur.order) {
@@ -378,4 +387,24 @@ test "voter rejects NaN/Inf, ignores retired runs, and survives >8-slot burst" {
     }
     const r_apply = v.submit("2", "runB", 10, good);
     try std.testing.expect(r_apply.apply_now);
+}
+
+test "voter distinguishes mode/phase/mission_seq and evicts older runs by order" {
+    var v: ActuatorVoter = .{};
+    const cmd_a = stamped(.{ .roll = 0.1, .pitch = -0.05, .yaw = 0.0, .throttle = 0.7, .mode = 1, .phase = 0, .mission_seq = 1 });
+    const cmd_b = stamped(.{ .roll = 0.1, .pitch = -0.05, .yaw = 0.0, .throttle = 0.7, .mode = 2, .phase = 1, .mission_seq = 1 });
+    try std.testing.expect(!cmd_a.matches(cmd_b));
+    _ = v.submit("1", "runA", 1, cmd_a);
+    const r_mismatch = v.submit("2", "runA", 1, cmd_b);
+    try std.testing.expect(!r_mismatch.apply_now);
+    try std.testing.expectEqual(@as(u8, 1), r_mismatch.voters);
+
+    // Fill rank-2 slots across runB (older order, higher seq=100) and runC (newer order, seq=1).
+    var s: i64 = 100;
+    while (s < 100 + v.slots.len) : (s += 1) {
+        _ = v.submit("1", "runB", s, cmd_a);
+    }
+    // New runC seq=1 evicts oldest runB entry despite having lower numeric seq (1 < 100).
+    _ = v.submit("1", "runC", 1, cmd_a);
+    try std.testing.expect(v.submit("2", "runC", 1, cmd_a).apply_now);
 }

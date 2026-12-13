@@ -24,7 +24,7 @@ remote_stop_previous() {
         if [ -f demo.pid ]; then
             pid=\$(tr -dc '0-9' < demo.pid || true)
         fi
-        if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null; then
+        if [ -n \"\$pid\" ] && kill -0 \"\$pid\" 2>/dev/null && ps -p \"\$pid\" -o args= 2>/dev/null | grep -q 'demo/super/zig-out/bin/demo'; then
             echo \"Stopping previous detached demo (pid=\$pid)...\"
             kill -TERM \"\$pid\" 2>/dev/null || true
             i=0
@@ -43,7 +43,7 @@ remote_stop_previous() {
         fi
         # Clean up any stray child processes if demo died uncleanly earlier.
         pkill -KILL -f 'demo/super/zig-out/bin/(demo|super-node|flight-bridge)' 2>/dev/null || true
-        pkill -KILL -f 'demo/cluster/target/release/(xt-node|ft-node)' 2>/dev/null || true
+        pkill -KILL -f 'cluster/target/release/(xt-node|ft-node)' 2>/dev/null || true
         rm -f demo.pid
     "
 }
@@ -112,7 +112,8 @@ ssh -o BatchMode=yes "$host" "
     if ! kill -0 \"\$pid\" 2>/dev/null; then
         echo 'ERROR: demo exited immediately after launch:'
         tail -n 30 log.txt || true
+        rm -f demo.pid
         exit 1
     fi
-    echo \"Detached demo running on $host (pid=\$pid). Stop and fetch logs with: \$0 $host --stop\"
+    echo \"Detached demo running on $host (pid=\$pid). Stop and fetch logs with: $0 $host --stop\"
 "
