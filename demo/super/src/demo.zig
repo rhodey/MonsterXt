@@ -327,20 +327,20 @@ fn ensureLogFileAppend(log_file: ?[]const u8) void {
     }
 }
 
-fn rotateLogsIfNeeded(log_file: ?[]const u8) bool {
-    if (error_log_fd) |efd| {
-        if (!sys.fdMatchesPath(efd, "error.txt")) {
-            sys.closeFd(efd);
-            error_log_fd = openErrorLog();
-        }
-    } else {
+const RotateResult = struct {
+    ok: bool = true,
+    rotated: bool = false,
+};
+
+fn rotateLogsIfNeeded(log_file: ?[]const u8) RotateResult {
+    if (error_log_fd == null) {
         error_log_fd = openErrorLog();
     }
-    var ok = true;
-    if ((sys.getFileSize("error.txt", error_log_fd) orelse 0) >= LOG_ROTATE_BYTES) {
-        if (!sys.rotateFileInPlace("error.txt", "error.txt.1", LOG_ROTATE_BYTES, error_log_fd)) {
-            ok = false;
-        }
+    var res: RotateResult = .{};
+    switch (sys.rotateFileInPlace("error.txt", "error.txt.1", LOG_ROTATE_BYTES)) {
+        .skipped => {},
+        .rotated => res.rotated = true,
+        .failed => res.ok = false,
     }
     if (log_file) |lf| {
         if (lf.len > 0 and lf.len <= 4090) {
@@ -348,39 +348,21 @@ fn rotateLogsIfNeeded(log_file: ?[]const u8) bool {
             var b_buf: [4098]u8 = @splat(0);
             @memcpy(p_buf[0..lf.len], lf);
             const path: [:0]const u8 = p_buf[0..lf.len :0];
+            if (error_log_fd) |efd| {
+                if (sys.fdMatchesPath(efd, path)) return res;
+            }
             @memcpy(b_buf[0..lf.len], lf);
             b_buf[lf.len] = '.';
             b_buf[lf.len + 1] = '1';
             const backup: [:0]const u8 = b_buf[0 .. lf.len + 2 :0];
-            if (error_log_fd) |efd| {
-                if (sys.fdMatchesPath(efd, path)) return ok;
-            }
-            if (sys.fdMatchesPath(posix.STDOUT_FILENO, path)) {
-                sys.ensureAppendMode(posix.STDOUT_FILENO);
-            }
-            if (sys.fdMatchesPath(posix.STDERR_FILENO, path)) {
-                if ((sys.getFileSize(path, posix.STDERR_FILENO) orelse 0) >= LOG_ROTATE_BYTES) {
-                    if (!sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, posix.STDERR_FILENO)) {
-                        ok = false;
-                    }
-                }
-            } else if (sys.getFileSize(path, null)) |size| {
-                if (size >= LOG_ROTATE_BYTES) {
-                    if (!sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, null)) {
-                        ok = false;
-                    }
-                }
-            } else if (sys.isRegularFile(posix.STDERR_FILENO) and
-                (sys.getFileSize(path, posix.STDERR_FILENO) orelse 0) >= LOG_ROTATE_BYTES)
-            {
-                // If log_file was externally unlinked, keep the still-open stderr regular inode bounded.
-                if (!sys.truncateFdInPlace(posix.STDERR_FILENO)) {
-                    ok = false;
-                }
+            switch (sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES)) {
+                .skipped => {},
+                .rotated => res.rotated = true,
+                .failed => res.ok = false,
             }
         }
     }
-    return ok;
+    return res;
 }
 
 fn formatErrorLine(buf: *[512]u8, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -1279,16 +1261,22 @@ pub fn main(init: std.process.Init) !void {
         _ = posix.poll(pollfds[0..nfds], 10) catch 0;
         if (sys.stop_requested.load(.acquire)) break;
         const t = sys.nowMs();
+        const loop_gap_ms = t -| last_loop_ms;
+        last_loop_ms = t;
         if (t >= next_rotate_check_ms) {
-            if (rotateLogsIfNeeded(cfg.log_file)) {
+            const rot = rotateLogsIfNeeded(cfg.log_file);
+            if (rot.ok) {
                 next_rotate_check_ms = t +| 5000;
             } else {
                 std.debug.print("[demo] warning: log rotation failed; retrying in 60s\n", .{});
                 next_rotate_check_ms = t +| 60_000;
             }
+            // Refresh last_loop_ms after an actual rotation so copy/clone time is never
+            // misreported as a HOST_STALL on the next iteration.
+            if (rot.rotated) {
+                last_loop_ms = sys.nowMs();
+            }
         }
-        const loop_gap_ms = t -| last_loop_ms;
-        last_loop_ms = t;
         if (loop_gap_ms >= 1000) {
             last_bridge_rx_ms = @min(t, last_bridge_rx_ms +| loop_gap_ms);
             if (bridge_healthy_since_ms > 0) {

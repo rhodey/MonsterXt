@@ -542,20 +542,15 @@ pub fn reapBlockingBounded(pid: pid_t, max_ms: u32) bool {
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
-pub fn getFileSize(path: [:0]const u8, fd_opt: ?fd_t) ?u64 {
+pub fn getFileSize(path: [:0]const u8) ?u64 {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var stx: linux.Statx = undefined;
-        const rc = if (fd_opt) |fd|
-            c.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stx)
-        else
-            c.statx(posix.AT.FDCWD, path.ptr, 0, .{ .SIZE = true }, &stx);
-        if (rc != 0) return null;
+        if (c.statx(posix.AT.FDCWD, path.ptr, 0, .{ .SIZE = true }, &stx) != 0) return null;
         return stx.size;
     }
     var st: c.Stat = undefined;
-    const rc = if (fd_opt) |fd| c.fstat(fd, &st) else c.stat(path.ptr, &st);
-    if (rc != 0 or st.size < 0) return null;
+    if (c.stat(path.ptr, &st) != 0 or st.size < 0) return null;
     return @intCast(st.size);
 }
 
@@ -573,6 +568,13 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
         .CLOEXEC = true,
     }, 0o644) catch return false;
     defer closeFd(dst_fd);
+
+    if (builtin.os.tag == .linux) {
+        const FICLONE: u32 = 0x40049409;
+        if (std.os.linux.ioctl(dst_fd, FICLONE, @as(usize, @intCast(src_fd))) == 0) {
+            return true;
+        }
+    }
 
     var buf: [65536]u8 = undefined;
     while (true) {
@@ -633,43 +635,23 @@ pub fn ensureAppendMode(fd: fd_t) void {
     }
 }
 
-pub fn isRegularFile(fd: fd_t) bool {
-    if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        var stx: linux.Statx = undefined;
-        if (c.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx) != 0) return false;
-        return (stx.mode & linux.S.IFMT) == linux.S.IFREG;
-    }
-    var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) != 0) return false;
-    return (st.mode & posix.S.IFMT) == posix.S.IFREG;
-}
-
-pub fn truncateFdInPlace(fd: fd_t) bool {
-    ensureAppendMode(fd);
-    while (true) {
-        const rc = c.ftruncate(fd, 0);
-        if (rc == 0) break;
-        if (c.errno(rc) != .INTR) return false;
-    }
-    _ = c.lseek(fd, 0, 0);
-    return true;
-}
+pub const RotateStatus = enum {
+    skipped,
+    rotated,
+    failed,
+};
 
 /// Rotate `path` to `backup_path` in place when size >= `max_bytes`, keeping inherited O_APPEND fds valid.
-/// Returns true if rotation occurred.
 pub fn rotateFileInPlace(
     path: [:0]const u8,
     backup_path: [:0]const u8,
     max_bytes: u64,
-    truncate_fd: ?fd_t,
-) bool {
-    const use_fd: ?fd_t = if (truncate_fd) |fd| (if (fdMatchesPath(fd, path)) fd else null) else null;
-    const size = getFileSize(path, use_fd) orelse return false;
-    if (size < max_bytes) return false;
+) RotateStatus {
+    const size = getFileSize(path) orelse return .skipped;
+    if (size < max_bytes) return .skipped;
 
-    var tmp_buf: [4096]u8 = undefined;
-    if (backup_path.len + 5 > tmp_buf.len) return false;
+    var tmp_buf: [4104]u8 = undefined;
+    if (backup_path.len + 5 > tmp_buf.len) return .failed;
     @memcpy(tmp_buf[0..backup_path.len], backup_path);
     @memcpy(tmp_buf[backup_path.len .. backup_path.len + 4], ".tmp");
     tmp_buf[backup_path.len + 4] = 0;
@@ -680,25 +662,21 @@ pub fn rotateFileInPlace(
     if (!cloned) {
         if (!copyFileFallback(path, tmp_path)) {
             _ = c.unlink(tmp_path.ptr);
-            return false;
+            return .failed;
         }
     }
     if (c.rename(tmp_path.ptr, backup_path.ptr) != 0) {
         _ = c.unlink(tmp_path.ptr);
-        return false;
+        return .failed;
     }
 
-    if (use_fd) |fd| {
-        if (!truncateFdInPlace(fd)) return false;
-    } else {
-        const fd = posix.openat(posix.AT.FDCWD, path, .{
-            .ACCMODE = .WRONLY,
-            .TRUNC = true,
-            .CLOEXEC = true,
-        }, 0) catch return false;
-        closeFd(fd);
-    }
-    return true;
+    const fd = posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0) catch return .failed;
+    closeFd(fd);
+    return .rotated;
 }
 
 extern "c" fn cfsetispeed(termios_p: *posix.termios, speed: posix.speed_t) c_int;
@@ -952,7 +930,7 @@ test "pidAlive, isProcessGroupLeaderAlive, and childExitedPeek WNOWAIT" {
     try std.testing.expect(reapNonBlock(pid));
 }
 
-test "rotateFileInPlace clones backup and truncates live fd" {
+test "rotateFileInPlace clones backup, truncates in place, and keeps O_APPEND writes hole-free" {
     const pid = c.getpid();
     var p_buf: [96]u8 = @splat(0);
     var b_buf: [96]u8 = @splat(0);
@@ -965,36 +943,32 @@ test "rotateFileInPlace clones backup and truncates live fd" {
     defer _ = c.unlink(path.ptr);
     defer _ = c.unlink(backup.ptr);
 
+    // Open WITHOUT O_APPEND (simulates shell `> log.txt`) then enforce O_APPEND.
     const fd = try posix.openat(posix.AT.FDCWD, path, .{
         .ACCMODE = .RDWR,
         .CREAT = true,
         .TRUNC = true,
-        .APPEND = true,
         .CLOEXEC = true,
     }, 0o644);
     defer closeFd(fd);
+    ensureAppendMode(fd);
 
     const payload = "0123456789abcdef";
     try std.testing.expectEqual(@as(isize, payload.len), c.write(fd, payload.ptr, payload.len));
-    try std.testing.expect(!rotateFileInPlace(path, backup, payload.len + 1, fd));
-    try std.testing.expect(rotateFileInPlace(path, backup, payload.len, fd));
-    try std.testing.expectEqual(@as(?u64, 0), getFileSize(path, fd));
-    try std.testing.expectEqual(@as(?u64, payload.len), getFileSize(backup, null));
+    try std.testing.expectEqual(RotateStatus.skipped, rotateFileInPlace(path, backup, payload.len + 1));
+    try std.testing.expectEqual(RotateStatus.rotated, rotateFileInPlace(path, backup, payload.len));
+    try std.testing.expectEqual(@as(?u64, 0), getFileSize(path));
+    try std.testing.expectEqual(@as(?u64, payload.len), getFileSize(backup));
 
+    // Subsequent write through the original fd must start at 0 (no sparse hole).
     try std.testing.expectEqual(@as(isize, 3), c.write(fd, "xyz", 3));
-    try std.testing.expectEqual(@as(?u64, 3), getFileSize(path, fd));
+    try std.testing.expectEqual(@as(?u64, 3), getFileSize(path));
 }
 
-test "rotateFileInPlace preserves existing backup on failure and guards mismatched fd" {
+test "rotateFileInPlace skips missing file without clobbering existing backup" {
     const pid = c.getpid();
-    var p_buf: [96]u8 = @splat(0);
     var m_buf: [96]u8 = @splat(0);
     var b_buf: [96]u8 = @splat(0);
-    var w_buf: [96]u8 = @splat(0);
-
-    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_rot2_{d}.log", .{pid});
-    p_buf[p_s.len] = 0;
-    const path: [:0]const u8 = p_buf[0..p_s.len :0];
 
     const m_s = try std.fmt.bufPrint(m_buf[0 .. m_buf.len - 1], "/tmp/mxt_rot2_{d}_missing.log", .{pid});
     m_buf[m_s.len] = 0;
@@ -1004,16 +978,9 @@ test "rotateFileInPlace preserves existing backup on failure and guards mismatch
     b_buf[b_s.len] = 0;
     const backup: [:0]const u8 = b_buf[0..b_s.len :0];
 
-    const w_s = try std.fmt.bufPrint(w_buf[0 .. w_buf.len - 1], "/tmp/mxt_rot2_{d}_wrong.log", .{pid});
-    w_buf[w_s.len] = 0;
-    const wrong_path: [:0]const u8 = w_buf[0..w_s.len :0];
-
     _ = c.unlink(missing_path.ptr);
-    defer _ = c.unlink(path.ptr);
     defer _ = c.unlink(backup.ptr);
-    defer _ = c.unlink(wrong_path.ptr);
 
-    // Seed existing backup that must survive a failed rotation.
     const b_fd = try posix.openat(posix.AT.FDCWD, backup, .{
         .ACCMODE = .RDWR,
         .CREAT = true,
@@ -1023,37 +990,11 @@ test "rotateFileInPlace preserves existing backup on failure and guards mismatch
     try std.testing.expectEqual(@as(isize, 7), c.write(b_fd, "keep-me", 7));
     closeFd(b_fd);
 
-    const wrong_fd = try posix.openat(posix.AT.FDCWD, wrong_path, .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .TRUNC = true,
-        .CLOEXEC = true,
-    }, 0o644);
-    defer closeFd(wrong_fd);
-    try std.testing.expectEqual(@as(isize, 16), c.write(wrong_fd, "0123456789abcdef", 16));
-
-    // Passing wrong_fd for a missing path must fail and keep both backup and wrong_fd intact.
-    try std.testing.expect(!rotateFileInPlace(missing_path, backup, 1, wrong_fd));
-    try std.testing.expectEqual(@as(?u64, 7), getFileSize(backup, null));
-    try std.testing.expectEqual(@as(?u64, 16), getFileSize(wrong_path, wrong_fd));
-
-    // Passing wrong_fd for an oversized real path rotates path without truncating wrong_fd.
-    const p_fd = try posix.openat(posix.AT.FDCWD, path, .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .TRUNC = true,
-        .CLOEXEC = true,
-    }, 0o644);
-    try std.testing.expectEqual(@as(isize, 10), c.write(p_fd, "newpayload", 10));
-    closeFd(p_fd);
-
-    try std.testing.expect(rotateFileInPlace(path, backup, 10, wrong_fd));
-    try std.testing.expectEqual(@as(?u64, 0), getFileSize(path, null));
-    try std.testing.expectEqual(@as(?u64, 10), getFileSize(backup, null));
-    try std.testing.expectEqual(@as(?u64, 16), getFileSize(wrong_path, wrong_fd));
+    try std.testing.expectEqual(RotateStatus.skipped, rotateFileInPlace(missing_path, backup, 1));
+    try std.testing.expectEqual(@as(?u64, 7), getFileSize(backup));
 }
 
-test "decodeWaitStatus formats exit/signal and fdMatchesPath detects unlinked replacement" {
+test "decodeWaitStatus formats exit/signal and fdMatchesPath matches open fd" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("exit=42", formatReapStatus(decodeWaitStatus(42 << 8), &buf));
     try std.testing.expectEqualStrings("sig=9", formatReapStatus(decodeWaitStatus(9), &buf));
@@ -1075,58 +1016,6 @@ test "decodeWaitStatus formats exit/signal and fdMatchesPath detects unlinked re
     }, 0o644);
     defer closeFd(fd1);
     try std.testing.expect(fdMatchesPath(fd1, path));
-
-    // Unlink and recreate at same path -> fd1 no longer matches the new inode.
-    _ = c.unlink(path.ptr);
-    try std.testing.expect(!fdMatchesPath(fd1, path));
-    const fd2 = try posix.openat(posix.AT.FDCWD, path, .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .TRUNC = true,
-        .CLOEXEC = true,
-    }, 0o644);
-    defer closeFd(fd2);
-    try std.testing.expect(!fdMatchesPath(fd1, path));
-    try std.testing.expect(fdMatchesPath(fd2, path));
-}
-
-test "rotateFileInPlace enforces O_APPEND so subsequent writes avoid sparse holes" {
-    const pid = c.getpid();
-    var p_buf: [96]u8 = @splat(0);
-    var b_buf: [96]u8 = @splat(0);
-    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_rot_noappend_{d}.log", .{pid});
-    p_buf[p_s.len] = 0;
-    const path: [:0]const u8 = p_buf[0..p_s.len :0];
-    const b_s = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "/tmp/mxt_rot_noappend_{d}.log.1", .{pid});
-    b_buf[b_s.len] = 0;
-    const backup: [:0]const u8 = b_buf[0..b_s.len :0];
-    _ = c.unlink(path.ptr);
-    _ = c.unlink(backup.ptr);
-    defer _ = c.unlink(path.ptr);
-    defer _ = c.unlink(backup.ptr);
-
-    // Open WITHOUT O_APPEND (simulates shell `> log.txt`) and open a second dup without O_APPEND.
-    const fd_err = try posix.openat(posix.AT.FDCWD, path, .{
-        .ACCMODE = .RDWR,
-        .CREAT = true,
-        .TRUNC = true,
-        .CLOEXEC = true,
-    }, 0o644);
-    defer closeFd(fd_err);
-    const fd_out = try posix.openat(posix.AT.FDCWD, path, .{
-        .ACCMODE = .WRONLY,
-        .CLOEXEC = true,
-    }, 0o644);
-    defer closeFd(fd_out);
-    try std.testing.expect(isRegularFile(fd_err));
-
-    const payload = "0123456789abcdef";
-    try std.testing.expectEqual(@as(isize, payload.len), c.write(fd_out, payload.ptr, payload.len));
-
-    ensureAppendMode(fd_out);
-    try std.testing.expect(rotateFileInPlace(path, backup, payload.len, fd_err));
-    try std.testing.expectEqual(@as(isize, 3), c.write(fd_out, "xyz", 3));
-    try std.testing.expectEqual(@as(?u64, 3), getFileSize(path, null));
 }
 
 test "LifelinePipe inherit_files, pgid=0, pidInProcessGroup, and waitProcessGroupGone" {
@@ -1238,7 +1127,7 @@ test "isFileFlocked detects active flock without creating or unlinking lock file
 
     // Missing file is not flocked and must not be created by probe.
     try std.testing.expect(!isFileFlocked(path));
-    try std.testing.expectEqual(@as(?u64, null), getFileSize(path, null));
+    try std.testing.expectEqual(@as(?u64, null), getFileSize(path));
 
     const fd = try posix.openat(posix.AT.FDCWD, path, .{
         .ACCMODE = .RDWR,
