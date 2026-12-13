@@ -150,6 +150,8 @@ pub enum SimToFt {
         target_alt_ft: f32,
         target_ias_kt: f32,
         param_deg: f32,
+        #[serde(default)]
+        min_mission_seq: u64,
     },
     RecordBlackBox {
         xt_run: String,

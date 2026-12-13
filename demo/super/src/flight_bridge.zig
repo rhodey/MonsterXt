@@ -130,6 +130,27 @@ fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
     }
 }
 
+fn cooldownElapsed(now_ms: u64, last_ms: u64, cooldown_ms: u64) bool {
+    return last_ms == 0 or (now_ms -| last_ms) >= cooldown_ms;
+}
+
+fn rrefIsUnhealthy(state: xplane.FlightState, rref_silent: bool) bool {
+    return rref_silent or !state.hasCoreFlightState();
+}
+
+fn applyEnvironment(xp: xplane.XPlaneUdp, cfg: Config) void {
+    switch (cfg.time_mode) {
+        .keep => {},
+        .daylight => xp.setTimeOfDay(xplane.SF_DAYLIGHT_START_UTC_SEC, xplane.SF_DAYLIGHT_DATE_DAYS),
+        .fixed => |zulu_sec| xp.setTimeOfDay(zulu_sec, xplane.SF_DAYLIGHT_DATE_DAYS),
+    }
+    xp.setWeather(cfg.weather);
+    if (cfg.physics_visual) |lvl| {
+        xp.setPhysicsVisual(lvl);
+    }
+    xp.setCircleView();
+}
+
 fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, args: anytype) void {
     var buf: [2048]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt_str, args) catch return;
@@ -269,7 +290,9 @@ pub fn main(init: std.process.Init) !void {
     var last_rref_ms: u64 = sys.nowMs();
     var last_att_ms: u64 = sys.nowMs();
     var last_rref_resub_ms: u64 = sys.nowMs();
+    var last_crash_resub_ms: u64 = sys.nowMs();
     var rref_was_stale = false;
+    var rref_stale_since_ms: u64 = 0;
     var last_override_assert_ms: u64 = sys.nowMs();
     var crash_since_ms: ?u64 = null;
     var last_crash_reset_ms: u64 = 0;
@@ -581,12 +604,15 @@ pub fn main(init: std.process.Init) !void {
         if (state.attitude_updates > prev_att) {
             last_att_ms = t;
         }
-        const core_seen = state.hasCoreFlightState() and (state.crash_seen_mask & 0x3) == 0x3;
         const att_silent = (t -| last_att_ms) >= 2000;
         const rref_silent = (t -| last_rref_ms) >= 2000 or att_silent;
-        if ((rref_silent or !core_seen) and (t -| last_rref_resub_ms) >= 2000) {
+        const rref_unhealthy = rrefIsUnhealthy(state, rref_silent);
+        if (rref_unhealthy and (t -| last_rref_resub_ms) >= 2000) {
             last_rref_resub_ms = t;
-            rref_was_stale = true;
+            if (!rref_was_stale) {
+                rref_was_stale = true;
+                rref_stale_since_ms = t;
+            }
             if (rref_silent) {
                 state.seen_mask = 0;
                 state.crash_seen_mask = 0;
@@ -600,6 +626,11 @@ pub fn main(init: std.process.Init) !void {
                 "{{\"type\":\"rref_stale\",\"stale_ms\":{d}}}",
                 .{@max(t -| last_rref_ms, t -| last_att_ms)},
             );
+        } else if (!rref_unhealthy and (state.crash_seen_mask & 0x3) != 0x3 and (t -| last_crash_resub_ms) >= 5000) {
+            // Core 30 Hz flight datarefs are flowing, so quietly re-subscribe the 2 crash
+            // datarefs without tripping rref_stale/rref_recovered ping-pong alerts.
+            last_crash_resub_ms = t;
+            xp.subscribeCrashDatarefs(cfg.hz);
         }
         if (fields == 0) {
             continue;
@@ -622,16 +653,7 @@ pub fn main(init: std.process.Init) !void {
             }
             if (!env_applied) {
                 env_applied = true;
-                switch (cfg.time_mode) {
-                    .keep => {},
-                    .daylight => xp.setTimeOfDay(xplane.SF_DAYLIGHT_START_UTC_SEC, xplane.SF_DAYLIGHT_DATE_DAYS),
-                    .fixed => |zulu_sec| xp.setTimeOfDay(zulu_sec, xplane.SF_DAYLIGHT_DATE_DAYS),
-                }
-                xp.setWeather(cfg.weather);
-                if (cfg.physics_visual) |lvl| {
-                    xp.setPhysicsVisual(lvl);
-                }
-                xp.setCircleView();
+                applyEnvironment(xp, cfg);
             }
             if (!teleport_done) {
                 teleport_done = true;
@@ -673,10 +695,17 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        if (rref_was_stale) {
+        if (rref_was_stale and !rref_unhealthy) {
+            const outage_ms = t -| rref_stale_since_ms;
             rref_was_stale = false;
+            rref_stale_since_ms = 0;
             xp.setJoystickOverride(true);
             last_override_assert_ms = t;
+            if (outage_ms >= 10_000) {
+                // Prolonged outage (>= 10s) typically means X-Plane restarted unattended:
+                // restore weather, time-of-day, physics-visual overlay, and Circle view.
+                applyEnvironment(xp, cfg);
+            }
             sendJson(xt_udp, cfg.director_addr, "{{\"type\":\"rref_recovered\"}}", .{});
         }
 
@@ -708,7 +737,7 @@ pub fn main(init: std.process.Init) !void {
             if (crashed_or_water) {
                 if (crash_since_ms == null) {
                     crash_since_ms = t;
-                } else if ((t -| crash_since_ms.?) >= 3000 and (t -| last_crash_reset_ms) >= 10_000) {
+                } else if ((t -| crash_since_ms.?) >= 3000 and cooldownElapsed(t, last_crash_reset_ms, 10_000)) {
                     crash_since_ms = null;
                     last_crash_reset_ms = t;
                     crash_unpause_until_ms = t + 12_000;
@@ -864,7 +893,7 @@ pub fn main(init: std.process.Init) !void {
         // (13h 20m of continuous daylight), then jump smoothly back to 7:00 AM PDT with no pause/reload.
         if (cfg.time_mode == .daylight) {
             if (state.zulu_time_sec) |zulu_sec| {
-                if (xplane.isOutsideSfDaylight(zulu_sec) and (t -| last_daylight_wrap_ms) >= 5_000) {
+                if (xplane.isOutsideSfDaylight(zulu_sec) and cooldownElapsed(t, last_daylight_wrap_ms, 5_000)) {
                     last_daylight_wrap_ms = t;
                     xp.setTimeOfDay(xplane.SF_DAYLIGHT_START_UTC_SEC, xplane.SF_DAYLIGHT_DATE_DAYS);
                     std.debug.print("[BRIDGE] Daylight cycle wrap: 8:20 PM PDT -> 7:00 AM PDT (June 21)\n", .{});
@@ -939,4 +968,20 @@ test "buildImuSample clamps extreme X-Plane telemetry and injects relative +90 d
     // CRC corruption flips exactly 1 bit relative to clean CRC.
     const bad_crc = buildImuSample(st, false, true);
     try std.testing.expectEqual(clean.crc32 ^ 1, bad_crc.crc32);
+}
+
+test "rrefIsUnhealthy ignores missing crash datarefs when core flight telemetry is live" {
+    var st: xplane.FlightState = .{
+        .seen_mask = xplane.CORE_FLIGHT_SEEN_MASK,
+        .crash_seen_mask = 0,
+    };
+    try std.testing.expect(!rrefIsUnhealthy(st, false));
+    try std.testing.expect(rrefIsUnhealthy(st, true));
+
+    st.seen_mask = 0;
+    try std.testing.expect(rrefIsUnhealthy(st, false));
+
+    try std.testing.expect(cooldownElapsed(2_000, 0, 10_000));
+    try std.testing.expect(!cooldownElapsed(8_000, 2_000, 10_000));
+    try std.testing.expect(cooldownElapsed(12_000, 2_000, 10_000));
 }

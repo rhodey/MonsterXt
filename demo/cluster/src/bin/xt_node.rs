@@ -843,13 +843,27 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         supervisor_options(),
     ) {
         Ok(pair) => pair,
-        Err(err) => return (Err(err), EmergencyCleanup::default()),
+        Err(err) => {
+            super_link.send_out_priority(&NodeToSim::Fault {
+                from: id.clone(),
+                kind: "supervisor_fatal".into(),
+                detail: format!("Supervisor::new failed: {err}"),
+            });
+            if let Some(tasks) = super_tasks.take() {
+                super_link
+                    .shutdown_graceful(tasks, node_runtime::PARENT_LINK_DRAIN_TIMEOUT)
+                    .await;
+            }
+            return (Err(err), EmergencyCleanup::default());
+        }
     };
 
+    let fatal_fault_sent: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let diag_id = id.clone();
     let diag_link = super_link.clone();
     let diag_sup = supervisor.clone();
     let diag_notify = health_notify.clone();
+    let diag_fatal_sent = fatal_fault_sent.clone();
     let err_lid = supervisor.on_error(move |err| {
         eprintln!("[{diag_id}/supervisor] {err}");
         let is_fatal = diag_sup.is_stopped()
@@ -877,6 +891,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             detail,
         };
         if is_fatal {
+            diag_fatal_sent.set(true);
             diag_link.send_out_priority(&msg);
         } else {
             diag_link.send_out(&msg);
@@ -1131,6 +1146,17 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         if !health_done {
             health_task.abort();
         }
+        if !crash_loop.get()
+            && !fatal_fault_sent.get()
+            && let Some(ref err) = open_driver_err
+        {
+            fatal_fault_sent.set(true);
+            super_link.send_out_priority(&NodeToSim::Fault {
+                from: id.clone(),
+                kind: "supervisor_fatal".into(),
+                detail: err.to_string(),
+            });
+        }
         let (_close_outcome, _) = finish_parent_shutdown(
             &id,
             supervisor.close(false),
@@ -1138,6 +1164,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             &mut driver_task,
             &super_link,
             super_tasks.take(),
+            |detail| {
+                super_link.send_out_priority(&NodeToSim::Fault {
+                    from: id.clone(),
+                    kind: "supervisor_fatal".into(),
+                    detail: detail.to_owned(),
+                });
+            },
         )
         .await;
         supervisor.off(open_lid);
@@ -1488,6 +1521,23 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     if !health_done {
         health_task.abort();
     }
+    if !crash_loop.get() && !fatal_fault_sent.get() {
+        let fatal_detail = if let Some(ref err) = driver_join_err {
+            Some(format!("driver_task failed: {err}"))
+        } else if driver_done {
+            Some("supervisor driver exited unexpectedly".to_owned())
+        } else {
+            task_exited_err.as_ref().map(|err| err.to_string())
+        };
+        if let Some(detail) = fatal_detail {
+            fatal_fault_sent.set(true);
+            super_link.send_out_priority(&NodeToSim::Fault {
+                from: id.clone(),
+                kind: "supervisor_fatal".into(),
+                detail,
+            });
+        }
+    }
     let (close_outcome, shutdown_driver_err) = finish_parent_shutdown(
         &id,
         supervisor.close(false),
@@ -1495,6 +1545,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         &mut driver_task,
         &super_link,
         super_tasks.take(),
+        |detail| {
+            super_link.send_out_priority(&NodeToSim::Fault {
+                from: id.clone(),
+                kind: "supervisor_fatal".into(),
+                detail: detail.to_owned(),
+            });
+        },
     )
     .await;
     supervisor.off(open_lid);

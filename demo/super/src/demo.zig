@@ -306,20 +306,20 @@ const LOG_ROTATE_BYTES: u64 = 100 * 1024 * 1024;
 
 var hud_logs: hud_mod.LogRing = .{};
 var error_log_fd: ?sys.fd_t = null;
+var log_file_tracked_fd: ?sys.fd_t = null;
+var error_log_write_failed: bool = false;
 
-fn openErrorLog() ?sys.fd_t {
+fn openErrorLog() !sys.fd_t {
     return posix.openat(posix.AT.FDCWD, "error.txt", .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .APPEND = true,
         .CLOEXEC = true,
-    }, 0o644) catch |err| {
-        std.debug.print("[demo] warning: could not open error.txt: {any}\n", .{err});
-        return null;
-    };
+    }, 0o644);
 }
 
 fn ensureLogFileAppend(log_file: ?[]const u8) void {
+    log_file_tracked_fd = null;
     const lf = log_file orelse return;
     if (lf.len == 0 or lf.len > 4090) return;
     var p_buf: [4096]u8 = @splat(0);
@@ -327,26 +327,35 @@ fn ensureLogFileAppend(log_file: ?[]const u8) void {
     const path: [:0]const u8 = p_buf[0..lf.len :0];
     if (sys.fdMatchesPath(posix.STDERR_FILENO, path)) {
         sys.ensureAppendMode(posix.STDERR_FILENO);
+        log_file_tracked_fd = posix.STDERR_FILENO;
     }
     if (sys.fdMatchesPath(posix.STDOUT_FILENO, path)) {
         sys.ensureAppendMode(posix.STDOUT_FILENO);
+        if (log_file_tracked_fd == null) log_file_tracked_fd = posix.STDOUT_FILENO;
     }
 }
 
 const RotateResult = struct {
     ok: bool = true,
-    rotated: bool = false,
+    attempted: bool = false,
+    missing: bool = false,
 };
 
 fn rotateLogsIfNeeded(log_file: ?[]const u8) RotateResult {
-    if (error_log_fd == null) {
-        error_log_fd = openErrorLog();
-    }
     var res: RotateResult = .{};
+    if (error_log_fd) |efd| {
+        if (!sys.fdMatchesPath(efd, "error.txt")) {
+            res.missing = true;
+            return res;
+        }
+    }
     switch (sys.rotateFileInPlace("error.txt", "error.txt.1", LOG_ROTATE_BYTES)) {
         .skipped => {},
-        .rotated => res.rotated = true,
-        .failed => res.ok = false,
+        .rotated => res.attempted = true,
+        .failed => {
+            res.ok = false;
+            res.attempted = true;
+        },
     }
     if (log_file) |lf| {
         if (lf.len > 0 and lf.len <= 4090) {
@@ -354,6 +363,12 @@ fn rotateLogsIfNeeded(log_file: ?[]const u8) RotateResult {
             var b_buf: [4098]u8 = @splat(0);
             @memcpy(p_buf[0..lf.len], lf);
             const path: [:0]const u8 = p_buf[0..lf.len :0];
+            if (log_file_tracked_fd) |tfd| {
+                if (!sys.fdMatchesPath(tfd, path)) {
+                    res.missing = true;
+                    return res;
+                }
+            }
             if (error_log_fd) |efd| {
                 if (sys.fdMatchesPath(efd, path)) return res;
             }
@@ -363,8 +378,11 @@ fn rotateLogsIfNeeded(log_file: ?[]const u8) RotateResult {
             const backup: [:0]const u8 = b_buf[0 .. lf.len + 2 :0];
             switch (sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES)) {
                 .skipped => {},
-                .rotated => res.rotated = true,
-                .failed => res.ok = false,
+                .rotated => res.attempted = true,
+                .failed => {
+                    res.ok = false;
+                    res.attempted = true;
+                },
             }
         }
     }
@@ -410,6 +428,11 @@ fn logError(comptime fmt: []const u8, args: anytype) void {
             },
             .err => break,
         }
+    }
+    if (off < line.len) {
+        std.debug.print("[ERROR] {s}", .{line});
+        error_log_write_failed = true;
+        sys.stop_requested.store(true, .release);
     }
 }
 
@@ -634,12 +657,24 @@ fn broadcastBadCrcRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, spoof_missio
     }
 }
 
-fn sendFtIssueManeuver(fd: sys.fd_t, dest: sys.SockAddrV4, mode: u32, param_deg: f32) void {
+fn cooldownElapsed(now_ms: u64, last_ms: u64, cooldown_ms: u64) bool {
+    return last_ms == 0 or (now_ms -| last_ms) >= cooldown_ms;
+}
+
+fn sendStaggeredXtRestart(dir_udp: sys.fd_t, xt_addrs: [3]sys.SockAddrV4, xt_node_notes: *[3]hud_mod.NodeNote, t: u64) void {
+    for (xt_addrs, 0..) |addr, x_idx| {
+        const delay_ms: u64 = 500 + x_idx * 700;
+        sendJson(dir_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
+        xt_node_notes[x_idx].set("recovery", t, 4500);
+    }
+}
+
+fn sendFtIssueManeuver(fd: sys.fd_t, dest: sys.SockAddrV4, mode: u32, param_deg: f32, min_mission_seq: u64) void {
     sendJson(
         fd,
         dest,
-        "{{\"type\":\"issue_maneuver\",\"mode\":{d},\"target_alt_ft\":0.0,\"target_ias_kt\":0.0,\"param_deg\":{d}}}",
-        .{ mode, param_deg },
+        "{{\"type\":\"issue_maneuver\",\"mode\":{d},\"target_alt_ft\":0.0,\"target_ias_kt\":0.0,\"param_deg\":{d},\"min_mission_seq\":{d}}}",
+        .{ mode, param_deg, min_mission_seq },
     );
 }
 
@@ -695,6 +730,7 @@ const SuperSlot = struct {
     kill_term_ticks: u32 = 0,
     kill_hard_ticks: u32 = 0,
     last_kill_sig_ms: u64 = 0,
+    kill_escalated_logged: bool = false,
     unreapable_logged: bool = false,
     lock_wait_since_ms: u64 = 0,
     last_lock_warn_ms: u64 = 0,
@@ -1094,27 +1130,37 @@ pub fn main(init: std.process.Init) !void {
     const xt_bin = try std.fs.path.join(arena, &.{ cluster_dir, "xt-node" });
     const ft_bin = try std.fs.path.join(arena, &.{ cluster_dir, "ft-node" });
 
-    // Director UDP sockets:
-    // - dir_udp (49300): receives mirrored Xt messages + sim_state from flight-bridge (or direct Xt in --no-xplane).
-    // - ft_udp (49200): receives Ft Ground Control messages directly from Ft super-nodes.
-    const dir_udp = try sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = DIRECTOR_UDP_PORT });
-    defer sys.closeFd(dir_udp);
-    const ft_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_FT_PORT });
-    defer sys.closeFd(ft_udp);
-    const bridge_ctrl_addr = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_CTRL_PORT };
-
-    error_log_fd = openErrorLog();
+    error_log_write_failed = false;
+    error_log_fd = try openErrorLog();
     defer if (error_log_fd) |efd| {
         sys.closeFd(efd);
         error_log_fd = null;
     };
     ensureLogFileAppend(cfg.log_file);
 
+    // Director UDP sockets:
+    // - dir_udp (49300): receives mirrored Xt messages + sim_state from flight-bridge (or direct Xt in --no-xplane).
+    // - ft_udp (49200): receives Ft Ground Control messages directly from Ft super-nodes.
+    const dir_udp = sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = DIRECTOR_UDP_PORT }) catch |err| {
+        logError("DEMO_FATAL bind director UDP port {d} failed: {any}", .{ DIRECTOR_UDP_PORT, err });
+        return err;
+    };
+    defer sys.closeFd(dir_udp);
+    const ft_udp = sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_FT_PORT }) catch |err| {
+        logError("DEMO_FATAL bind ft UDP port {d} failed: {any}", .{ BRIDGE_FT_PORT, err });
+        return err;
+    };
+    defer sys.closeFd(ft_udp);
+    const bridge_ctrl_addr = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = BRIDGE_CTRL_PORT };
+
     // Remove stale SQLite/IPC temp dirs from earlier runs before spawning nodes,
     // and clean up our own temp dirs after stopping all children on exit.
     cleanupDemoTmpDirs(io);
 
-    var lifeline = try sys.LifelinePipe.open();
+    var lifeline = sys.LifelinePipe.open() catch |err| {
+        logError("DEMO_FATAL lifeline pipe open failed: {any}", .{err});
+        return err;
+    };
     defer lifeline.close();
 
     var super_slots: [6]SuperSlot = undefined;
@@ -1346,14 +1392,17 @@ pub fn main(init: std.process.Init) !void {
     var next_rotate_check_ms: u64 = start_ms;
     var blackout_alerted = false;
     var blackout_since_ms: u64 = 0;
+    var xt_boot_blackout_alerted = false;
     var last_xt_recovery_ms: u64 = 0;
     var ft_blackout_alerted = false;
     var ft_blackout_since_ms: u64 = 0;
     var last_ft_recovery_ms: u64 = 0;
+    var ft_recovery_attempts: u32 = 0;
     var rref_stale_alerted = false;
     var rref_stale_since_ms: u64 = 0;
     var last_rref_stale_log_ms: u64 = 0;
     var last_low_alt_alert_ms: u64 = 0;
+    var fatal_exit_err: ?anyerror = null;
 
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [3]posix.pollfd = undefined;
@@ -1379,15 +1428,21 @@ pub fn main(init: std.process.Init) !void {
         last_loop_ms = t;
         if (t >= next_rotate_check_ms) {
             const rot = rotateLogsIfNeeded(cfg.log_file);
+            if (rot.missing) {
+                std.debug.print("[demo] error.txt or log file was moved/deleted — exiting\n", .{});
+                fatal_exit_err = error.LogFileMissing;
+                break;
+            }
             if (rot.ok) {
                 next_rotate_check_ms = t +| 5000;
             } else {
+                logError("LOG_ROTATE_FAIL log rotation failed; retrying in 60s", .{});
                 std.debug.print("[demo] warning: log rotation failed; retrying in 60s\n", .{});
                 next_rotate_check_ms = t +| 60_000;
             }
-            // Refresh last_loop_ms after an actual rotation so copy/clone time is never
-            // misreported as a HOST_STALL on the next iteration.
-            if (rot.rotated) {
+            // Refresh last_loop_ms whenever rotation actually attempted copy/clone work so
+            // I/O time (even on a failed copy) is never misreported as a HOST_STALL.
+            if (rot.attempted) {
                 last_loop_ms = sys.nowMs();
             }
         }
@@ -1485,6 +1540,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                     if (m.term > ft_term) ft_term = m.term;
                     last_ft_activity_ms = t;
+                    ft_recovery_attempts = 0;
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
                     const leader_changed = !ft_leader.eql(from);
@@ -1530,6 +1586,7 @@ pub fn main(init: std.process.Init) !void {
                 if (m.mission_seq == 0) continue;
                 if (ft_leader.eql(from)) {
                     last_ft_activity_ms = t;
+                    ft_recovery_attempts = 0;
                     if (ft_blackout_alerted) {
                         logError("FT_RECOVERED leader ft-{s} resumed after {d}ms (seq={d} m={d})", .{
                             from,
@@ -1590,6 +1647,7 @@ pub fn main(init: std.process.Init) !void {
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
                 if (ft_leader.eql(from)) {
                     last_ft_activity_ms = t;
+                    ft_recovery_attempts = 0;
                     if (ft_blackout_alerted) {
                         logError("FT_RECOVERED leader ft-{s} resumed after {d}ms (seq={d} m={d})", .{
                             from,
@@ -1612,6 +1670,10 @@ pub fn main(init: std.process.Init) !void {
                     logError("CHILD_WATCHDOG_KILL ft-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "child_unexpected_exit")) {
                     logError("CHILD_EXIT ft-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_spawn_failed")) {
+                    logError("CHILD_SPAWN_FAIL ft-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_lock_busy")) {
+                    logError("CHILD_LOCK_BUSY ft-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "child_kill_timeout")) {
                     logError("CHILD_KILL_TIMEOUT ft-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "pgroup_drain_timeout")) {
@@ -1693,7 +1755,9 @@ pub fn main(init: std.process.Init) !void {
                 bridge_rx_this_tick = true;
                 bridge_silent_ticks = 0;
                 bridge_seen_sim_state = true;
+                const sim_state_was_stale = !cfg.no_xplane and last_sim_state_ms > 0 and (t -| last_sim_state_ms) >= 5_000;
                 last_sim_state_ms = t;
+                const recovered_telemetry = rref_stale_alerted or sim_state_was_stale;
                 if (rref_stale_alerted) {
                     logError("XPLANE_RREF_RECOVERED telemetry resumed after {d}ms", .{t -| rref_stale_since_ms});
                     rref_stale_alerted = false;
@@ -1714,6 +1778,11 @@ pub fn main(init: std.process.Init) !void {
                     last_control_ms = null;
                     stale_logged = false;
                     blackout_alerted = false;
+                } else if (recovered_telemetry) {
+                    // Give Xt a fresh 2.5s grace window after an X-Plane or bridge telemetry outage.
+                    last_control_ms = null;
+                    unpaused_since_ms = t;
+                    stale_logged = false;
                 }
                 continue;
             }
@@ -1737,6 +1806,11 @@ pub fn main(init: std.process.Init) !void {
                 if (rref_stale_alerted) {
                     logError("XPLANE_RREF_RECOVERED telemetry resumed after {d}ms", .{t -| rref_stale_since_ms});
                     rref_stale_alerted = false;
+                    if (!sim.paused) {
+                        last_control_ms = null;
+                        unpaused_since_ms = t;
+                        stale_logged = false;
+                    }
                 }
                 continue;
             }
@@ -1754,7 +1828,7 @@ pub fn main(init: std.process.Init) !void {
                 logCallout("[BRIDGE] >>> AIRCRAFT_CRASH_RESET — repositioned to SF Bay (9,000 ft / 350 kt) <<<", .{});
                 if (!ft_leader.isEmpty()) {
                     if (nodeIndex(ft_leader.slice())) |ft_idx| {
-                        sendFtIssueManeuver(ft_udp, cfg.ft_addrs[ft_idx], MODE_ORBIT, 15.0);
+                        sendFtIssueManeuver(ft_udp, cfg.ft_addrs[ft_idx], MODE_ORBIT, 15.0, last_ft_mission_seq + 1);
                     }
                 }
                 continue;
@@ -2018,6 +2092,10 @@ pub fn main(init: std.process.Init) !void {
                     logError("CHILD_WATCHDOG_KILL xt-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "child_unexpected_exit")) {
                     logError("CHILD_EXIT xt-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_spawn_failed")) {
+                    logError("CHILD_SPAWN_FAIL xt-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_lock_busy")) {
+                    logError("CHILD_LOCK_BUSY xt-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "child_kill_timeout")) {
                     logError("CHILD_KILL_TIMEOUT xt-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "pgroup_drain_timeout")) {
@@ -2158,6 +2236,7 @@ pub fn main(init: std.process.Init) !void {
                     slot.kill_term_ticks = 0;
                     slot.kill_hard_ticks = 0;
                     slot.last_kill_sig_ms = 0;
+                    slot.kill_escalated_logged = false;
                     slot.unreapable_logged = false;
                     spawned.items[slot.spawned_idx] = 0;
                     slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.healthy_ticks);
@@ -2177,6 +2256,12 @@ pub fn main(init: std.process.Init) !void {
                     }
                 } else if (slot.killing) {
                     if (slot.kill_term_ticks >= SUPER_KILL_ESCALATE_TICKS) {
+                        if (!slot.kill_escalated_logged) {
+                            slot.kill_escalated_logged = true;
+                            logError("SUPER_KILL_ESCALATED {s}-{s} pid={d} ignored SIGTERM >3.5s — escalating to SIGKILL", .{
+                                slot.kind, slot.id, spid,
+                            });
+                        }
                         if (slot.last_kill_sig_ms == 0 or (t -| slot.last_kill_sig_ms) >= CHILD_KILL_RETRY_MS) {
                             slot.last_kill_sig_ms = t;
                             sys.killPid(spid, .KILL);
@@ -2200,6 +2285,7 @@ pub fn main(init: std.process.Init) !void {
                     slot.kill_term_ticks = 0;
                     slot.kill_hard_ticks = 0;
                     slot.last_kill_sig_ms = 0;
+                    slot.kill_escalated_logged = false;
                     slot.unreapable_logged = false;
                     slot.silent_ticks = 0;
                 }
@@ -2237,6 +2323,7 @@ pub fn main(init: std.process.Init) !void {
                     slot.kill_term_ticks = 0;
                     slot.kill_hard_ticks = 0;
                     slot.last_kill_sig_ms = 0;
+                    slot.kill_escalated_logged = false;
                     slot.unreapable_logged = false;
                     slot.lock_wait_since_ms = 0;
                     slot.last_lock_warn_ms = 0;
@@ -2279,6 +2366,31 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        // 4c. Boot-time Xt watchdog while paused: if Xt never elects a leader at startup,
+        // recover automatically instead of staying paused forever.
+        if (!xt_leader.isEmpty() and xt_boot_blackout_alerted) {
+            logError("XT_BOOT_RECOVERED leader xt-{s} elected after {d}ms", .{ xt_leader.slice(), t -| start_ms });
+            xt_boot_blackout_alerted = false;
+        }
+        if (sim.paused and !ever_unpaused and xt_leader.isEmpty()) {
+            const boot_age_ms = t -| start_ms;
+            if (boot_age_ms >= 15_000 and !xt_boot_blackout_alerted) {
+                xt_boot_blackout_alerted = true;
+                logError("XT_BOOT_BLACKOUT no Xt leader after {d}ms at startup", .{boot_age_ms});
+            }
+            if (boot_age_ms >= 25_000 and cooldownElapsed(t, last_xt_recovery_ms, 25_000)) {
+                last_xt_recovery_ms = t;
+                logError("XT_RECOVERY_RESTART startup Xt election timeout ({d}ms) — staggered Xt restart", .{boot_age_ms});
+                logCallout("[demo] >>> XT_RECOVERY_RESTART (startup timeout {d}ms) — staggered Xt restart <<<", .{boot_age_ms});
+                xt_leader.clear();
+                xt_followers.clear();
+                xt_follower_mask = .{ false, false, false };
+                sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, t);
+                hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
+                hud_dirty = true;
+            }
+        }
+
         // 5. Log stale control notice when flight-bridge fail-safe takes over during election.
         const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
@@ -2293,9 +2405,11 @@ pub fn main(init: std.process.Init) !void {
         }
         if (!sim.paused) {
             if (unpaused_since_ms == null) unpaused_since_ms = t;
+            const sim_state_fresh = cfg.no_xplane or (last_sim_state_ms > 0 and (t -| last_sim_state_ms) < 5_000);
+            const telemetry_live = sim_state_fresh and !rref_stale_alerted;
             const control_ref_ms = last_control_ms orelse unpaused_since_ms.?;
             const gap_ms = t -| control_ref_ms;
-            if (gap_ms >= 2500 and !blackout_alerted) {
+            if (telemetry_live and gap_ms >= 2500 and !blackout_alerted) {
                 blackout_alerted = true;
                 blackout_since_ms = control_ref_ms;
                 logError("XT_BLACKOUT no fresh control for {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1})", .{
@@ -2307,8 +2421,7 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
             const unpaused_long_enough = (t -| unpaused_since_ms.?) >= 10_000;
-            const sim_state_fresh = cfg.no_xplane or (last_sim_state_ms > 0 and (t -| last_sim_state_ms) < 5_000);
-            if (blackout_alerted and unpaused_long_enough and sim_state_fresh and (t -| blackout_since_ms) >= 10_000 and (t -| last_xt_recovery_ms) >= 15_000) {
+            if (blackout_alerted and unpaused_long_enough and telemetry_live and (t -| blackout_since_ms) >= 10_000 and cooldownElapsed(t, last_xt_recovery_ms, 15_000)) {
                 last_xt_recovery_ms = t;
                 const total_ms = t -| blackout_since_ms;
                 logError("XT_RECOVERY_RESTART prolonged blackout ({d}ms, alt={d:.0}ft) — staggered Xt restart", .{
@@ -2319,15 +2432,11 @@ pub fn main(init: std.process.Init) !void {
                 xt_leader.clear();
                 xt_followers.clear();
                 xt_follower_mask = .{ false, false, false };
-                for (cfg.xt_addrs, 0..) |addr, x_idx| {
-                    const delay_ms: u64 = 500 + x_idx * 700;
-                    sendJson(dir_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
-                    xt_node_notes[x_idx].set("recovery", t, 4500);
-                }
+                sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, t);
                 hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
                 hud_dirty = true;
             }
-            if (ever_unpaused and controls_applied > 0 and sim.ias_kt > 50.0 and sim.alt_ft > 0.0 and sim.alt_ft < 2500.0 and (last_low_alt_alert_ms == 0 or (t -| last_low_alt_alert_ms) >= 30_000)) {
+            if (telemetry_live and ever_unpaused and controls_applied > 0 and sim.ias_kt > 50.0 and sim.alt_ft > 0.0 and sim.alt_ft < 2500.0 and cooldownElapsed(t, last_low_alt_alert_ms, 30_000)) {
                 last_low_alt_alert_ms = t;
                 logError("LOW_ALT alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1}", .{
                     sim.alt_ft,
@@ -2351,21 +2460,37 @@ pub fn main(init: std.process.Init) !void {
                         ft_missions,
                     });
                 }
-                if ((t -| ft_blackout_since_ms) >= 25_000 and (t -| last_ft_recovery_ms) >= 45_000) {
+                if ((t -| ft_blackout_since_ms) >= 25_000 and cooldownElapsed(t, last_ft_recovery_ms, 45_000)) {
                     last_ft_recovery_ms = t;
+                    ft_recovery_attempts +|= 1;
                     const ft_total_ms = t -| ft_blackout_since_ms;
-                    logError("FT_RECOVERY_RESTART prolonged Ft blackout ({d}ms) — staggered Ft restart", .{ft_total_ms});
-                    logCallout("[demo] >>> FT_RECOVERY_RESTART ({d}ms blackout) — staggered Ft restart <<<", .{ft_total_ms});
                     ft_leader.clear();
                     ft_followers.clear();
                     ft_follower_count = 0;
                     ft_follower_mask = .{ false, false, false };
-                    for (cfg.ft_addrs, 0..) |addr, f_idx| {
-                        const delay_ms: u64 = 500 + f_idx * 1200;
-                        sendJson(ft_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
-                        ft_node_notes[f_idx].set("recovery", t, 6000);
+                    if (ft_recovery_attempts >= 3) {
+                        ft_term = 0;
+                        ft_seq = 0;
+                        ft_maneuver_inflight_ms = null;
+                        pending_show_advance = false;
+                        logError("FT_RECOVERY_WIPE prolonged Ft blackout ({d}ms, attempt={d}) — staggered 3-node SQLite wipe", .{ ft_total_ms, ft_recovery_attempts });
+                        logCallout("[demo] >>> FT_RECOVERY_WIPE ({d}ms blackout, attempt={d}) — wiping all 3 Ft SQLite DBs <<<", .{ ft_total_ms, ft_recovery_attempts });
+                        for (cfg.ft_addrs, 0..) |addr, f_idx| {
+                            const delay_ms: u64 = 500 + f_idx * 1200;
+                            sendJson(ft_udp, addr, "{{\"type\":\"wipe_sqlite\",\"restart_ms\":{d}}}", .{delay_ms});
+                            ft_node_notes[f_idx].set("wipe-recovery", t, 8000);
+                        }
+                        hud_toast.show(.warn, "RECOVERY: Wiping Ft SQLite Cluster", "", t, 6000);
+                    } else {
+                        logError("FT_RECOVERY_RESTART prolonged Ft blackout ({d}ms, attempt={d}) — staggered Ft restart", .{ ft_total_ms, ft_recovery_attempts });
+                        logCallout("[demo] >>> FT_RECOVERY_RESTART ({d}ms blackout, attempt={d}) — staggered Ft restart <<<", .{ ft_total_ms, ft_recovery_attempts });
+                        for (cfg.ft_addrs, 0..) |addr, f_idx| {
+                            const delay_ms: u64 = 500 + f_idx * 1200;
+                            sendJson(ft_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
+                            ft_node_notes[f_idx].set("recovery", t, 6000);
+                        }
+                        hud_toast.show(.warn, "RECOVERY: Staggered Ft Restart", "", t, 5000);
                     }
-                    hud_toast.show(.warn, "RECOVERY: Staggered Ft Restart", "", t, 5000);
                     hud_dirty = true;
                 }
             }
@@ -2486,6 +2611,7 @@ pub fn main(init: std.process.Init) !void {
                                 cfg.ft_addrs[ft_idx],
                                 next_mode,
                                 dir,
+                                last_ft_mission_seq + 1,
                             );
                         }
                     }
@@ -2869,6 +2995,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     logLine("[demo] Shutting down super-nodes and flight-bridge (controls applied: {d})...", .{controls_applied});
+    if (error_log_write_failed and fatal_exit_err == null) {
+        fatal_exit_err = error.ErrorLogWriteFailed;
+    }
+    if (fatal_exit_err) |err| return err;
 }
 
 test "nextBackoffMs requires 10s of active healthy ticks before resetting streak" {
@@ -3008,4 +3138,43 @@ test "Raft term filtering rejects deposed Ft and Xt leaders even with stale foll
     try std.testing.expect(!isStaleXtLeader(true, "2", 3, 2, true, "3", 4, 0));
     // New non-retired Xt run resets term comparison.
     try std.testing.expect(!isStaleXtLeader(false, "2", 9, 2, true, "1", 1, 0));
+}
+
+test "cooldownElapsed allows immediate firing on freshly booted hosts when last_ms is zero" {
+    try std.testing.expect(cooldownElapsed(1_000, 0, 45_000));
+    try std.testing.expect(!cooldownElapsed(10_000, 5_000, 15_000));
+    try std.testing.expect(cooldownElapsed(20_000, 5_000, 15_000));
+}
+
+test "rotateLogsIfNeeded flags missing when tracked log file is unlinked" {
+    const pid = std.c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_missing_log_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path_z: [:0]const u8 = p_buf[0..p_s.len :0];
+    defer _ = std.c.unlink(path_z.ptr);
+
+    const fd = try posix.openat(posix.AT.FDCWD, path_z, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer sys.closeFd(fd);
+
+    const prev_err_fd = error_log_fd;
+    const prev_log_fd = log_file_tracked_fd;
+    defer {
+        error_log_fd = prev_err_fd;
+        log_file_tracked_fd = prev_log_fd;
+    }
+    error_log_fd = null;
+    log_file_tracked_fd = fd;
+
+    const ok_res = rotateLogsIfNeeded(p_s);
+    try std.testing.expect(!ok_res.missing);
+
+    _ = std.c.unlink(path_z.ptr);
+    const gone_res = rotateLogsIfNeeded(p_s);
+    try std.testing.expect(gone_res.missing);
 }

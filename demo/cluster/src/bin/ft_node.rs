@@ -233,10 +233,12 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
             target_alt_ft,
             target_ias_kt,
             param_deg,
+            min_mission_seq,
         } => {
+            let min_seq = min_mission_seq.min(i64::MAX as u64) as i64;
             db.execute(
                 "UPDATE mission_state
-                 SET mission_seq = mission_seq + 1,
+                 SET mission_seq = MAX(mission_seq + 1, ?5),
                      mode = ?1,
                      target_alt_ft = ?2,
                      target_ias_kt = ?3,
@@ -246,7 +248,8 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
                     mode as i64,
                     target_alt_ft as f64,
                     target_ias_kt as f64,
-                    param_deg as f64
+                    param_deg as f64,
+                    min_seq
                 ],
             )?;
             let mission_seq: i64 = db.query_row(
@@ -869,13 +872,27 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         supervisor_options(),
     ) {
         Ok(pair) => pair,
-        Err(err) => return (Err(err), EmergencyCleanup::default()),
+        Err(err) => {
+            super_link.send_out_priority(&FtToSim::Fault {
+                from: id.clone(),
+                kind: "ft_supervisor_fatal".into(),
+                detail: format!("Supervisor::new failed: {err}"),
+            });
+            if let Some(tasks) = super_tasks.take() {
+                super_link
+                    .shutdown_graceful(tasks, node_runtime::PARENT_LINK_DRAIN_TIMEOUT)
+                    .await;
+            }
+            return (Err(err), EmergencyCleanup::default());
+        }
     };
 
+    let fatal_fault_sent: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let diag_id = id.clone();
     let diag_link = super_link.clone();
     let diag_sup = supervisor.clone();
     let diag_notify = health_notify.clone();
+    let diag_fatal_sent = fatal_fault_sent.clone();
     let err_lid = supervisor.on_error(move |err| {
         eprintln!("[ft-{diag_id}/supervisor] {err}");
         let is_fatal = diag_sup.is_stopped()
@@ -898,6 +915,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             detail,
         };
         if is_fatal {
+            diag_fatal_sent.set(true);
             diag_link.send_out_priority(&msg);
         } else {
             diag_link.send_out(&msg);
@@ -1086,6 +1104,17 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         if !health_done {
             health_task.abort();
         }
+        if !crash_loop.get()
+            && !fatal_fault_sent.get()
+            && let Some(ref err) = open_driver_err
+        {
+            fatal_fault_sent.set(true);
+            super_link.send_out_priority(&FtToSim::Fault {
+                from: id.clone(),
+                kind: "ft_supervisor_fatal".into(),
+                detail: err.to_string(),
+            });
+        }
         let log_prefix = format!("ft-{id}");
         let (_close_outcome, _) = finish_parent_shutdown(
             &log_prefix,
@@ -1094,6 +1123,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             &mut driver_task,
             &super_link,
             super_tasks.take(),
+            |detail| {
+                super_link.send_out_priority(&FtToSim::Fault {
+                    from: id.clone(),
+                    kind: "ft_supervisor_fatal".into(),
+                    detail: detail.to_owned(),
+                });
+            },
         )
         .await;
         supervisor.off(open_lid);
@@ -1284,6 +1320,23 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     if !health_done {
         health_task.abort();
     }
+    if !crash_loop.get() && !fatal_fault_sent.get() {
+        let fatal_detail = if let Some(ref err) = driver_join_err {
+            Some(format!("driver_task failed: {err}"))
+        } else if driver_done {
+            Some("supervisor driver exited unexpectedly".to_owned())
+        } else {
+            task_exited_err.as_ref().map(|err| err.to_string())
+        };
+        if let Some(detail) = fatal_detail {
+            fatal_fault_sent.set(true);
+            super_link.send_out_priority(&FtToSim::Fault {
+                from: id.clone(),
+                kind: "ft_supervisor_fatal".into(),
+                detail,
+            });
+        }
+    }
     let log_prefix = format!("ft-{id}");
     let (close_outcome, shutdown_driver_err) = finish_parent_shutdown(
         &log_prefix,
@@ -1292,6 +1345,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         &mut driver_task,
         &super_link,
         super_tasks.take(),
+        |detail| {
+            super_link.send_out_priority(&FtToSim::Fault {
+                from: id.clone(),
+                kind: "ft_supervisor_fatal".into(),
+                detail: detail.to_owned(),
+            });
+        },
     )
     .await;
     supervisor.off(open_lid);
@@ -1384,5 +1444,50 @@ mod tests {
         let guard2 = node_runtime::acquire_exclusive_lock(&lock_path)
             .expect("lock should succeed after drop");
         drop(guard2);
+    }
+
+    #[test]
+    fn issue_maneuver_respects_min_mission_seq_floor_after_wipe() {
+        let db = Connection::open_in_memory().expect("in-memory sqlite");
+        apply_sql(&db, None).expect("init schema");
+
+        // Normal maneuver with default min_mission_seq=0 increments 0 -> 1.
+        let cmd1 = br#"{"type":"issue_maneuver","mode":1,"target_alt_ft":0.0,"target_ias_kt":0.0,"param_deg":1.0}"#;
+        let out1 = apply_sql(&db, Some(cmd1)).expect("apply cmd1");
+        let Value::String(s1) = out1 else {
+            panic!("expected json string");
+        };
+        let DbResult::Maneuver { mission_seq: seq1, .. } =
+            serde_json::from_str(s1.as_str().unwrap()).unwrap()
+        else {
+            panic!("expected Maneuver");
+        };
+        assert_eq!(seq1, 1);
+
+        // Simulated recovery after 3-node SQLite wipe: min_mission_seq jumps directly to 43.
+        let cmd2 = br#"{"type":"issue_maneuver","mode":2,"target_alt_ft":0.0,"target_ias_kt":0.0,"param_deg":-1.0,"min_mission_seq":43}"#;
+        let out2 = apply_sql(&db, Some(cmd2)).expect("apply cmd2");
+        let Value::String(s2) = out2 else {
+            panic!("expected json string");
+        };
+        let DbResult::Maneuver { mission_seq: seq2, .. } =
+            serde_json::from_str(s2.as_str().unwrap()).unwrap()
+        else {
+            panic!("expected Maneuver");
+        };
+        assert_eq!(seq2, 43);
+
+        // Subsequent maneuver with a lower floor still increments strictly monotonically (43 -> 44).
+        let cmd3 = br#"{"type":"issue_maneuver","mode":3,"target_alt_ft":0.0,"target_ias_kt":0.0,"param_deg":1.0,"min_mission_seq":10}"#;
+        let out3 = apply_sql(&db, Some(cmd3)).expect("apply cmd3");
+        let Value::String(s3) = out3 else {
+            panic!("expected json string");
+        };
+        let DbResult::Maneuver { mission_seq: seq3, .. } =
+            serde_json::from_str(s3.as_str().unwrap()).unwrap()
+        else {
+            panic!("expected Maneuver");
+        };
+        assert_eq!(seq3, 44);
     }
 }

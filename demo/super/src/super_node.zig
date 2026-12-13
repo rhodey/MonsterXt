@@ -433,13 +433,44 @@ const SuperNode = struct {
             self.cfg.out_addr;
     }
 
+    fn writeJsonEscapedBounded(w: *std.Io.Writer, s: []const u8, reserve_tail: usize) void {
+        const max_end = w.buffer.len -| reserve_tail;
+        for (s) |ch| {
+            const needed: usize = switch (ch) {
+                '"', '\\', '\n', '\r', '\t' => 2,
+                else => if (ch < 0x20) 6 else 1,
+            };
+            if (w.end + needed > max_end) break;
+            switch (ch) {
+                '"' => w.writeAll("\\\"") catch break,
+                '\\' => w.writeAll("\\\\") catch break,
+                '\n' => w.writeAll("\\n") catch break,
+                '\r' => w.writeAll("\\r") catch break,
+                '\t' => w.writeAll("\\t") catch break,
+                else => if (ch < 0x20) {
+                    w.print("\\u{x:0>4}", .{ch}) catch break;
+                } else {
+                    w.writeByte(ch) catch break;
+                },
+            }
+        }
+    }
+
+    fn formatFaultJson(buf: []u8, from: []const u8, kind: []const u8, detail: []const u8) ?[]const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeAll("{\"type\":\"fault\",\"from\":\"") catch return null;
+        writeJsonEscapedBounded(&w, from, 32);
+        w.writeAll("\",\"kind\":\"") catch return null;
+        writeJsonEscapedBounded(&w, kind, 16);
+        w.writeAll("\",\"detail\":\"") catch return null;
+        writeJsonEscapedBounded(&w, detail, 2);
+        w.writeAll("\"}") catch return null;
+        return w.buffered();
+    }
+
     fn sendFault(self: *SuperNode, kind: []const u8, detail: []const u8) void {
-        var buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(
-            &buf,
-            "{{\"type\":\"fault\",\"from\":\"{s}\",\"kind\":\"{s}\",\"detail\":\"{s}\"}}",
-            .{ self.cfg.id, kind, detail },
-        ) catch return;
+        var buf: [512]u8 = undefined;
+        const msg = formatFaultJson(&buf, self.cfg.id, kind, detail) orelse return;
         sys.udpSendTo(self.bridge_udp_fd, msg, self.faultDest());
     }
 
@@ -458,10 +489,38 @@ const SuperNode = struct {
         self.sendFault("child_unexpected_exit", detail);
     }
 
+    fn resetPeerLinksAndFaultTimers(self: *SuperNode) void {
+        self.cut_all_until_ms = 0;
+        self.drop_pct = 0;
+        self.drop_until_ms = 0;
+        self.corrupt_out_crc_until_ms = 0;
+        self.rogue_out_until_ms = 0;
+
+        for (self.peers.items) |*p| {
+            p.cut_until_ms = 0;
+            switch (p.kind) {
+                .tcp => {
+                    p.close(self.alloc);
+                    p.next_retry_ms = 0;
+                },
+                .uart => {
+                    p.buf.clear();
+                    p.buf.maybeShrink(self.alloc);
+                },
+            }
+        }
+        for (self.inbounds.items) |*inb| {
+            sys.closeFd(inb.fd);
+            inb.buf.deinit(self.alloc);
+        }
+        self.inbounds.clearRetainingCapacity();
+    }
+
     /// Sudden power-pull simulation (SIGKILL child process group immediately, non-blocking reap).
     fn beginKillChild(self: *SuperNode, restart_ms: ?u64, now: u64) void {
         self.dropChildSocket();
         self.clearPeripheralQueues();
+        self.resetPeerLinksAndFaultTimers();
         self.gate_open = false;
         self.gate_open_ticks = 0;
         self.gate_closed_ticks = 0;
@@ -1217,6 +1276,9 @@ const SuperNode = struct {
                 std.debug.print("[super-{s}-{s}] initial spawn failed: {any}\n", .{
                     self.tagPrefix(), self.cfg.id, err,
                 });
+                var detail_buf: [128]u8 = undefined;
+                const detail = std.fmt.bufPrint(&detail_buf, "initial spawn failed: {s}", .{@errorName(err)}) catch "initial spawn failed";
+                self.sendFault("child_spawn_failed", detail);
                 self.next_spawn_ms = start_ms + 1000;
             }
             self.sendDirectorHeartbeat(start_ms);
@@ -1299,9 +1361,13 @@ const SuperNode = struct {
                     if (self.lock_wait_since_ms == 0) self.lock_wait_since_ms = now;
                     if ((now -| self.lock_wait_since_ms) >= 2_500 and (self.last_lock_warn_ms == 0 or (now -| self.last_lock_warn_ms) >= 5_000)) {
                         self.last_lock_warn_ms = now;
+                        const wait_ms = now -| self.lock_wait_since_ms;
                         std.debug.print("[super-{s}-{s}] waiting for predecessor node flock to release ({d}ms)\n", .{
-                            self.tagPrefix(), self.cfg.id, now -| self.lock_wait_since_ms,
+                            self.tagPrefix(), self.cfg.id, wait_ms,
                         });
+                        var detail_buf: [128]u8 = undefined;
+                        const detail = std.fmt.bufPrint(&detail_buf, "waiting {d}ms for predecessor node flock", .{wait_ms}) catch "waiting for predecessor node flock";
+                        self.sendFault("child_lock_busy", detail);
                     }
                     self.next_spawn_ms = now + 100;
                 } else {
@@ -1314,6 +1380,9 @@ const SuperNode = struct {
                             std.debug.print("[super-{s}-{s}] spawn failed: {any}\n", .{
                                 self.tagPrefix(), self.cfg.id, err,
                             });
+                            var detail_buf: [128]u8 = undefined;
+                            const detail = std.fmt.bufPrint(&detail_buf, "spawn failed: {s}", .{@errorName(err)}) catch "spawn failed";
+                            self.sendFault("child_spawn_failed", detail);
                             self.next_spawn_ms = now + self.nextCrashDelayMs(1000);
                         }
                     };
@@ -1546,6 +1615,7 @@ const SuperNode = struct {
                             if (!got) break;
                             if (!self.isLinkBlocked(p.id, after)) {
                                 self.deliverToChild(self.frame_scratch.items);
+                                if (self.child_fd == null) break;
                             }
                         }
                         if (uart_pop_err) {
@@ -1592,6 +1662,7 @@ const SuperNode = struct {
                     inb.last_rx_ms = after;
                 }
                 var dead = (inb_read_st == .eof);
+                var child_dropped = false;
                 while (true) {
                     const got = inb.buf.popLenFrame(self.alloc, &self.frame_scratch) catch {
                         dead = true;
@@ -1607,10 +1678,16 @@ const SuperNode = struct {
                             const cluster_frame = raw[1 + from_len ..];
                             if (!self.isLinkBlocked(from_id, after)) {
                                 self.deliverToChild(cluster_frame);
+                                if (self.child_fd == null) {
+                                    // deliverToChild may have aborted/killed the child and reset `self.inbounds`.
+                                    child_dropped = true;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+                if (child_dropped) break;
                 inb.buf.maybeShrink(self.alloc);
                 if (dead) {
                     sys.closeFd(inb.fd);
@@ -2133,4 +2210,105 @@ test "peripheral queues drop frames while powered off and clear on beginKillChil
     try std.testing.expectEqual(@as(usize, 0), node.latest_imu_len);
     try std.testing.expectEqual(@as(usize, 0), node.rf_cmd_queue.items.len);
     try std.testing.expectEqual(@as(usize, 0), node.ft_cmd_queue.items.len);
+}
+
+test "formatFaultJson escapes quotes, backslashes, control chars and truncates safely" {
+    var buf: [512]u8 = undefined;
+    const msg = SuperNode.formatFaultJson(
+        &buf,
+        "1",
+        "child_spawn_failed",
+        "bad \"quote\" \\ path\nline2\t\x07end",
+    ) orelse return error.ExpectedJson;
+
+    const Parsed = struct {
+        type: []const u8,
+        from: []const u8,
+        kind: []const u8,
+        detail: []const u8,
+    };
+    const parsed = try std.json.parseFromSlice(Parsed, std.testing.allocator, msg, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("fault", parsed.value.type);
+    try std.testing.expectEqualStrings("1", parsed.value.from);
+    try std.testing.expectEqualStrings("child_spawn_failed", parsed.value.kind);
+    try std.testing.expectEqualStrings("bad \"quote\" \\ path\nline2\t\x07end", parsed.value.detail);
+
+    // Long detail exceeding 512 bytes must still produce valid JSON instead of dropping the packet.
+    var long_detail: [700]u8 = undefined;
+    @memset(&long_detail, '"');
+    const long_msg = SuperNode.formatFaultJson(&buf, "2", "supervisor_fatal", &long_detail) orelse return error.ExpectedJson;
+    const long_parsed = try std.json.parseFromSlice(Parsed, std.testing.allocator, long_msg, .{});
+    defer long_parsed.deinit();
+    try std.testing.expectEqualStrings("supervisor_fatal", long_parsed.value.kind);
+    try std.testing.expect(long_parsed.value.detail.len > 0);
+}
+
+test "beginKillChild closes TCP peers, clears inbounds, keeps UART fd, and resets fault timers" {
+    const gpa = std.testing.allocator;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1" },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(9),
+    };
+    defer node.deinit();
+
+    const tcp_sp = try sys.SocketPair.open();
+    defer sys.closeFd(tcp_sp.child);
+    const uart_sp = try sys.SocketPair.open();
+    defer sys.closeFd(uart_sp.child);
+    const inb_sp = try sys.SocketPair.open();
+    defer sys.closeFd(inb_sp.child);
+
+    var tcp_peer = PeerLink{
+        .id = "2",
+        .kind = .{ .tcp = .{ .ip = .{ 127, 0, 0, 1 }, .port = 32402 } },
+        .fd = tcp_sp.parent,
+        .cut_until_ms = 99_999,
+        .next_retry_ms = 55_555,
+    };
+    try tcp_peer.buf.pushLenFrame(gpa, "stale-tcp");
+    try node.peers.append(gpa, tcp_peer);
+
+    var uart_peer = PeerLink{
+        .id = "3",
+        .kind = .{ .uart = .{ .path = "/dev/null", .baud = 921600 } },
+        .fd = uart_sp.parent,
+        .cut_until_ms = 88_888,
+    };
+    try uart_peer.buf.pushLenFrame(gpa, "stale-uart");
+    try node.peers.append(gpa, uart_peer);
+
+    try node.inbounds.append(gpa, .{ .fd = inb_sp.parent, .last_rx_ms = 100 });
+
+    node.cut_all_until_ms = 50_000;
+    node.drop_pct = 50;
+    node.drop_until_ms = 50_000;
+    node.corrupt_out_crc_until_ms = 50_000;
+    node.rogue_out_until_ms = 50_000;
+
+    node.beginKillChild(1000, 1000);
+
+    // TCP peer socket closed & retry/cut cleared.
+    try std.testing.expectEqual(@as(?sys.fd_t, null), node.peers.items[0].fd);
+    try std.testing.expectEqual(@as(u64, 0), node.peers.items[0].cut_until_ms);
+    try std.testing.expectEqual(@as(u64, 0), node.peers.items[0].next_retry_ms);
+    try std.testing.expectEqual(@as(usize, 0), node.peers.items[0].buf.txLen());
+
+    // UART peer fd stays open, but queued bytes and cut timer are cleared.
+    try std.testing.expect(node.peers.items[1].fd != null);
+    try std.testing.expectEqual(@as(u64, 0), node.peers.items[1].cut_until_ms);
+    try std.testing.expectEqual(@as(usize, 0), node.peers.items[1].buf.txLen());
+
+    // Inbound sockets drained & all global fault timers cleared.
+    try std.testing.expectEqual(@as(usize, 0), node.inbounds.items.len);
+    try std.testing.expectEqual(@as(u64, 0), node.cut_all_until_ms);
+    try std.testing.expectEqual(@as(u8, 0), node.drop_pct);
+    try std.testing.expectEqual(@as(u64, 0), node.drop_until_ms);
+    try std.testing.expectEqual(@as(u64, 0), node.corrupt_out_crc_until_ms);
+    try std.testing.expectEqual(@as(u64, 0), node.rogue_out_until_ms);
 }

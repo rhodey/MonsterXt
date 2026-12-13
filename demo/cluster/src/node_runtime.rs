@@ -571,31 +571,37 @@ pub enum CloseOutcome<E> {
     TimedOut,
 }
 
-pub async fn finish_parent_shutdown<CloseFut, CloseErr>(
+pub async fn finish_parent_shutdown<CloseFut, CloseErr, FErr>(
     log_prefix: &str,
     close_fut: CloseFut,
     driver_done: bool,
     driver_task: &mut JoinHandle<()>,
     super_link: &SuperLink,
     super_tasks: Option<SuperLinkTasks>,
+    mut on_shutdown_error: FErr,
 ) -> (CloseOutcome<CloseErr>, Option<JoinError>)
 where
     CloseFut: Future<Output = std::result::Result<(), CloseErr>>,
     CloseErr: std::fmt::Display,
+    FErr: FnMut(&str),
 {
     super_link.clear_peer_handler();
     super_link.clear_fault_handler();
     let close_outcome = match tokio::time::timeout(PARENT_CLOSE_TIMEOUT, close_fut).await {
         Ok(Ok(())) => CloseOutcome::Ok,
         Ok(Err(err)) => {
-            eprintln!("[{log_prefix}] supervisor.close(false) failed: {err}");
+            let detail = format!("supervisor.close(false) failed: {err}");
+            eprintln!("[{log_prefix}] {detail}");
+            on_shutdown_error(&detail);
             CloseOutcome::Err(err)
         }
         Err(_) => {
-            eprintln!(
-                "[{log_prefix}] supervisor.close(false) timed out after {}ms",
+            let detail = format!(
+                "supervisor.close(false) timed out after {}ms",
                 PARENT_CLOSE_TIMEOUT.as_millis()
             );
+            eprintln!("[{log_prefix}] {detail}");
+            on_shutdown_error(&detail);
             CloseOutcome::TimedOut
         }
     };
@@ -608,13 +614,18 @@ where
             match tokio::time::timeout(PARENT_DRIVER_TIMEOUT, &mut *driver_task).await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
+                    let detail = format!("driver_task failed during shutdown: {err}");
+                    eprintln!("[{log_prefix}] {detail}");
+                    on_shutdown_error(&detail);
                     driver_join_err = Some(err);
                 }
                 Err(_) => {
-                    eprintln!(
-                        "[{log_prefix}] driver_task did not exit within {}ms — aborting",
+                    let detail = format!(
+                        "driver_task did not exit within {}ms during shutdown",
                         PARENT_DRIVER_TIMEOUT.as_millis()
                     );
+                    eprintln!("[{log_prefix}] {detail} — aborting");
+                    on_shutdown_error(&detail);
                     driver_task.abort();
                 }
             }

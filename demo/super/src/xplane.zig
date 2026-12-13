@@ -288,6 +288,10 @@ pub const XPlaneUdp = struct {
             self.sendRref(FUEL_BASE_INDEX + @as(i32, @intCast(i)), slow_hz, dref);
         }
         self.sendRref(ZULU_TIME_INDEX, slow_hz, "sim/time/zulu_time_sec");
+        self.subscribeCrashDatarefs(freq_hz);
+    }
+
+    pub fn subscribeCrashDatarefs(self: XPlaneUdp, freq_hz: i32) void {
         const crash_hz: i32 = if (freq_hz > 0) @min(freq_hz, 4) else 0;
         for (CRASH_DATAREFS, 0..) |dref, i| {
             self.sendRref(CRASH_BASE_INDEX + @as(i32, @intCast(i)), crash_hz, dref);
