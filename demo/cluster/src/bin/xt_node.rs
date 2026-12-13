@@ -481,6 +481,7 @@ struct AttemptHandles {
     active_ipc: Rc<RefCell<Option<IpcNamespace>>>,
     active_gate: Rc<RefCell<Option<Gate>>>,
     active_listeners: Rc<RefCell<Vec<monsterxt::gate::ListenerId>>>,
+    pending_append_meta: Rc<RefCell<BTreeMap<(String, i64), (Instant, u32)>>>,
     last_stop_at: Rc<Cell<Option<Instant>>>,
 }
 
@@ -495,6 +496,7 @@ async fn setup_attempt(
         active_ipc,
         active_gate,
         active_listeners,
+        pending_append_meta,
         last_stop_at,
     } = handles;
     let setup_t0 = Instant::now();
@@ -738,6 +740,7 @@ async fn setup_attempt(
     let stop_mark = last_stop_at.clone();
     let stop_gate = active_gate.clone();
     let stop_listeners = active_listeners.clone();
+    let stop_meta = pending_append_meta.clone();
     let stop_dir = namespace.directory.to_string_lossy().into_owned();
     let stop_prefix = namespace.prefix.clone();
     let cleanup_ipc = active_ipc.clone();
@@ -761,6 +764,7 @@ async fn setup_attempt(
         .stop(move || {
             stop_mark.set(Some(Instant::now()));
             stopping.set(true);
+            stop_meta.borrow_mut().clear();
             if let Some(g) = stop_gate.borrow_mut().take() {
                 for lid in stop_listeners.borrow_mut().drain(..) {
                     let _ = g.off(lid);
@@ -868,6 +872,63 @@ impl EventSink {
     }
 }
 
+fn select_imu_batch(
+    fresh_imu: &mut BTreeMap<
+        String,
+        (
+            Instant,
+            u64,
+            f32,
+            monsterxt_demo_cluster::autopilot::ImuSample,
+        ),
+    >,
+    now: Instant,
+    last_stepped_tick: &mut u64,
+) -> Option<(f32, Vec<monsterxt_demo_cluster::autopilot::ImuSample>)> {
+    fresh_imu.retain(|_, (at, _, _, _)| now.duration_since(*at) <= IMU_FRESHNESS_WINDOW);
+    if fresh_imu.is_empty() {
+        return None;
+    }
+
+    // Use the most recently arrived sample's tick as the active epoch anchor so a bridge
+    // respawn rewind immediately sheds older pre-respawn ticks from slower peers.
+    let anchor_tick = fresh_imu
+        .values()
+        .max_by_key(|(at, tick, _, _)| (*at, *tick))
+        .map(|(_, tick, _, _)| *tick)?;
+    fresh_imu.retain(|_, (_, tick, _, _)| *tick <= anchor_tick.saturating_add(5));
+
+    let mut newest_tick: u64 = 0;
+    let mut dt_s = 0.033f32;
+    for (_, tick, dt, _) in fresh_imu.values() {
+        if *tick >= newest_tick {
+            newest_tick = *tick;
+            dt_s = *dt;
+        }
+    }
+    if newest_tick == 0 {
+        return None;
+    }
+    if newest_tick.saturating_add(5) < *last_stepped_tick {
+        *last_stepped_tick = 0;
+    }
+    if newest_tick <= *last_stepped_tick {
+        return None;
+    }
+
+    let samples: Vec<_> = fresh_imu
+        .values()
+        .filter(|(_, tick, _, _)| tick.saturating_add(1) >= newest_tick)
+        .take(3)
+        .map(|(_, _, _, s)| *s)
+        .collect();
+    if samples.is_empty() {
+        return None;
+    }
+    *last_stepped_tick = newest_tick;
+    Some((dt_s, samples))
+}
+
 fn state_str(s: &State) -> &'static str {
     match s {
         State::Follower => "follower",
@@ -952,7 +1013,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let active_listeners: Rc<RefCell<Vec<monsterxt::gate::ListenerId>>> =
         Rc::new(RefCell::new(Vec::new()));
     // Pending append metadata captured *before* gate.append() so synchronous EventKind::Sync sees it.
-    let pending_append_meta: Rc<RefCell<BTreeMap<i64, (Instant, u32)>>> =
+    let pending_append_meta: Rc<RefCell<BTreeMap<(String, i64), (Instant, u32)>>> =
         Rc::new(RefCell::new(BTreeMap::new()));
     let last_stop_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
@@ -960,6 +1021,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         active_ipc: active_ipc.clone(),
         active_gate: active_gate.clone(),
         active_listeners: active_listeners.clone(),
+        pending_append_meta: pending_append_meta.clone(),
         last_stop_at: last_stop_at.clone(),
     };
     let factory_id = id.clone();
@@ -1101,11 +1163,15 @@ async fn run_parent(args: &[String]) -> Result<()> {
                         .as_ref()
                         .and_then(|g| g.status().run)
                         .unwrap_or_default();
-                    let (latency_us, sample_count) = {
+                    let (latency_us, sample_count) = if run.is_empty() {
+                        (0, 0)
+                    } else {
                         let mut map = meta.borrow_mut();
-                        let entry = map.remove(cmd_seq).or_else(|| map.remove(&(*cmd_seq - 1)));
+                        let entry = map
+                            .remove(&(run.clone(), *cmd_seq))
+                            .or_else(|| map.remove(&(run.clone(), *cmd_seq - 1)));
                         if let Some((started_at, cnt)) = entry {
-                            map.retain(|&k, _| k > *cmd_seq);
+                            map.retain(|(r, k), _| r == &run && *k > *cmd_seq);
                             (started_at.elapsed().as_micros() as u64, cnt)
                         } else {
                             (0, 0)
@@ -1398,6 +1464,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 last_stepped_tick = 0;
                 rf_pending.clear();
                 fresh_imu.clear();
+                loop_tick_meta.borrow_mut().clear();
             }
 
             let Ok(Some((_sample_run, entries))) = gate.samples() else {
@@ -1443,9 +1510,11 @@ async fn run_parent(args: &[String]) -> Result<()> {
                         }
                         let mseq = command_mission_seq(&cmd);
                         if mseq > last_append_seq {
-                            while rf_pending.len() >= 32 {
-                                if let Some(oldest) = rf_pending.keys().next().copied() {
-                                    rf_pending.remove(&oldest);
+                            if !rf_pending.contains_key(&mseq) {
+                                while rf_pending.len() >= 32 {
+                                    if let Some(oldest) = rf_pending.keys().next().copied() {
+                                        rf_pending.remove(&oldest);
+                                    }
                                 }
                             }
                             rf_pending.entry(mseq).or_default().insert(from, cmd);
@@ -1485,56 +1554,36 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 continue;
             }
 
-            fresh_imu.retain(|_, (at, _, _, _)| now.duration_since(*at) <= IMU_FRESHNESS_WINDOW);
-            if fresh_imu.is_empty() {
+            let Some((dt_s, samples)) = select_imu_batch(&mut fresh_imu, now, &mut last_stepped_tick)
+            else {
                 continue;
-            }
-            let mut newest_tick: u64 = 0;
-            let mut dt_s = 0.033f32;
-            for (_, tick, dt, _) in fresh_imu.values() {
-                if *tick >= newest_tick {
-                    newest_tick = *tick;
-                    dt_s = *dt;
-                }
-            }
-            if newest_tick == 0 {
-                continue;
-            }
-            // Reset step cursor only when ALL fresh IMU sources rewound (>5 ticks behind).
-            if newest_tick.saturating_add(5) < last_stepped_tick {
-                last_stepped_tick = 0;
-            }
-            if newest_tick <= last_stepped_tick {
-                continue;
-            }
-            last_stepped_tick = newest_tick;
-
-            let samples: Vec<_> = fresh_imu.values().take(3).map(|(_, _, _, s)| *s).collect();
+            };
             let sample_count = samples.len() as u32;
             let input = encode_sensor_input(dt_s, &samples);
 
             let exp_seq = gate.status().seq + 1;
+            let meta_key = (active_run.clone(), exp_seq);
             let started_at = Instant::now();
             {
                 let mut map = loop_tick_meta.borrow_mut();
                 while map.len() >= 16 {
-                    if let Some(oldest) = map.keys().next().copied() {
+                    if let Some(oldest) = map.keys().next().cloned() {
                         map.remove(&oldest);
                     }
                 }
-                map.insert(exp_seq, (started_at, sample_count));
+                map.insert(meta_key.clone(), (started_at, sample_count));
             }
             match gate.append(Bytes::copy_from_slice(&input)).await {
                 Ok((_run, actual_seq, _)) => {
                     if actual_seq != exp_seq {
                         let mut map = loop_tick_meta.borrow_mut();
-                        if let Some(entry) = map.remove(&exp_seq) {
-                            map.entry(actual_seq).or_insert(entry);
+                        if let Some(entry) = map.remove(&meta_key) {
+                            map.entry((active_run.clone(), actual_seq)).or_insert(entry);
                         }
                     }
                 }
                 Err(_) => {
-                    loop_tick_meta.borrow_mut().remove(&exp_seq);
+                    loop_tick_meta.borrow_mut().remove(&meta_key);
                 }
             }
         }
@@ -1711,4 +1760,56 @@ fn main() -> Result<()> {
 
         LocalSet::new().run_until(run_parent(&args)).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monsterxt_demo_cluster::autopilot::ImuSample;
+
+    #[test]
+    fn select_imu_batch_tolerates_1tick_skew_drops_stale_and_handles_rewind() {
+        let now = Instant::now();
+        let make_sample = |roll: f32| ImuSample {
+            roll_deg: roll,
+            alt_ft: 9000.0,
+            ias_kt: 350.0,
+            ..Default::default()
+        };
+
+        // 1. Tolerates 1-tick TDMA skew across all 3 nodes.
+        let mut map = BTreeMap::new();
+        map.insert("1".to_string(), (now, 100, 0.033, make_sample(1.0)));
+        map.insert("2".to_string(), (now, 101, 0.033, make_sample(2.0)));
+        map.insert("3".to_string(), (now, 101, 0.033, make_sample(3.0)));
+        let mut last_tick = 99;
+        let (dt, batch) = select_imu_batch(&mut map, now, &mut last_tick).expect("3-node batch");
+        assert!((dt - 0.033).abs() < 1e-6);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(last_tick, 101);
+
+        // 2. Excludes lagging/faulted node >= 2 ticks behind.
+        let mut map_stale = BTreeMap::new();
+        map_stale.insert("1".to_string(), (now, 98, 0.033, make_sample(10.0)));
+        map_stale.insert("2".to_string(), (now, 100, 0.033, make_sample(20.0)));
+        map_stale.insert("3".to_string(), (now, 100, 0.033, make_sample(30.0)));
+        let mut last_tick2 = 99;
+        let (_dt, batch2) = select_imu_batch(&mut map_stale, now, &mut last_tick2).expect("2-node batch");
+        assert_eq!(batch2.len(), 2);
+        assert!(batch2.iter().all(|s| s.roll_deg >= 20.0));
+        assert_eq!(last_tick2, 100);
+
+        // 3. Bridge respawn rewind: newer arrivals at tick=1 shed stale tick=5000 entry.
+        let old = now - Duration::from_millis(30);
+        let mut map_rewind = BTreeMap::new();
+        map_rewind.insert("1".to_string(), (now, 1, 0.033, make_sample(5.0)));
+        map_rewind.insert("2".to_string(), (now, 1, 0.033, make_sample(6.0)));
+        map_rewind.insert("3".to_string(), (old, 5000, 0.033, make_sample(99.0)));
+        let mut last_tick3 = 5000;
+        let (_dt, batch3) =
+            select_imu_batch(&mut map_rewind, now, &mut last_tick3).expect("post-rewind batch");
+        assert_eq!(batch3.len(), 2);
+        assert!(batch3.iter().all(|s| s.roll_deg < 10.0));
+        assert_eq!(last_tick3, 1);
+    }
 }

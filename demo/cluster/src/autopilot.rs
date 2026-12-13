@@ -880,4 +880,109 @@ mod tests {
         raw[32..36].copy_from_slice(&0xdeadbeef_u32.to_le_bytes());
         assert!(decode_control_output(&raw).is_err());
     }
+
+    #[test]
+    fn unwrapped_roll_batch_validation_and_envelope_safety() {
+        // 1. Single-sample unwrapped roll_deg=350.0 (physically -10 deg) commands left yaw,
+        //    and geofence heading away from center commits left bank (since -10 < -5).
+        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let unwrapped_single = ImuSample {
+            roll_deg: 350.0,
+            pitch_deg: 2.0,
+            heading_deg: 0.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            lat_deg: 37.99, // ~10.2 NM north of SF Bay flying North (hdg_err ~180 deg)
+            lon_deg: -122.34,
+            ..Default::default()
+        };
+        let out_yaw = ap
+            .step_sensor(0.05, &[unwrapped_single])
+            .expect("unwrapped single sample");
+        assert!(
+            out_yaw.yaw < 0.0,
+            "expected left coordinated yaw for roll=350 (-10 deg), got yaw={}",
+            out_yaw.yaw
+        );
+        // After roll slews toward left geofence bank (away from -10 toward -max_home_bank), roll < 0.
+        let mut out_geo = out_yaw;
+        for _ in 0..5 {
+            out_geo = ap.step_sensor(0.05, &[unwrapped_single]).unwrap();
+        }
+        assert!(
+            out_geo.roll < -0.05,
+            "expected left homing bank for roll=350 (-10 < -5), got roll={}",
+            out_geo.roll
+        );
+
+        // 2. handle_command_batch skips invalid mode=99/NaN copy with valid CRC & higher mission_seq,
+        //    accepting the valid lower-seq copy in the same batch.
+        let mut ap_batch = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let valid_cmd = encode_command_input(MODE_AILERON_ROLL, 1, 0.0, 0.0, 1.0);
+        let invalid_mode_hi = encode_command_input(99, 5, 0.0, 0.0, 1.0);
+        let invalid_nan_hi = encode_command_input(MODE_LOOP, 6, 0.0, f32::NAN, 1.0);
+        let batch = encode_command_batch(&[invalid_mode_hi, valid_cmd, invalid_nan_hi]);
+        let voted = ap_batch.step_raw(&batch).expect("command batch filter");
+        assert_eq!(voted.mode, MODE_AILERON_ROLL);
+        assert_eq!(voted.mission_seq, 1);
+
+        // 3. Stall + steep dive prioritizes full throttle (1.0) and avoids +dive_ff nose-up fight.
+        let mut ap_stall_dive = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let stall_dive = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: -25.0,
+            pitch_rate_dps: 25.0,
+            heading_deg: 90.0,
+            ias_kt: 150.0,
+            alt_ft: 6000.0,
+            ..Default::default()
+        };
+        let mut out_sd = ap_stall_dive.step_sensor(0.05, &[stall_dive]).unwrap();
+        for _ in 0..10 {
+            out_sd = ap_stall_dive.step_sensor(0.05, &[stall_dive]).unwrap();
+        }
+        assert_eq!(out_sd.throttle, 1.0, "stall must command full throttle");
+        assert!(
+            out_sd.pitch <= 0.0,
+            "stall + steep dive must not add +dive_ff nose-up pitch, got {}",
+            out_sd.pitch
+        );
+
+        // 4. Inverted fly_stabilized zeroes coordinated rudder command.
+        let mut ap_inv = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let inverted = ImuSample {
+            roll_deg: 135.0,
+            pitch_deg: -10.0,
+            heading_deg: 90.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            ..Default::default()
+        };
+        let out_inv = ap_inv.step_sensor(0.05, &[inverted]).unwrap();
+        assert_eq!(out_inv.yaw, 0.0, "inverted stabilization should zero rudder");
+
+        // 5. PHASE_ENTRY immediately aborts to MODE_ORBIT/PHASE_IDLE when stalling or inverted.
+        let mut ap_entry = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        ap_entry.send_command(MODE_AILERON_ROLL, 1, 0.0, 0.0, 1.0).unwrap();
+        let entry_stall = ImuSample {
+            ias_kt: 150.0,
+            alt_ft: 9000.0,
+            ..Default::default()
+        };
+        let out_abort_stall = ap_entry.step_sensor(0.05, &[entry_stall]).unwrap();
+        assert_eq!(out_abort_stall.mode, MODE_ORBIT);
+        assert_eq!(out_abort_stall.phase, PHASE_IDLE);
+        assert_eq!(out_abort_stall.throttle, 1.0);
+
+        ap_entry.send_command(MODE_LOOP, 2, 0.0, 0.0, 1.0).unwrap();
+        let entry_inverted = ImuSample {
+            roll_deg: 120.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            ..Default::default()
+        };
+        let out_abort_inv = ap_entry.step_sensor(0.05, &[entry_inverted]).unwrap();
+        assert_eq!(out_abort_inv.mode, MODE_ORBIT);
+        assert_eq!(out_abort_inv.phase, PHASE_IDLE);
+    }
 }

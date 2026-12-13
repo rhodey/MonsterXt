@@ -13,6 +13,7 @@ const FT_GATE_CLOSED_WATCHDOG_MS: u64 = 45_000;
 const DIRECTOR_HB_INTERVAL_MS: u64 = 1_000;
 const INBOUND_IDLE_EVICT_MS: u64 = 15_000;
 const PEER_TX_STALL_MS: u64 = 3_000;
+const IMU_CACHE_TTL_MS: u64 = 500;
 
 const PeerKind = union(enum) {
     tcp: sys.SockAddrV4,
@@ -159,6 +160,7 @@ const SuperNode = struct {
 
     // Cached peripheral state served on embedded-style POLL_REQ from the child.
     latest_imu_json: ?[]u8 = null,
+    latest_imu_ms: u64 = 0,
     rf_cmd_queue: std.ArrayList([]u8) = .empty,
     ft_cmd_queue: std.ArrayList([]u8) = .empty,
 
@@ -760,7 +762,7 @@ const SuperNode = struct {
             wire.TAG_POLL_REQ => {
                 self.last_gate_open_ms = now;
                 self.gate_open = true;
-                self.handlePollReq();
+                self.handlePollReq(now);
             },
             wire.TAG_OUT_SEND => {
                 // Forward NodeToSim / FtToSim JSON over UDP to --out-addr (applying any active output fault).
@@ -781,10 +783,10 @@ const SuperNode = struct {
         }
     }
 
-    fn handlePollReq(self: *SuperNode) void {
+    fn handlePollReq(self: *SuperNode, now: u64) void {
         const fd = self.child_fd orelse return;
         if (self.child_buf.tx.items.len > wire.MAX_FRAME_BYTES * 2) {
-            self.abortChildLink("tx_overflow", sys.nowMs());
+            self.abortChildLink("tx_overflow", now);
             return;
         }
         self.reply_scratch.clearRetainingCapacity();
@@ -799,6 +801,13 @@ const SuperNode = struct {
         switch (self.cfg.kind) {
             .xt => {
                 // Build PollXtReply JSON without freeing queued commands until frame assembly succeeds.
+                if (self.latest_imu_json) |imu| {
+                    if ((now -| self.latest_imu_ms) > IMU_CACHE_TTL_MS) {
+                        self.alloc.free(imu);
+                        self.latest_imu_json = null;
+                        self.latest_imu_ms = 0;
+                    }
+                }
                 self.reply_scratch.appendSlice(self.alloc, "{\"imu\":") catch return;
                 if (self.latest_imu_json) |imu| {
                     self.reply_scratch.appendSlice(self.alloc, imu) catch return;
@@ -902,6 +911,7 @@ const SuperNode = struct {
             const copy = self.alloc.dupe(u8, raw) catch return;
             if (self.latest_imu_json) |old| self.alloc.free(old);
             self.latest_imu_json = copy;
+            self.latest_imu_ms = now;
             return;
         }
         if (std.mem.eql(u8, msg.type, "command")) {

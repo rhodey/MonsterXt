@@ -215,6 +215,9 @@ pub fn main(init: std.process.Init) !void {
     var teleport_done = !cfg.teleport or cfg.resume_live;
     var teleport_at_ms: u64 = 0;
     var boot_pause_sent_ms: ?u64 = if (cfg.resume_live) sys.nowMs() else null;
+    var boot_pause_observed = cfg.resume_live;
+    var was_paused = true;
+    var unpaused_grace_until_ms: u64 = 0;
     var ready_to_fly = cfg.resume_live;
     var auto_unpaused = cfg.resume_live;
     var resume_unpause_done = !cfg.resume_live;
@@ -374,39 +377,49 @@ pub fn main(init: std.process.Init) !void {
         // 3. Closed-loop 30 Hz wings-level / pull-out emergency PD fail-safe whenever Xt control is stale/absent.
         const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
         if (state.paused) {
+            was_paused = true;
+            unpaused_grace_until_ms = 0;
             last_control_ms = null;
             failsafe_last_ms = null;
             if (!state.has_crashed) crash_since_ms = null;
-        } else if (ready_to_fly and !control_fresh and
-            state.hasPauseState() and state.attitude_updates > 0 and (t -| last_rref_ms) < 2000 and
-            (failsafe_last_ms == null or (t -| failsafe_last_ms.?) >= 33))
-        {
-            failsafe_last_ms = t;
-            const roll_deg = wrap180(state.roll_deg);
-            const roll_cmd = std.math.clamp(-0.025 * roll_deg - 0.008 * state.roll_rate_dps, -0.85, 0.85);
-            const pitch_cmd: f32 = if (@abs(roll_deg) >= 60.0)
-                // Unload pitch while rolling wings-level from an inverted/steep bank attitude.
-                std.math.clamp(-0.012 * state.pitch_rate_dps, -0.35, 0.35)
-            else blk: {
-                const target_pitch: f32 = if (state.ias_kt < 180.0)
-                    -2.0
-                else if (state.pitch_deg < -12.0)
-                    10.0
+        } else {
+            if (state.hasCoreFlightState() and was_paused) {
+                was_paused = false;
+                unpaused_grace_until_ms = t + 500;
+            }
+            if (ready_to_fly and !control_fresh and t >= unpaused_grace_until_ms and
+                state.hasCoreFlightState() and state.attitude_updates > 0 and (t -| last_rref_ms) < 2000 and
+                (failsafe_last_ms == null or (t -| failsafe_last_ms.?) >= 33))
+            {
+                failsafe_last_ms = t;
+                const roll_deg = wrap180(state.roll_deg);
+                const roll_cmd = std.math.clamp(-0.025 * roll_deg - 0.008 * state.roll_rate_dps, -0.85, 0.85);
+                const pitch_cmd: f32 = if (@abs(roll_deg) >= 60.0)
+                    // Unload pitch while rolling wings-level from an inverted/steep bank attitude.
+                    std.math.clamp(-0.012 * state.pitch_rate_dps, -0.35, 0.35)
+                else blk: {
+                    const target_pitch: f32 = if (state.ias_kt < 180.0)
+                        -2.0
+                    else if (state.pitch_deg < -12.0)
+                        10.0
+                    else
+                        std.math.clamp((9000.0 - state.altFt()) * 0.006, -8.0, 12.0);
+                    break :blk std.math.clamp(0.025 * (target_pitch - state.pitch_deg) - 0.012 * state.pitch_rate_dps, -0.75, 0.75);
+                };
+                const yaw_cmd = std.math.clamp(-0.010 * state.yaw_rate_dps, -0.40, 0.40);
+                const thr_cmd: f32 = if (state.ias_kt < 175.0)
+                    1.0
+                else if (state.pitch_deg < -12.0 or state.ias_kt > 480.0)
+                    0.02
+                else if (state.ias_kt < 260.0)
+                    0.90
+                else if (state.ias_kt > 440.0)
+                    0.25
                 else
-                    std.math.clamp((9000.0 - state.altFt()) * 0.006, -8.0, 12.0);
-                break :blk std.math.clamp(0.025 * (target_pitch - state.pitch_deg) - 0.012 * state.pitch_rate_dps, -0.75, 0.75);
-            };
-            const yaw_cmd = std.math.clamp(-0.010 * state.yaw_rate_dps, -0.40, 0.40);
-            const thr_cmd: f32 = if (state.pitch_deg < -12.0)
-                0.02
-            else if (state.ias_kt < 260.0)
-                0.90
-            else if (state.ias_kt > 440.0)
-                0.25
-            else
-                std.math.clamp(0.62 + (350.0 - state.ias_kt) * 0.008, 0.25, 0.95);
-            xp.setYoke(roll_cmd, pitch_cmd, yaw_cmd);
-            xp.setThrottle(thr_cmd);
+                    std.math.clamp(0.62 + (350.0 - state.ias_kt) * 0.008, 0.25, 0.95);
+                xp.setYoke(roll_cmd, pitch_cmd, yaw_cmd);
+                xp.setThrottle(thr_cmd);
+            }
         }
 
         // 4. Drain X-Plane UDP packets (including non-RREF packets without aborting early),
@@ -419,8 +432,7 @@ pub fn main(init: std.process.Init) !void {
         if (fields > 0) {
             last_rref_ms = t;
         } else {
-            const CORE_SEEN_MASK: u32 = 0x1c3ff;
-            const core_seen = (state.seen_mask & CORE_SEEN_MASK) == CORE_SEEN_MASK and (state.crash_seen_mask & 0x3) == 0x3;
+            const core_seen = state.hasCoreFlightState() and (state.crash_seen_mask & 0x3) == 0x3;
             const rref_silent = (t -| last_rref_ms) >= 2000;
             if ((rref_silent or !core_seen) and (t -| last_rref_resub_ms) >= 2000) {
                 last_rref_resub_ms = t;
@@ -445,6 +457,9 @@ pub fn main(init: std.process.Init) !void {
         // 2. Teleport to San Francisco Bay at 9,000 ft / 350 kt (unless --no-teleport).
         // 3. Once teleport has settled and clusters report ready_to_fly, unpause automatically (retry >= 4s).
         if (state.hasPauseState()) {
+            if (state.paused) {
+                boot_pause_observed = true;
+            }
             if (!cfg.resume_live and !ready_to_fly and !state.paused) {
                 const boot_retry_ok = if (boot_pause_sent_ms) |at| (t -| at) >= 4000 else true;
                 if (boot_retry_ok) {
@@ -486,7 +501,9 @@ pub fn main(init: std.process.Init) !void {
                 }
             } else if (teleport_done and ready_to_fly and !auto_unpaused and (t -| teleport_at_ms) >= 1500) {
                 if (!state.paused) {
-                    auto_unpaused = true;
+                    if (boot_pause_sent_ms == null or boot_pause_observed or (t -| boot_pause_sent_ms.?) >= 4000) {
+                        auto_unpaused = true;
+                    }
                 } else {
                     const retry_ok = if (unpause_sent_ms) |at| (t -| at) >= 4000 else true;
                     if (retry_ok) {
@@ -496,6 +513,11 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             }
+        }
+
+        if (!state.hasCoreFlightState()) {
+            last_step_ms = null;
+            continue;
         }
 
         sendJson(

@@ -153,7 +153,7 @@ pub const ActuatorVoter = struct {
     retired_run_lens: [16]u8 = @splat(0),
     retired_head: usize = 0,
 
-    fn isRetiredRun(self: *const ActuatorVoter, run: []const u8) bool {
+    pub fn isRetiredRun(self: *const ActuatorVoter, run: []const u8) bool {
         for (self.retired_run_lens, 0..) |len, idx| {
             if (len == run.len and std.mem.eql(u8, self.retired_runs[idx][0..len], run)) {
                 return true;

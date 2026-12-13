@@ -128,6 +128,8 @@ pub const CRASH_DATAREFS = [CRASH_DATAREF_COUNT][]const u8{
     "sim/flightmodel/failures/onground_any",
 };
 
+pub const CORE_FLIGHT_SEEN_MASK: u32 = 0x1c3ff;
+
 pub const FlightState = struct {
     roll_deg: f32 = 0,
     pitch_deg: f32 = 0,
@@ -177,6 +179,10 @@ pub const FlightState = struct {
 
     pub fn hasPauseState(self: FlightState) bool {
         return (self.seen_mask & (@as(u32, 1) << 9)) != 0;
+    }
+
+    pub fn hasCoreFlightState(self: FlightState) bool {
+        return (self.seen_mask & CORE_FLIGHT_SEEN_MASK) == CORE_FLIGHT_SEEN_MASK;
     }
 
     pub fn apply(self: *FlightState, index: i32, value: f32) void {
@@ -621,6 +627,24 @@ test "FlightState rejects NaN/Inf and out-of-range view_type, and decodes crash 
     try std.testing.expect(st.has_crashed);
     try std.testing.expect(st.onground_any);
     try std.testing.expectEqual(@as(u8, 0x3), st.crash_seen_mask);
+}
+
+test "FlightState.hasCoreFlightState requires all core 30 Hz datarefs" {
+    var st: FlightState = .{};
+    try std.testing.expect(!st.hasPauseState());
+    try std.testing.expect(!st.hasCoreFlightState());
+
+    // Partial arrival (only phi and paused) must not count as core flight state.
+    st.apply(0, 1.0);
+    st.apply(9, 0.0);
+    try std.testing.expect(st.hasPauseState());
+    try std.testing.expect(!st.hasCoreFlightState());
+
+    // Apply remaining core datarefs (0..9 and 14..16).
+    for ([_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16 }) |idx| {
+        st.apply(idx, 1.0);
+    }
+    try std.testing.expect(st.hasCoreFlightState());
 }
 
 test "recvInto returns null when empty and 0 on non-RREF packet before decoding next RREF" {

@@ -231,7 +231,7 @@ fn sfBayNav(sim: SimState) ?BayNav {
     const bearing_deg = std.math.atan2(-east_nm, -north_nm) * (180.0 / std.math.pi);
     const hdg_err = wrap180(bearing_deg - sim.heading_deg);
     const home_dir: f32 = if (@abs(hdg_err) > 155.0)
-        (if (sim.roll_deg < -5.0) -1.0 else 1.0)
+        (if (wrap180(sim.roll_deg) < -5.0) -1.0 else 1.0)
     else
         (if (hdg_err < 0.0) -1.0 else 1.0);
     const rim_turn_needed = (dist_nm >= SF_RIM_NM and @abs(hdg_err) > 55.0) or
@@ -1307,14 +1307,16 @@ pub fn main(init: std.process.Init) !void {
                     rf_restore_ms = null;
                     logCallout("[RADIO] <<< RF LINK RESTORED (GCS <-> Aircraft online) >>>", .{});
                     hud_dirty = true;
-                    if (pending_rf_cmd) |cmd| {
-                        pending_rf_cmd = null;
-                        active_maneuver_dir = cmd.param_deg;
-                        logCallout(
-                            ">>> [RF->XT] RETRY m={d} {s}{s}",
-                            .{ cmd.mission_seq, modeName(cmd.mode), dirSuffix(cmd.mode, cmd.param_deg) },
-                        );
-                        broadcastRfCommand(dir_udp, cfg.xt_addrs, cmd, if (rf_drop_node.isEmpty()) null else rf_drop_node.slice());
+                    if (!sim.paused) {
+                        if (pending_rf_cmd) |cmd| {
+                            pending_rf_cmd = null;
+                            active_maneuver_dir = cmd.param_deg;
+                            logCallout(
+                                ">>> [RF->XT] RETRY m={d} {s}{s}",
+                                .{ cmd.mission_seq, modeName(cmd.mode), dirSuffix(cmd.mode, cmd.param_deg) },
+                            );
+                            broadcastRfCommand(dir_udp, cfg.xt_addrs, cmd, if (rf_drop_node.isEmpty()) null else rf_drop_node.slice());
+                        }
                     }
                 }
             }
@@ -1349,6 +1351,11 @@ pub fn main(init: std.process.Init) !void {
 
             if (std.mem.eql(u8, m.type, "ft_change")) {
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    if (!ft_leader.isEmpty() and !ft_leader.eql(from) and m.followers.len == 0 and
+                        ((ft_follower_count > 0 and (t -| last_ft_activity_ms) < 3000) or m.seq < ft_seq))
+                    {
+                        continue;
+                    }
                     last_ft_activity_ms = t;
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
@@ -1380,6 +1387,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             } else if (std.mem.eql(u8, m.type, "maneuver_committed")) {
+                if (m.mission_seq == 0) continue;
                 if (ft_leader.eql(from)) last_ft_activity_ms = t;
                 const is_new = m.mission_seq > last_ft_mission_seq;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
@@ -1398,7 +1406,7 @@ pub fn main(init: std.process.Init) !void {
                     active_maneuver_dir = m.param_deg;
                     hud_dirty = true;
                 }
-                if (rf_up) {
+                if (rf_up and m.mission_seq == last_ft_mission_seq) {
                     const drop_opt: ?[]const u8 = if (rf_drop_node.isEmpty()) null else rf_drop_node.slice();
                     if (is_new) {
                         if (drop_opt) |skip| {
@@ -1423,7 +1431,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
                 if (ft_leader.eql(from)) last_ft_activity_ms = t;
-                ft_missions = m.missions;
+                if (m.missions >= 0) ft_missions = m.missions;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 const kind_s = m.kind orelse "?";
@@ -1605,7 +1613,7 @@ pub fn main(init: std.process.Init) !void {
                         };
                         last_control_seq = m.seq;
                     }
-                    if (m.sample_count > 0) {
+                    if (m.sample_count > 0 and vote.voters > 0 and !vote.disagreed) {
                         if (xt_leader.isEmpty() and
                             (std.mem.eql(u8, from, "1") or std.mem.eql(u8, from, "2") or std.mem.eql(u8, from, "3")))
                         {
@@ -1632,7 +1640,20 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
             } else if (std.mem.eql(u8, m.type, "status")) {
+                if (m.run) |r| {
+                    if (r.len > 0 and synth_voter.isRetiredRun(r)) continue;
+                }
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    var cur_xt_followers: usize = 0;
+                    for (xt_follower_mask) |b| {
+                        if (b) cur_xt_followers += 1;
+                    }
+                    const xt_ctrl_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
+                    if (!xt_leader.isEmpty() and !xt_leader.eql(from) and m.followers.len == 0 and
+                        cur_xt_followers > 0 and xt_ctrl_fresh)
+                    {
+                        continue;
+                    }
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
                     const run_s = m.run orelse "-";
@@ -1663,8 +1684,17 @@ pub fn main(init: std.process.Init) !void {
                         logLine("[XT-FC] FOLLOWERS leader=xt-{s} followers={s}", .{ from, f_str.slice() });
                         hud_dirty = true;
                     }
-                } else if (m.leader) |l| {
-                    if (xt_leader.isEmpty()) xt_leader.set(l);
+                } else {
+                    if (xt_leader.eql(from)) {
+                        xt_leader.clear();
+                        xt_followers.clear();
+                        xt_follower_mask = .{ false, false, false };
+                        hud_dirty = true;
+                    } else if (m.leader) |l| {
+                        if (xt_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
+                            xt_leader.set(l);
+                        }
+                    }
                 }
             } else if (std.mem.eql(u8, m.type, "sync")) {
                 if (m.cmd_seq != last_sync_log_seq) {
@@ -1831,6 +1861,18 @@ pub fn main(init: std.process.Init) !void {
         }
         ever_unpaused = true;
 
+        if (rf_up) {
+            if (pending_rf_cmd) |cmd| {
+                pending_rf_cmd = null;
+                active_maneuver_dir = cmd.param_deg;
+                logCallout(
+                    ">>> [RF->XT] RETRY m={d} {s}{s}",
+                    .{ cmd.mission_seq, modeName(cmd.mode), dirSuffix(cmd.mode, cmd.param_deg) },
+                );
+                broadcastRfCommand(dir_udp, cfg.xt_addrs, cmd, if (rf_drop_node.isEmpty()) null else rf_drop_node.slice());
+            }
+        }
+
         // 6. Periodic 1.5s black-box downlink: Xt -> Radio -> Ft SQLite.
         if (rf_up and control_fresh and (t -| last_ft_black_box_ms) >= 1500 and !ft_leader.isEmpty()) {
             if (last_control) |out| {
@@ -1857,7 +1899,7 @@ pub fn main(init: std.process.Init) !void {
         // If ORBIT/IDLE ever finds itself above 12,000 ft (up to hard_ceil 24,000 ft),
         // dispatch a standalone NOSE DIVE after a short 2.5s beat instead of idling.
         const need_dive = sim.alt_ft > 12000.0 and sim.alt_ft <= 24000.0;
-        if (control_fresh and (insideStartBox(sim.alt_ft) or need_dive)) {
+        if (control_fresh and pending_rf_cmd == null and !ft_leader.isEmpty() and (insideStartBox(sim.alt_ft) or need_dive)) {
             if (last_control) |out| {
                 if (out.phase == PHASE_IDLE) {
                     const idle_start = show_idle_since_ms orelse blk: {
@@ -1866,34 +1908,32 @@ pub fn main(init: std.process.Init) !void {
                     };
                     const idle_wait_ms: u64 = if (need_dive) 2500 else 6000;
                     if ((t -| idle_start) >= idle_wait_ms and ft_maneuver_inflight_ms == null) {
-                        const nav = sfBayNav(sim);
-                        const rim_override = !need_dive and (if (nav) |n| n.rim_turn_needed else false);
-                        const slot = show_idx % SHOW_SEQUENCE.len;
-                        const cycle = show_idx / SHOW_SEQUENCE.len;
-                        const alt_dir: f32 = if ((cycle + slot) % 2 == 0) 1.0 else -1.0;
-                        const next_mode: u32 = if (need_dive) MODE_DIVE else if (rim_override) MODE_HIGH_G_TURN else blk: {
-                            const m = SHOW_SEQUENCE[slot];
-                            show_idx += 1;
-                            break :blk m;
-                        };
-                        const dir: f32 = if (next_mode == MODE_HIGH_G_TURN) blk: {
-                            if (nav) |n| {
-                                if (n.dist_nm >= 3.5 or rim_override) break :blk n.home_dir;
-                            }
-                            break :blk alt_dir;
-                        } else alt_dir;
-                        show_idle_since_ms = null;
+                        if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                            const nav = sfBayNav(sim);
+                            const rim_override = !need_dive and (if (nav) |n| n.rim_turn_needed else false);
+                            const slot = show_idx % SHOW_SEQUENCE.len;
+                            const cycle = show_idx / SHOW_SEQUENCE.len;
+                            const alt_dir: f32 = if ((cycle + slot) % 2 == 0) 1.0 else -1.0;
+                            const next_mode: u32 = if (need_dive) MODE_DIVE else if (rim_override) MODE_HIGH_G_TURN else blk: {
+                                const m = SHOW_SEQUENCE[slot];
+                                show_idx += 1;
+                                break :blk m;
+                            };
+                            const dir: f32 = if (next_mode == MODE_HIGH_G_TURN) blk: {
+                                if (nav) |n| {
+                                    if (n.dist_nm >= 3.5 or rim_override) break :blk n.home_dir;
+                                }
+                                break :blk alt_dir;
+                            } else alt_dir;
+                            show_idle_since_ms = null;
 
-                        if (!ft_leader.isEmpty()) {
-                            if (nodeIndex(ft_leader.slice())) |ft_idx| {
-                                ft_maneuver_inflight_ms = t;
-                                sendFtIssueManeuver(
-                                    ft_udp,
-                                    cfg.ft_addrs[ft_idx],
-                                    next_mode,
-                                    dir,
-                                );
-                            }
+                            ft_maneuver_inflight_ms = t;
+                            sendFtIssueManeuver(
+                                ft_udp,
+                                cfg.ft_addrs[ft_idx],
+                                next_mode,
+                                dir,
+                            );
                         }
                     }
                 } else {
@@ -2032,7 +2072,7 @@ pub fn main(init: std.process.Init) !void {
                         }
                     },
                     .rf_crc_bad => {
-                        const spoof_seq: u64 = @intCast(ft_missions + 100);
+                        const spoof_seq: u64 = @intCast(@max(ft_missions, 0) + 100);
                         logCallout("[CHAOS] >>> RF CRC BAD (corrupted uplink command m={d} — step.c rejects) <<<", .{spoof_seq});
                         hud_toast.show(.warn, "CHAOS: RF CRC Bad (corrupt uplink)", "", t, 5000);
                         hud_dirty = true;
@@ -2056,6 +2096,9 @@ pub fn main(init: std.process.Init) !void {
                             hud_toast.show(.warn, ttl_txt, "", t, 5000);
                             hud_dirty = true;
                             sendJson(dir_udp, cfg.xt_addrs[xt_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
+                            xt_leader.clear();
+                            xt_followers.clear();
+                            xt_follower_mask = .{ false, false, false };
                             chaos_busy_until_ms = t + 5000;
                         }
                     },
