@@ -201,9 +201,14 @@ pub fn main(init: std.process.Init) !void {
     var last_control_ms: ?u64 = null;
     var failsafe_last_ms: ?u64 = null;
     var last_rref_ms: u64 = sys.nowMs();
+    var last_att_ms: u64 = sys.nowMs();
     var last_rref_resub_ms: u64 = sys.nowMs();
+    var rref_was_stale = false;
+    var last_override_assert_ms: u64 = sys.nowMs();
     var crash_since_ms: ?u64 = null;
     var last_crash_reset_ms: u64 = 0;
+    var crash_unpause_until_ms: u64 = 0;
+    var last_crash_unpause_ms: u64 = 0;
     var gear_retracted = false;
     var gear_retract_at_ms: ?u64 = null;
     var target_fuel_kg: [xplane.FUEL_TANK_COUNT]f32 = @splat(0);
@@ -431,24 +436,31 @@ pub fn main(init: std.process.Init) !void {
         }
         if (fields > 0) {
             last_rref_ms = t;
-        } else {
-            const core_seen = state.hasCoreFlightState() and (state.crash_seen_mask & 0x3) == 0x3;
-            const rref_silent = (t -| last_rref_ms) >= 2000;
-            if ((rref_silent or !core_seen) and (t -| last_rref_resub_ms) >= 2000) {
-                last_rref_resub_ms = t;
-                if (rref_silent) {
-                    state.seen_mask = 0;
-                    state.crash_seen_mask = 0;
-                }
-                xp.subscribeDatarefs(cfg.hz);
-                xp.setJoystickOverride(true);
-                sendJson(
-                    xt_udp,
-                    cfg.director_addr,
-                    "{{\"type\":\"rref_stale\",\"stale_ms\":{d}}}",
-                    .{t -| last_rref_ms},
-                );
+        }
+        if (state.attitude_updates > prev_att) {
+            last_att_ms = t;
+        }
+        const core_seen = state.hasCoreFlightState() and (state.crash_seen_mask & 0x3) == 0x3;
+        const att_silent = (t -| last_att_ms) >= 2000;
+        const rref_silent = (t -| last_rref_ms) >= 2000 or att_silent;
+        if ((rref_silent or !core_seen) and (t -| last_rref_resub_ms) >= 2000) {
+            last_rref_resub_ms = t;
+            rref_was_stale = true;
+            if (rref_silent) {
+                state.seen_mask = 0;
+                state.crash_seen_mask = 0;
             }
+            xp.subscribeDatarefs(cfg.hz);
+            xp.setJoystickOverride(true);
+            last_override_assert_ms = t;
+            sendJson(
+                xt_udp,
+                cfg.director_addr,
+                "{{\"type\":\"rref_stale\",\"stale_ms\":{d}}}",
+                .{@max(t -| last_rref_ms, t -| last_att_ms)},
+            );
+        }
+        if (fields == 0) {
             continue;
         }
 
@@ -520,6 +532,13 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
+        if (rref_was_stale) {
+            rref_was_stale = false;
+            xp.setJoystickOverride(true);
+            last_override_assert_ms = t;
+            sendJson(xt_udp, cfg.director_addr, "{{\"type\":\"rref_recovered\"}}", .{});
+        }
+
         sendJson(
             xt_udp,
             cfg.director_addr,
@@ -535,6 +554,8 @@ pub fn main(init: std.process.Init) !void {
             if (!state.paused and t >= due) {
                 gear_retract_at_ms = null;
                 xp.retractLandingGear();
+                xp.setJoystickOverride(true);
+                last_override_assert_ms = t;
             }
         }
 
@@ -549,6 +570,9 @@ pub fn main(init: std.process.Init) !void {
                 } else if ((t -| crash_since_ms.?) >= 3000 and (t -| last_crash_reset_ms) >= 10_000) {
                     crash_since_ms = null;
                     last_crash_reset_ms = t;
+                    crash_unpause_until_ms = t + 12_000;
+                    last_crash_unpause_ms = t;
+                    last_override_assert_ms = t;
                     sendJson(
                         xt_udp,
                         cfg.director_addr,
@@ -569,6 +593,18 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        if (crash_unpause_until_ms > 0) {
+            if (!state.paused or t >= crash_unpause_until_ms) {
+                crash_unpause_until_ms = 0;
+            } else if ((t -| last_crash_unpause_ms) >= 4000) {
+                last_crash_unpause_ms = t;
+                xp.setJoystickOverride(true);
+                last_override_assert_ms = t;
+                xp.setCircleView();
+                xp.togglePause();
+            }
+        }
+
         if (state.paused) {
             last_step_ms = null;
             if (!state.has_crashed) {
@@ -577,6 +613,11 @@ pub fn main(init: std.process.Init) !void {
                 crash_since_ms = null;
             }
             continue;
+        }
+
+        if ((t -| last_override_assert_ms) >= 10_000) {
+            last_override_assert_ms = t;
+            xp.setJoystickOverride(true);
         }
 
         // One-time closed-loop startup adjustment of Circle-view camera distance to match live framing.

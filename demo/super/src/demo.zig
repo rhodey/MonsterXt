@@ -312,6 +312,14 @@ fn openErrorLog() ?sys.fd_t {
 }
 
 fn rotateLogsIfNeeded(log_file: ?[]const u8) bool {
+    if (error_log_fd) |efd| {
+        if (!sys.fdMatchesPath(efd, "error.txt")) {
+            sys.closeFd(efd);
+            error_log_fd = openErrorLog();
+        }
+    } else {
+        error_log_fd = openErrorLog();
+    }
     var ok = true;
     if ((sys.getFileSize("error.txt", error_log_fd) orelse 0) >= LOG_ROTATE_BYTES) {
         if (!sys.rotateFileInPlace("error.txt", "error.txt.1", LOG_ROTATE_BYTES, error_log_fd)) {
@@ -356,9 +364,12 @@ fn formatErrorLine(buf: *[512]u8, comptime fmt: []const u8, args: anytype) []con
 }
 
 fn logError(comptime fmt: []const u8, args: anytype) void {
-    const fd = error_log_fd orelse return;
     var buf: [512]u8 = undefined;
     const line = formatErrorLine(&buf, fmt, args);
+    const fd = error_log_fd orelse {
+        std.debug.print("[ERROR] {s}", .{line});
+        return;
+    };
     var off: usize = 0;
     var retries: usize = 0;
     while (off < line.len) {
@@ -922,8 +933,13 @@ pub fn main(init: std.process.Init) !void {
 
     // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).
     var bridge_slot: ?usize = null;
+    var bridge_init_backoff_ms: u64 = 0;
     if (!cfg.no_xplane) {
-        const pid = try spawnFlightBridge(alloc, io, bridge_bin, cfg, false);
+        const pid: sys.pid_t = spawnFlightBridge(alloc, io, bridge_bin, cfg, false) catch |err| blk: {
+            logError("BRIDGE_EXIT flight-bridge initial spawn failed: {any}", .{err});
+            bridge_init_backoff_ms = sys.nowMs() + 1000;
+            break :blk 0;
+        };
         bridge_slot = spawned.items.len;
         try spawned.append(alloc, pid);
     }
@@ -1116,10 +1132,10 @@ pub fn main(init: std.process.Init) !void {
     var chaos_busy_until_ms: u64 = 0;
     var bridge_ready_sent = false;
     var last_ready_send_ms: u64 = 0;
-    var next_bridge_spawn_ms: u64 = 0;
+    var next_bridge_spawn_ms: u64 = bridge_init_backoff_ms;
     var bridge_spawned_at_ms: u64 = start_ms;
     var bridge_crash_streak: u8 = 0;
-    var last_bridge_rx_ms: u64 = 0;
+    var last_bridge_rx_ms: u64 = start_ms;
     var last_sim_state_ms: u64 = 0;
     var unpaused_since_ms: ?u64 = null;
     var last_loop_ms: u64 = sys.nowMs();
@@ -1127,6 +1143,12 @@ pub fn main(init: std.process.Init) !void {
     var blackout_alerted = false;
     var blackout_since_ms: u64 = 0;
     var last_xt_recovery_ms: u64 = 0;
+    var ft_blackout_alerted = false;
+    var ft_blackout_since_ms: u64 = 0;
+    var last_ft_recovery_ms: u64 = 0;
+    var rref_stale_alerted = false;
+    var rref_stale_since_ms: u64 = 0;
+    var last_rref_stale_log_ms: u64 = 0;
     var last_low_alt_alert_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
@@ -1165,23 +1187,28 @@ pub fn main(init: std.process.Init) !void {
         }
         hud.tick();
 
-        // 0a. Supervise flight-bridge: kill hung bridges (>5s silent after unpause) & respawn with --resume.
+        // 0a. Supervise flight-bridge: kill hung bridges & respawn with --resume.
         if (bridge_slot) |bslot| {
             const bpid = spawned.items[bslot];
-            if (bpid > 0 and sys.reapNonBlock(bpid)) {
-                spawned.items[bslot] = 0;
-                next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_spawned_at_ms, t);
-                logError("BRIDGE_EXIT flight-bridge exited unexpectedly (pid={d}, alt={d:.0}ft)", .{ bpid, sim.alt_ft });
-                logCallout("[demo] flight-bridge exited unexpectedly (pid={d}) — respawning", .{bpid});
-            } else if (bpid > 0 and !cfg.no_xplane and ever_unpaused and last_bridge_rx_ms > 0 and (t -| last_bridge_rx_ms) >= 5_000) {
-                logError("BRIDGE_EXIT flight-bridge hung (>5s no bridge rx, pid={d}) — killing & respawning", .{bpid});
-                logCallout("[demo] flight-bridge hung (pid={d}) — killing & respawning", .{bpid});
-                sys.killPid(bpid, .KILL);
-                if (sys.reapBlockingBounded(bpid, 200)) {
+            const bridge_hang_ms: u64 = if (ever_unpaused) 5_000 else 10_000;
+            if (bpid > 0) {
+                if (sys.reapNonBlockStatus(bpid)) |st| {
+                    var st_buf: [32]u8 = undefined;
+                    const st_str = sys.formatReapStatus(st, &st_buf);
                     spawned.items[bslot] = 0;
                     next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_spawned_at_ms, t);
+                    logError("BRIDGE_EXIT flight-bridge exited unexpectedly (pid={d} {s}, alt={d:.0}ft)", .{ bpid, st_str, sim.alt_ft });
+                    logCallout("[demo] flight-bridge exited unexpectedly (pid={d} {s}) — respawning", .{ bpid, st_str });
+                } else if (!cfg.no_xplane and (t -| last_bridge_rx_ms) >= bridge_hang_ms) {
+                    logError("BRIDGE_EXIT flight-bridge hung (>{d}s no bridge rx, pid={d}) — killing & respawning", .{ bridge_hang_ms / 1000, bpid });
+                    logCallout("[demo] flight-bridge hung (pid={d}) — killing & respawning", .{bpid});
+                    sys.killPid(bpid, .KILL);
+                    if (sys.reapBlockingBounded(bpid, 200)) {
+                        spawned.items[bslot] = 0;
+                        next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_spawned_at_ms, t);
+                    }
+                    last_bridge_rx_ms = t;
                 }
-                last_bridge_rx_ms = t;
             }
             if (spawned.items[bslot] == 0 and t >= next_bridge_spawn_ms) {
                 const resume_live = ever_unpaused;
@@ -1204,40 +1231,44 @@ pub fn main(init: std.process.Init) !void {
         // 0b. Supervise & respawn all local super-node processes (Xt & Ft) with hang detection & overlap-free child cleanup.
         for (super_slots[0..super_slot_count]) |*slot| {
             const spid = spawned.items[slot.spawned_idx];
-            if (spid > 0 and sys.reapNonBlock(spid)) {
-                spawned.items[slot.spawned_idx] = 0;
-                slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.spawned_at_ms, t);
-                if (slot.last_child_pid > 0 and sys.isProcessGroupLeaderAlive(slot.last_child_pid)) {
-                    sys.killPid(slot.last_child_pid, .TERM);
-                    slot.orphan_kill_sent_ms = t;
-                } else {
-                    slot.last_child_pid = 0;
-                    slot.orphan_kill_sent_ms = 0;
-                }
-                logError("SUPER_EXIT {s}-{s} exited unexpectedly (pid={d}, alt={d:.0}ft) — respawning", .{
-                    slot.kind, slot.id, spid, sim.alt_ft,
-                });
-                logCallout("[demo] {s}-{s} super-node exited unexpectedly (pid={d}) — respawning", .{
-                    slot.kind, slot.id, spid,
-                });
-            } else if (spid > 0 and (t -| slot.last_hb_ms) >= SUPER_HANG_WATCHDOG_MS) {
-                logError("SUPER_HANG {s}-{s} silent >6s (pid={d} child={d}) — killing & respawning", .{
-                    slot.kind, slot.id, spid, slot.last_child_pid,
-                });
-                logCallout("[demo] {s}-{s} super-node hung (pid={d}) — killing & respawning", .{
-                    slot.kind, slot.id, spid,
-                });
-                if (slot.last_child_pid > 0 and sys.isProcessGroupLeaderAlive(slot.last_child_pid)) {
-                    posix.kill(-slot.last_child_pid, .KILL) catch {};
-                    sys.killPid(slot.last_child_pid, .KILL);
-                }
-                sys.killPid(spid, .KILL);
-                if (sys.reapBlockingBounded(spid, 200)) {
+            if (spid > 0) {
+                if (sys.reapNonBlockStatus(spid)) |st| {
+                    var st_buf: [32]u8 = undefined;
+                    const st_str = sys.formatReapStatus(st, &st_buf);
                     spawned.items[slot.spawned_idx] = 0;
                     slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.spawned_at_ms, t);
+                    if (slot.last_child_pid > 0 and sys.isProcessGroupLeaderAlive(slot.last_child_pid)) {
+                        sys.killPid(slot.last_child_pid, .TERM);
+                        slot.orphan_kill_sent_ms = t;
+                    } else {
+                        slot.last_child_pid = 0;
+                        slot.orphan_kill_sent_ms = 0;
+                    }
+                    logError("SUPER_EXIT {s}-{s} exited unexpectedly (pid={d} {s}, alt={d:.0}ft) — respawning", .{
+                        slot.kind, slot.id, spid, st_str, sim.alt_ft,
+                    });
+                    logCallout("[demo] {s}-{s} super-node exited unexpectedly (pid={d} {s}) — respawning", .{
+                        slot.kind, slot.id, spid, st_str,
+                    });
+                } else if ((t -| slot.last_hb_ms) >= SUPER_HANG_WATCHDOG_MS) {
+                    logError("SUPER_HANG {s}-{s} silent >6s (pid={d} child={d}) — killing & respawning", .{
+                        slot.kind, slot.id, spid, slot.last_child_pid,
+                    });
+                    logCallout("[demo] {s}-{s} super-node hung (pid={d}) — killing & respawning", .{
+                        slot.kind, slot.id, spid,
+                    });
+                    if (slot.last_child_pid > 0 and sys.isProcessGroupLeaderAlive(slot.last_child_pid)) {
+                        posix.kill(-slot.last_child_pid, .KILL) catch {};
+                        sys.killPid(slot.last_child_pid, .KILL);
+                    }
+                    sys.killPid(spid, .KILL);
+                    if (sys.reapBlockingBounded(spid, 200)) {
+                        spawned.items[slot.spawned_idx] = 0;
+                        slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.spawned_at_ms, t);
+                    }
+                    slot.last_hb_ms = t;
+                    slot.orphan_kill_sent_ms = t;
                 }
-                slot.last_hb_ms = t;
-                slot.orphan_kill_sent_ms = t;
             }
             if (spawned.items[slot.spawned_idx] == 0 and t >= slot.next_spawn_ms) {
                 if (slot.last_child_pid > 0) {
@@ -1366,6 +1397,15 @@ pub fn main(init: std.process.Init) !void {
                     setFollowerMask(&ft_follower_mask, m.followers);
                     ft_follower_count = m.followers.len;
                     if (m.seq > ft_seq) ft_seq = m.seq;
+                    if (ft_blackout_alerted) {
+                        logError("FT_RECOVERED leader ft-{s} resumed after {d}ms (seq={d} m={d})", .{
+                            from,
+                            t -| ft_blackout_since_ms,
+                            ft_seq,
+                            ft_missions,
+                        });
+                        ft_blackout_alerted = false;
+                    }
                     if (leader_changed) {
                         ft_maneuver_inflight_ms = null;
                         logLine("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}", .{ from, m.seq, f_str.slice() });
@@ -1388,7 +1428,18 @@ pub fn main(init: std.process.Init) !void {
                 }
             } else if (std.mem.eql(u8, m.type, "maneuver_committed")) {
                 if (m.mission_seq == 0) continue;
-                if (ft_leader.eql(from)) last_ft_activity_ms = t;
+                if (ft_leader.eql(from)) {
+                    last_ft_activity_ms = t;
+                    if (ft_blackout_alerted) {
+                        logError("FT_RECOVERED leader ft-{s} resumed after {d}ms (seq={d} m={d})", .{
+                            from,
+                            t -| ft_blackout_since_ms,
+                            @max(ft_seq, m.ft_seq),
+                            @max(ft_missions, @as(i64, @intCast(m.mission_seq))),
+                        });
+                        ft_blackout_alerted = false;
+                    }
+                }
                 const is_new = m.mission_seq > last_ft_mission_seq;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
                 const rf_cmd = PendingRfCmd{
@@ -1430,9 +1481,20 @@ pub fn main(init: std.process.Init) !void {
                     pending_rf_cmd = rf_cmd;
                 }
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
-                if (ft_leader.eql(from)) last_ft_activity_ms = t;
                 if (m.missions >= 0) ft_missions = m.missions;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
+                if (ft_leader.eql(from)) {
+                    last_ft_activity_ms = t;
+                    if (ft_blackout_alerted) {
+                        logError("FT_RECOVERED leader ft-{s} resumed after {d}ms (seq={d} m={d})", .{
+                            from,
+                            t -| ft_blackout_since_ms,
+                            ft_seq,
+                            ft_missions,
+                        });
+                        ft_blackout_alerted = false;
+                    }
+                }
             } else if (std.mem.eql(u8, m.type, "fault")) {
                 const kind_s = m.kind orelse "?";
                 const detail_s = m.detail orelse "";
@@ -1443,6 +1505,10 @@ pub fn main(init: std.process.Init) !void {
                     logError("FT_SLOW ft-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "child_watchdog_kill")) {
                     logError("CHILD_WATCHDOG_KILL ft-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_unexpected_exit")) {
+                    logError("CHILD_EXIT ft-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "ft_supervisor_fatal")) {
+                    logError("FT_FATAL ft-{s}: {s}", .{ from, detail_s });
                 }
             }
         }
@@ -1509,6 +1575,10 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, m.type, "sim_state")) {
                 last_bridge_rx_ms = t;
                 last_sim_state_ms = t;
+                if (rref_stale_alerted) {
+                    logError("XPLANE_RREF_RECOVERED telemetry resumed after {d}ms", .{t -| rref_stale_since_ms});
+                    rref_stale_alerted = false;
+                }
                 sim = .{
                     .paused = m.paused,
                     .alt_ft = m.alt_ft,
@@ -1530,7 +1600,23 @@ pub fn main(init: std.process.Init) !void {
             }
             if (std.mem.eql(u8, m.type, "rref_stale")) {
                 last_bridge_rx_ms = t;
-                logError("XPLANE_RREF_STALE telemetry silent for {d}ms — resubscribed RREF", .{m.stale_ms});
+                if (!rref_stale_alerted) {
+                    rref_stale_alerted = true;
+                    rref_stale_since_ms = t;
+                    last_rref_stale_log_ms = t;
+                    logError("XPLANE_RREF_STALE telemetry silent for {d}ms — resubscribed RREF", .{m.stale_ms});
+                } else if ((t -| last_rref_stale_log_ms) >= 30_000) {
+                    last_rref_stale_log_ms = t;
+                    logError("XPLANE_RREF_STALE telemetry still silent ({d}ms outage)", .{t -| rref_stale_since_ms});
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, m.type, "rref_recovered")) {
+                last_bridge_rx_ms = t;
+                if (rref_stale_alerted) {
+                    logError("XPLANE_RREF_RECOVERED telemetry resumed after {d}ms", .{t -| rref_stale_since_ms});
+                    rref_stale_alerted = false;
+                }
                 continue;
             }
             if (std.mem.eql(u8, m.type, "crash_reset")) {
@@ -1713,6 +1799,7 @@ pub fn main(init: std.process.Init) !void {
                             "[XT-FC] SYNC NO QUORUM :{d} — agree={s} disagree={s}",
                             .{ m.cmd_seq, a_str.slice(), d_str.slice() },
                         );
+                        logError("XT_SYNC_NO_QUORUM :{d} agree={s} disagree={s}", .{ m.cmd_seq, a_str.slice(), d_str.slice() });
                     }
                     hud_dirty = true;
                 }
@@ -1730,6 +1817,10 @@ pub fn main(init: std.process.Init) !void {
                     logError("XT_SLOW xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "child_watchdog_kill")) {
                     logError("CHILD_WATCHDOG_KILL xt-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_unexpected_exit")) {
+                    logError("CHILD_EXIT xt-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "supervisor_fatal")) {
+                    logError("XT_FATAL xt-{s}: {s}", .{ from, detail_s });
                 }
                 if (rf_up and !ft_leader.isEmpty()) {
                     if (nodeIndex(ft_leader.slice())) |ft_idx| {
@@ -1775,37 +1866,39 @@ pub fn main(init: std.process.Init) !void {
         }
         if (!sim.paused) {
             if (unpaused_since_ms == null) unpaused_since_ms = t;
-            if (last_control_ms) |at| {
-                const gap_ms = t -| at;
-                if (gap_ms >= 2500 and !blackout_alerted) {
-                    blackout_alerted = true;
-                    blackout_since_ms = at;
-                    logError("XT_BLACKOUT no fresh control for {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1})", .{
-                        gap_ms,
-                        sim.alt_ft,
-                        sim.ias_kt,
-                        sim.pitch_deg,
-                        sim.roll_deg,
-                    });
+            const control_ref_ms = last_control_ms orelse unpaused_since_ms.?;
+            const gap_ms = t -| control_ref_ms;
+            if (gap_ms >= 2500 and !blackout_alerted) {
+                blackout_alerted = true;
+                blackout_since_ms = control_ref_ms;
+                logError("XT_BLACKOUT no fresh control for {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1})", .{
+                    gap_ms,
+                    sim.alt_ft,
+                    sim.ias_kt,
+                    sim.pitch_deg,
+                    sim.roll_deg,
+                });
+            }
+            const unpaused_long_enough = (t -| unpaused_since_ms.?) >= 10_000;
+            const sim_state_fresh = cfg.no_xplane or (last_sim_state_ms > 0 and (t -| last_sim_state_ms) < 5_000);
+            if (blackout_alerted and unpaused_long_enough and sim_state_fresh and (t -| blackout_since_ms) >= 10_000 and (t -| last_xt_recovery_ms) >= 15_000) {
+                last_xt_recovery_ms = t;
+                const total_ms = t -| blackout_since_ms;
+                logError("XT_RECOVERY_RESTART prolonged blackout ({d}ms, alt={d:.0}ft) — staggered Xt restart", .{
+                    total_ms,
+                    sim.alt_ft,
+                });
+                logCallout("[demo] >>> XT_RECOVERY_RESTART ({d}ms blackout) — staggered Xt restart <<<", .{total_ms});
+                xt_leader.clear();
+                xt_followers.clear();
+                xt_follower_mask = .{ false, false, false };
+                for (cfg.xt_addrs, 0..) |addr, x_idx| {
+                    const delay_ms: u64 = 500 + x_idx * 700;
+                    sendJson(dir_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
+                    xt_node_notes[x_idx].set("recovery", t, 4500);
                 }
-                const unpaused_long_enough = if (unpaused_since_ms) |us| (t -| us) >= 10_000 else false;
-                const sim_state_fresh = cfg.no_xplane or (last_sim_state_ms > 0 and (t -| last_sim_state_ms) < 5_000);
-                if (blackout_alerted and unpaused_long_enough and sim_state_fresh and (t -| blackout_since_ms) >= 10_000 and (t -| last_xt_recovery_ms) >= 15_000) {
-                    last_xt_recovery_ms = t;
-                    const total_ms = t -| blackout_since_ms;
-                    logError("XT_RECOVERY_RESTART prolonged blackout ({d}ms, alt={d:.0}ft) — staggered Xt restart", .{
-                        total_ms,
-                        sim.alt_ft,
-                    });
-                    logCallout("[demo] >>> XT_RECOVERY_RESTART ({d}ms blackout) — staggered Xt restart <<<", .{total_ms});
-                    for (cfg.xt_addrs, 0..) |addr, x_idx| {
-                        const delay_ms: u64 = 500 + x_idx * 700;
-                        sendJson(dir_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
-                        xt_node_notes[x_idx].set("recovery", t, 4500);
-                    }
-                    hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
-                    hud_dirty = true;
-                }
+                hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
+                hud_dirty = true;
             }
             if (ever_unpaused and controls_applied > 0 and sim.ias_kt > 50.0 and sim.alt_ft > 0.0 and sim.alt_ft < 2500.0 and (last_low_alt_alert_ms == 0 or (t -| last_low_alt_alert_ms) >= 30_000)) {
                 last_low_alt_alert_ms = t;
@@ -1815,6 +1908,39 @@ pub fn main(init: std.process.Init) !void {
                     sim.pitch_deg,
                     sim.roll_deg,
                 });
+            }
+        }
+
+        if ((t -| start_ms) >= 15_000) {
+            const ft_gap_ms = t -| last_ft_activity_ms;
+            if (ft_gap_ms >= 8_000) {
+                if (!ft_blackout_alerted) {
+                    ft_blackout_alerted = true;
+                    ft_blackout_since_ms = last_ft_activity_ms;
+                    logError("FT_BLACKOUT no Ft leader activity for {d}ms (leader={s} seq={d} m={d})", .{
+                        ft_gap_ms,
+                        if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
+                        ft_seq,
+                        ft_missions,
+                    });
+                }
+                if ((t -| ft_blackout_since_ms) >= 25_000 and (t -| last_ft_recovery_ms) >= 45_000) {
+                    last_ft_recovery_ms = t;
+                    const ft_total_ms = t -| ft_blackout_since_ms;
+                    logError("FT_RECOVERY_RESTART prolonged Ft blackout ({d}ms) — staggered Ft restart", .{ft_total_ms});
+                    logCallout("[demo] >>> FT_RECOVERY_RESTART ({d}ms blackout) — staggered Ft restart <<<", .{ft_total_ms});
+                    ft_leader.clear();
+                    ft_followers.clear();
+                    ft_follower_count = 0;
+                    ft_follower_mask = .{ false, false, false };
+                    for (cfg.ft_addrs, 0..) |addr, f_idx| {
+                        const delay_ms: u64 = 500 + f_idx * 1200;
+                        sendJson(ft_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
+                        ft_node_notes[f_idx].set("recovery", t, 6000);
+                    }
+                    hud_toast.show(.warn, "RECOVERY: Staggered Ft Restart", "", t, 5000);
+                    hud_dirty = true;
+                }
             }
         }
 

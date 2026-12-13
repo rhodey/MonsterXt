@@ -362,18 +362,51 @@ pub fn childExitedPeek(pid: pid_t) bool {
     }
 }
 
-/// Non-blocking waitpid(pid, WNOHANG). Returns true if the child has exited and been reaped.
-pub fn reapNonBlock(pid: pid_t) bool {
-    if (pid <= 0) return true;
+pub const ReapStatus = union(enum) {
+    exited: u8,
+    signaled: u8,
+    unknown,
+};
+
+pub fn decodeWaitStatus(status: c_int) ReapStatus {
+    const u: u32 = @bitCast(status);
+    const sig: u8 = @truncate(u & 0x7f);
+    if (sig == 0) {
+        return .{ .exited = @truncate((u >> 8) & 0xff) };
+    }
+    if (sig != 0x7f) {
+        return .{ .signaled = sig };
+    }
+    return .unknown;
+}
+
+pub fn formatReapStatus(st: ReapStatus, buf: *[32]u8) []const u8 {
+    return switch (st) {
+        .exited => |code| std.fmt.bufPrint(buf, "exit={d}", .{code}) catch "exit=?",
+        .signaled => |sig| std.fmt.bufPrint(buf, "sig={d}", .{sig}) catch "sig=?",
+        .unknown => "reaped",
+    };
+}
+
+/// Non-blocking waitpid(pid, WNOHANG). Returns exit/signal status once reaped (or .unknown on ECHILD),
+/// or null if the child is still running.
+pub fn reapNonBlockStatus(pid: pid_t) ?ReapStatus {
+    if (pid <= 0) return .unknown;
     var status: c_int = 0;
     while (true) {
         const rc = c.waitpid(pid, &status, posix.W.NOHANG);
-        if (rc == pid) return true;
-        if (rc == 0) return false;
+        if (rc == pid) return decodeWaitStatus(status);
+        if (rc == 0) return null;
         const err = c.errno(rc);
         if (err == .INTR) continue;
-        return err == .CHILD;
+        if (err == .CHILD) return .unknown;
+        return null;
     }
+}
+
+/// Non-blocking waitpid(pid, WNOHANG). Returns true if the child has exited and been reaped.
+pub fn reapNonBlock(pid: pid_t) bool {
+    return reapNonBlockStatus(pid) != null;
 }
 
 /// Poll non-blocking waitpid until the child is reaped or `max_ms` elapses.
@@ -443,7 +476,7 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
     }
 }
 
-fn fdMatchesPath(fd: fd_t, path: [:0]const u8) bool {
+pub fn fdMatchesPath(fd: fd_t, path: [:0]const u8) bool {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var st_fd: linux.Statx = undefined;
@@ -861,4 +894,41 @@ test "rotateFileInPlace preserves existing backup on failure and guards mismatch
     try std.testing.expectEqual(@as(?u64, 0), getFileSize(path, null));
     try std.testing.expectEqual(@as(?u64, 10), getFileSize(backup, null));
     try std.testing.expectEqual(@as(?u64, 16), getFileSize(wrong_path, wrong_fd));
+}
+
+test "decodeWaitStatus formats exit/signal and fdMatchesPath detects unlinked replacement" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("exit=42", formatReapStatus(decodeWaitStatus(42 << 8), &buf));
+    try std.testing.expectEqualStrings("sig=9", formatReapStatus(decodeWaitStatus(9), &buf));
+    try std.testing.expectEqualStrings("reaped", formatReapStatus(decodeWaitStatus((5 << 8) | 0x7f), &buf));
+
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_fdmatch_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+    _ = c.unlink(path.ptr);
+    defer _ = c.unlink(path.ptr);
+
+    const fd1 = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer closeFd(fd1);
+    try std.testing.expect(fdMatchesPath(fd1, path));
+
+    // Unlink and recreate at same path -> fd1 no longer matches the new inode.
+    _ = c.unlink(path.ptr);
+    try std.testing.expect(!fdMatchesPath(fd1, path));
+    const fd2 = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer closeFd(fd2);
+    try std.testing.expect(!fdMatchesPath(fd1, path));
+    try std.testing.expect(fdMatchesPath(fd2, path));
 }

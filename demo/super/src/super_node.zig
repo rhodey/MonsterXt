@@ -357,11 +357,11 @@ const SuperNode = struct {
         }
     }
 
-    fn finishDeadChild(self: *SuperNode, pid: sys.pid_t, now: u64) void {
+    fn finishDeadChild(self: *SuperNode, pid: sys.pid_t, now: u64) ?sys.ReapStatus {
         self.killFrozenNow();
         self.workers.killAll(.KILL);
         if (pid > 0) posix.kill(-pid, .KILL) catch {};
-        _ = sys.reapNonBlock(pid);
+        const st = sys.reapNonBlockStatus(pid);
         self.child_pid = null;
         self.child_killing = false;
         self.gate_open = false;
@@ -370,16 +370,39 @@ const SuperNode = struct {
         self.cleanupDeadIpc();
         self.cleanupNodeIpcDirs();
         self.sendDirectorHeartbeat(now);
+        return st;
     }
 
-    fn sendWatchdogFault(self: *SuperNode, detail: []const u8) void {
+    fn faultDest(self: *const SuperNode) sys.SockAddrV4 {
+        return if (self.cfg.kind == .xt)
+            (self.cfg.director_addr orelse self.cfg.out_addr)
+        else
+            self.cfg.out_addr;
+    }
+
+    fn sendFault(self: *SuperNode, kind: []const u8, detail: []const u8) void {
         var buf: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"type\":\"fault\",\"from\":\"{s}\",\"kind\":\"child_watchdog_kill\",\"detail\":\"{s}\"}}",
-            .{ self.cfg.id, detail },
+            "{{\"type\":\"fault\",\"from\":\"{s}\",\"kind\":\"{s}\",\"detail\":\"{s}\"}}",
+            .{ self.cfg.id, kind, detail },
         ) catch return;
-        sys.udpSendTo(self.bridge_udp_fd, msg, self.cfg.out_addr);
+        sys.udpSendTo(self.bridge_udp_fd, msg, self.faultDest());
+    }
+
+    fn sendWatchdogFault(self: *SuperNode, detail: []const u8) void {
+        self.sendFault("child_watchdog_kill", detail);
+    }
+
+    fn reportUnexpectedChildExit(self: *SuperNode, pid: sys.pid_t, status: ?sys.ReapStatus) void {
+        var st_buf: [32]u8 = undefined;
+        const st_str = if (status) |st| sys.formatReapStatus(st, &st_buf) else "unknown";
+        var msg_buf: [128]u8 = undefined;
+        const detail = std.fmt.bufPrint(&msg_buf, "pid={d} {s}", .{ pid, st_str }) catch st_str;
+        std.debug.print("[super-{s}-{s}] child exited unexpectedly ({s}) — respawning\n", .{
+            self.tagPrefix(), self.cfg.id, detail,
+        });
+        self.sendFault("child_unexpected_exit", detail);
     }
 
     /// Sudden power-pull simulation (SIGKILL child, process group, & all workers immediately).
@@ -422,7 +445,7 @@ const SuperNode = struct {
             const deadline = sys.nowMs() + 2200;
             while (sys.nowMs() < deadline) {
                 if (sys.childExitedPeek(pid)) {
-                    self.finishDeadChild(pid, sys.nowMs());
+                    _ = self.finishDeadChild(pid, sys.nowMs());
                     return;
                 }
                 sys.sleepMs(20);
@@ -459,7 +482,10 @@ const SuperNode = struct {
             // If the child already exited normally/intentionally, reap it quietly instead of logging a link error.
             if (sys.childExitedPeek(pid)) {
                 const was_killing = self.child_killing;
-                self.finishDeadChild(pid, now);
+                const st = self.finishDeadChild(pid, now);
+                if (!was_killing and self.node_enabled) {
+                    self.reportUnexpectedChildExit(pid, st);
+                }
                 if (self.node_enabled and self.next_spawn_ms <= now) {
                     const delay = if (was_killing) 75 else self.nextCrashDelayMs(75, now);
                     self.next_spawn_ms = now + delay;
@@ -1069,7 +1095,10 @@ const SuperNode = struct {
             if (self.child_pid) |pid| {
                 if (sys.childExitedPeek(pid)) {
                     const was_killing = self.child_killing;
-                    self.finishDeadChild(pid, now);
+                    const st = self.finishDeadChild(pid, now);
+                    if (!was_killing and self.node_enabled) {
+                        self.reportUnexpectedChildExit(pid, st);
+                    }
                     if (self.node_enabled and self.next_spawn_ms <= now) {
                         const delay = if (was_killing) 75 else self.nextCrashDelayMs(75, now);
                         self.next_spawn_ms = now + delay;

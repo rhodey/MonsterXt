@@ -1050,10 +1050,29 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let diag_notify = health_notify.clone();
     supervisor.on_error(move |err| {
         eprintln!("[{diag_id}/supervisor] {err}");
+        let is_fatal = diag_sup.is_stopped()
+            || err.message.contains("panicked")
+            || matches!(
+                err.code,
+                Some(
+                    Code::RepairNoQuorum
+                        | Code::RepairTimeout
+                        | Code::RepairFailed
+                        | Code::RepairOutcomeTimeout
+                )
+            );
+        let detail = match err.code {
+            Some(code) => format!("[{code:?}] {err}"),
+            None => err.to_string(),
+        };
         diag_sink.emit(&NodeToSim::Fault {
             from: diag_id.clone(),
-            kind: "supervisor_error".into(),
-            detail: err.to_string(),
+            kind: if is_fatal {
+                "supervisor_fatal".into()
+            } else {
+                "supervisor_error".into()
+            },
+            detail,
         });
         if diag_sup.is_stopped() {
             diag_notify.notify_one();
