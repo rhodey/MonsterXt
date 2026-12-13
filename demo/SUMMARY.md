@@ -27,7 +27,7 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 3. **Zig Orchestration Layer (`demo/super/`)**
    - **`super-node`** — One per cluster node (6 locally, or 3 on the Pis + 3 on `mac2`). Supervises its Rust `xt-node` or `ft-node` with dual liveness watchdogs (`5 s` `SuperLink` silence + `15 s` Xt / `45 s` Ft gate-closed), sends `1 s` `--director-addr` heartbeats and unexpected child-exit reports to `demo`, proxies peer RPC frames over TCP or COBS-framed UART, caches latest UDP IMU (`500 ms` TTL) and RF/GCS commands for embedded-style polling (`POLL_REQ`/`POLL_RES`), forwards pushed `TAG_OUT_SEND` messages over UDP to `--out-addr` (with optional `corrupt_out_crc` / `rogue_out` fault injection), and runs the per-node **fault switchboard** (including `wipe_sqlite` and `damage_sqlite` storage faults for Ft).
    - **`flight-bridge`** — Minimal X-Plane 12 hardware adapter (zero child processes). Binds fixed default `--xp-bind 0.0.0.0:49302` (`RREF`/`DREF`/`PREL`/`CMND`), reads X-Plane `RREF` datarefs (`SIM_DATAREFS`) with 30 Hz stall detection/resubscription, fans out 3 independent IMU streams (supporting `corrupt_imu` and `corrupt_imu_crc` injection), verifies each Xt node's `step.c` **output CRC32** and runs a **2-of-3 actuator voter** (`voter.zig`) across `Control` outputs emitted from `GateEvent::Sync` by all 3 Xt nodes before writing X-Plane `DREF` (with `500 ms` stale-control / post-unpause grace and a **30 Hz closed-loop wings-level / pull-out emergency PD fail-safe**), auto-teleports to SF Bay via `PREL`, recovers from crashes/water impacts via `PREL`, sets weather/daylight wrap/Circle view with startup camera distance framing, auto-refuels, auto-unpauses on ready and auto-pauses on exit, and mirrors `sim_state` and Xt messages to `demo`.
-   - **`demo`** — Root show director. Spawns and self-heals the chosen topology (auto-respawning `flight-bridge` and `super-node`s with hang detection, skipping local Xt in `--external-xt` mode and `flight-bridge` in `--no-xplane` smoke tests), monitors cluster blackouts with staggered `XT_RECOVERY_RESTART` and `FT_RECOVERY_RESTART`, writes durable anomalies to `error.txt`, rotates `error.txt`/`log.txt` (`--log-file`) in place at `100 MiB`, runs the simulated 1-radio multi-drop RF bus, Ft-driven airshow scheduler, **24-fault Chaos Director**, live console status, and the embedded HTTP/SSE **OBS Browser Source HUD** server (`hud.zig` + `hud.html` on port `49400`). `step.wasm` boots directly into F-14 `ORBIT` (`9,000 ft`, `350 kt`, `15°` bank), so every RF command carries `mission_seq >= 1` through the normal Ft -> RF -> Xt path.
+   - **`demo`** — Root show director. Spawns and self-heals the chosen topology (auto-respawning `flight-bridge` and `super-node`s with hang detection, skipping local Xt in `--external-xt` mode and `flight-bridge` in `--no-xplane` smoke tests), monitors cluster blackouts with staggered `XT_RECOVERY_RESTART` and `FT_RECOVERY_RESTART` (escalating prolonged Ft blackouts to 3-node `FT_RECOVERY_WIPE`), writes durable anomalies to `error.txt`, rotates `error.txt`/`log.txt` (`--log-file`) in place at `100 MiB`, runs the simulated 1-radio multi-drop RF bus, Ft-driven airshow scheduler, **24-fault Chaos Director**, live console status, and the embedded HTTP/SSE **OBS Browser Source HUD** server (`hud.zig` + `hud.html` on port `49400`). `step.wasm` boots directly into F-14 `ORBIT` (`9,000 ft`, `350 kt`, `15°` bank), so every RF command carries `mission_seq >= 1` through the normal Ft -> RF -> Xt path.
 
 ---
 
@@ -121,8 +121,8 @@ All faults are triggered by `demo` over UDP (`corrupt_imu` / `corrupt_imu_crc` v
 # Headless cluster smoke test (no X-Plane needed)
 ./demo/super/zig-out/bin/demo --no-xplane --chaos --seconds 25
 
-# Running with 3 remote Raspberry Pi Xt super-nodes
-./demo/super/zig-out/bin/demo --external-xt 1=pi1:49101,2=pi2:49101,3=pi3:49101 --chaos
+# Running with 3 remote Raspberry Pi Xt super-nodes (IPv4:PORT)
+./demo/super/zig-out/bin/demo --external-xt 1=<pi1-ip>:49101,2=<pi2-ip>:49101,3=<pi3-ip>:49101 --chaos
 ```
 
 ---
@@ -133,7 +133,7 @@ With MonsterXt run survival across leader failover enabled, none of the single-n
 
 1. **Flight-envelope guards in `step.c` (carry forward for polish):**
    - `PHASE_ENTRY` immediately aborts to `ORBIT` if stalling (`< 185 kt`) or inverted (`>= 60°`), and times out after `6 s` if airspeed has not reached `min_ias` (`260 kt` for rolls, `280 kt` for high-G turns, `310 kt` for loops) or attitude has not stabilized wings-level. Tuning `demo` scheduling (e.g. requiring sufficient airspeed before dispatching a stunt) or relaxing entry pitch/speed thresholds will minimize these aborts.
-   - Hard altitude box (`< 4,500 ft` or `> 24,000 ft`) and overspeed (`> 520 kt`) safety guards. Keeping maneuver sizing and recovery well inside the `[7,000, 12,000] ft` start box avoids tripping these during normal shows.
+   - Hard altitude box (`< 4,500 ft` or `> 24,000 ft`), overspeed (`> 520 kt`), and in-maneuver low-speed departure (`< 95 kt` loops, `< 145–155 kt` rolls/turns) safety guards. Keeping maneuver sizing and recovery well inside the `[7,000, 12,000] ft` start box avoids tripping these during normal shows.
 2. **Host-level simultaneous quorum loss (mostly mitigated by `800 ms` laptop `local_timeout`):**
    - A host CPU stall long enough to trip `local_timeout` on 2+ local Xt nodes at once restarts the quorum into a fresh run (`seq = 1`, resetting `step.wasm` to `ORBIT/IDLE`). Moving Xt to dedicated Raspberry Pi nodes eliminates shared-laptop CPU contention.
 3. **`CORRUPT IMU` with sparse per-tick sample arrival (mostly mitigated by healthy node timing):**
