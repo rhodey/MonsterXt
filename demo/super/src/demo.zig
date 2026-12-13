@@ -85,7 +85,6 @@ const BRIDGE_FT_PORT: u16 = 49200;
 const DIRECTOR_UDP_PORT: u16 = 49300;
 const BRIDGE_CTRL_PORT: u16 = 49301;
 const SUPER_HANG_WATCHDOG_MS: u64 = 6_000;
-const ORPHAN_KILL_GRACE_MS: u64 = 1_600;
 
 fn modeName(mode: u32) []const u8 {
     return switch (mode) {
@@ -642,15 +641,12 @@ const SuperSlot = struct {
     child_bin: []const u8,
     extra_flag: []const u8,
     extra_val: []const u8,
-    local_port: u16,
     bridge_bind_port: u16,
     out_target_port: u16,
     tcp_base_port: u16,
     spawned_idx: usize = 0,
     next_spawn_ms: u64 = 0,
     last_hb_ms: u64 = 0,
-    last_child_pid: sys.pid_t = 0,
-    orphan_kill_sent_ms: u64 = 0,
     killing: bool = false,
     spawned_at_ms: u64 = 0,
     crash_streak: u8 = 0,
@@ -676,14 +672,12 @@ fn spawnSuperNode(
     child_bin: []const u8,
     extra_flag: []const u8,
     extra_val: []const u8,
-    local_port: u16,
     bridge_bind_port: u16,
     out_target_port: u16,
     tcp_base_port: u16,
     laptop_timeouts: bool,
     parent_rd_fd: sys.fd_t,
 ) !sys.pid_t {
-    var local_port_s: [16]u8 = undefined;
     var bridge_bind_s: [32]u8 = undefined;
     var out_addr_s: [32]u8 = undefined;
     var director_addr_s: [32]u8 = undefined;
@@ -691,7 +685,6 @@ fn spawnSuperNode(
     var parent_fd_s: [16]u8 = undefined;
     var peer_s: [2][48]u8 = undefined;
 
-    const lp = try std.fmt.bufPrint(&local_port_s, "{d}", .{local_port});
     const bb = try std.fmt.bufPrint(&bridge_bind_s, "127.0.0.1:{d}", .{bridge_bind_port});
     const oa = try std.fmt.bufPrint(&out_addr_s, "127.0.0.1:{d}", .{out_target_port});
     const da = try std.fmt.bufPrint(&director_addr_s, "127.0.0.1:{d}", .{DIRECTOR_UDP_PORT});
@@ -707,7 +700,6 @@ fn spawnSuperNode(
         "--id",            id,
         "--child-bin",     child_bin,
         extra_flag,        extra_val,
-        "--local-port",    lp,
         "--bridge-bind",   bb,
         "--out-addr",      oa,
         "--director-addr", da,
@@ -811,11 +803,11 @@ fn cleanupDemoTmpDirs(io: std.Io) void {
     }
 }
 
-fn stopAll(pids: []sys.pid_t, super_slots: []const SuperSlot) void {
+fn stopAll(pids: []sys.pid_t) void {
     for (pids) |pid| {
         if (pid > 0) sys.killPid(pid, .TERM);
     }
-    const deadline = sys.nowMs() + 3800;
+    const deadline = sys.nowMs() + 3200;
     while (sys.nowMs() < deadline) {
         var alive: usize = 0;
         for (pids) |*pid| {
@@ -829,14 +821,8 @@ fn stopAll(pids: []sys.pid_t, super_slots: []const SuperSlot) void {
         if (alive == 0) return;
         sys.sleepMs(25);
     }
-    for (pids, 0..) |*pid, idx| {
+    for (pids) |*pid| {
         if (pid.* > 0) {
-            for (super_slots) |slot| {
-                if (slot.spawned_idx == idx and slot.last_child_pid > 0 and sys.processGroupAlive(slot.last_child_pid)) {
-                    posix.kill(-slot.last_child_pid, .KILL) catch {};
-                    sys.killPid(slot.last_child_pid, .KILL);
-                }
-            }
             sys.killPid(pid.*, .KILL);
         }
     }
@@ -994,7 +980,7 @@ pub fn main(init: std.process.Init) !void {
     var super_slot_count: usize = 0;
     var spawned: std.ArrayList(sys.pid_t) = .empty;
     defer {
-        stopAll(spawned.items, super_slots[0..super_slot_count]);
+        stopAll(spawned.items);
         spawned.deinit(alloc);
         cleanupDemoTmpDirs(io);
     }
@@ -1028,7 +1014,6 @@ pub fn main(init: std.process.Init) !void {
                 .child_bin = xt_bin,
                 .extra_flag = "--wasm",
                 .extra_val = wasm_path,
-                .local_port = @intCast(34101 + idx),
                 .bridge_bind_port = @intCast(49101 + idx),
                 .out_target_port = xt_push_port,
                 .tcp_base_port = 32401,
@@ -1045,7 +1030,6 @@ pub fn main(init: std.process.Init) !void {
                 slot.child_bin,
                 slot.extra_flag,
                 slot.extra_val,
-                slot.local_port,
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
@@ -1079,7 +1063,6 @@ pub fn main(init: std.process.Init) !void {
                 .child_bin = ft_bin,
                 .extra_flag = "--data-dir",
                 .extra_val = data_dir,
-                .local_port = @intCast(34201 + idx),
                 .bridge_bind_port = @intCast(49201 + idx),
                 .out_target_port = BRIDGE_FT_PORT,
                 .tcp_base_port = 33401,
@@ -1096,7 +1079,6 @@ pub fn main(init: std.process.Init) !void {
                 slot.child_bin,
                 slot.extra_flag,
                 slot.extra_val,
-                slot.local_port,
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
@@ -1522,8 +1504,6 @@ pub fn main(init: std.process.Init) !void {
                         const cur_pid = spawned.items[slot.spawned_idx];
                         if (cur_pid <= 0 or slot.killing or m.super_pid != cur_pid) break;
                         slot.last_hb_ms = t;
-                        slot.last_child_pid = if (m.child_pid > 0) @intCast(m.child_pid) else 0;
-                        if (slot.last_child_pid == 0) slot.orphan_kill_sent_ms = 0;
                         break;
                     }
                 }
@@ -1810,13 +1790,7 @@ pub fn main(init: std.process.Init) !void {
                     logError("BRIDGE_EXIT flight-bridge hung (>{d}s no bridge rx, pid={d}) — killing & respawning", .{ bridge_hang_ms / 1000, bpid });
                     logCallout("[demo] flight-bridge hung (pid={d}) — killing & respawning", .{bpid});
                     sys.killPid(bpid, .KILL);
-                    if (sys.reapBlockingBounded(bpid, 200)) {
-                        spawned.items[bslot] = 0;
-                        bridge_killing = false;
-                        next_bridge_spawn_ms = t +| nextBackoffMs(250, &bridge_crash_streak, bridge_spawned_at_ms, t);
-                    } else {
-                        bridge_killing = true;
-                    }
+                    bridge_killing = true;
                     last_bridge_rx_ms = t;
                 }
             }
@@ -1847,18 +1821,6 @@ pub fn main(init: std.process.Init) !void {
                     slot.killing = false;
                     spawned.items[slot.spawned_idx] = 0;
                     slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.spawned_at_ms, t);
-                    if (slot.last_child_pid > 0 and sys.processGroupAlive(slot.last_child_pid)) {
-                        if (was_killing or !sys.pidAlive(slot.last_child_pid)) {
-                            posix.kill(-slot.last_child_pid, .KILL) catch {};
-                            sys.killPid(slot.last_child_pid, .KILL);
-                        } else {
-                            sys.killPid(slot.last_child_pid, .TERM);
-                        }
-                        slot.orphan_kill_sent_ms = t;
-                    } else {
-                        slot.last_child_pid = 0;
-                        slot.orphan_kill_sent_ms = 0;
-                    }
                     if (!was_killing) {
                         var st_buf: [32]u8 = undefined;
                         const st_str = sys.formatReapStatus(st, &st_buf);
@@ -1870,51 +1832,20 @@ pub fn main(init: std.process.Init) !void {
                         });
                     }
                 } else if (slot.killing) {
-                    if (slot.last_child_pid > 0 and sys.processGroupAlive(slot.last_child_pid)) {
-                        posix.kill(-slot.last_child_pid, .KILL) catch {};
-                        sys.killPid(slot.last_child_pid, .KILL);
-                    }
                     sys.killPid(spid, .KILL);
                 } else if ((t -| slot.last_hb_ms) >= SUPER_HANG_WATCHDOG_MS) {
-                    logError("SUPER_HANG {s}-{s} silent >6s (pid={d} child={d}) — killing & respawning", .{
-                        slot.kind, slot.id, spid, slot.last_child_pid,
+                    logError("SUPER_HANG {s}-{s} silent >6s (pid={d}) — killing & respawning", .{
+                        slot.kind, slot.id, spid,
                     });
                     logCallout("[demo] {s}-{s} super-node hung (pid={d}) — killing & respawning", .{
                         slot.kind, slot.id, spid,
                     });
-                    if (slot.last_child_pid > 0 and sys.processGroupAlive(slot.last_child_pid)) {
-                        posix.kill(-slot.last_child_pid, .KILL) catch {};
-                        sys.killPid(slot.last_child_pid, .KILL);
-                    }
                     sys.killPid(spid, .KILL);
-                    if (sys.reapBlockingBounded(spid, 200)) {
-                        spawned.items[slot.spawned_idx] = 0;
-                        slot.killing = false;
-                        slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.spawned_at_ms, t);
-                    } else {
-                        slot.killing = true;
-                    }
+                    slot.killing = true;
                     slot.last_hb_ms = t;
-                    slot.orphan_kill_sent_ms = t;
                 }
             }
             if (spawned.items[slot.spawned_idx] == 0 and t >= slot.next_spawn_ms) {
-                if (slot.last_child_pid > 0) {
-                    if (sys.processGroupAlive(slot.last_child_pid)) {
-                        if (!sys.pidAlive(slot.last_child_pid) or
-                            (slot.orphan_kill_sent_ms > 0 and (t -| slot.orphan_kill_sent_ms) >= ORPHAN_KILL_GRACE_MS))
-                        {
-                            posix.kill(-slot.last_child_pid, .KILL) catch {};
-                            sys.killPid(slot.last_child_pid, .KILL);
-                        } else if (slot.orphan_kill_sent_ms == 0) {
-                            sys.killPid(slot.last_child_pid, .TERM);
-                            slot.orphan_kill_sent_ms = t;
-                        }
-                        continue;
-                    }
-                    slot.last_child_pid = 0;
-                    slot.orphan_kill_sent_ms = 0;
-                }
                 if (spawnSuperNode(
                     alloc,
                     io,
@@ -1925,7 +1856,6 @@ pub fn main(init: std.process.Init) !void {
                     slot.child_bin,
                     slot.extra_flag,
                     slot.extra_val,
-                    slot.local_port,
                     slot.bridge_bind_port,
                     slot.out_target_port,
                     slot.tcp_base_port,

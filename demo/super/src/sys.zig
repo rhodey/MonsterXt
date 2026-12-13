@@ -344,6 +344,36 @@ pub const LifelinePipe = struct {
     }
 };
 
+extern "c" fn socketpair(domain: c_int, sock_type: c_int, protocol: c_int, sv: *[2]fd_t) c_int;
+
+pub const SocketPair = struct {
+    parent: fd_t,
+    child: fd_t,
+
+    pub fn open() !SocketPair {
+        var fds: [2]fd_t = .{ -1, -1 };
+        if (socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds) != 0) {
+            return error.SocketPairFailed;
+        }
+        errdefer {
+            if (fds[0] >= 0) closeFd(fds[0]);
+            if (fds[1] >= 0) closeFd(fds[1]);
+        }
+        try setCloExec(fds[0]);
+        try setCloExec(fds[1]);
+        try setNonBlock(fds[0]);
+        try setNonBlock(fds[1]);
+        return .{ .parent = fds[0], .child = fds[1] };
+    }
+
+    pub fn close(self: *SocketPair) void {
+        if (self.parent >= 0) closeFd(self.parent);
+        if (self.child >= 0) closeFd(self.child);
+        self.parent = -1;
+        self.child = -1;
+    }
+};
+
 pub fn parentPipeClosed(fd: fd_t, revents: i16) bool {
     if ((revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) return true;
     if ((revents & posix.POLL.IN) != 0) {
@@ -1111,4 +1141,60 @@ test "LifelinePipe inherit_files, pgid=0, pidInProcessGroup, and waitProcessGrou
 
     closeFd(pipe.rd);
     pipe.rd = -1;
+}
+
+test "SocketPair supports bidirectional I/O, inherit_files, and EOF on parent close" {
+    var sp = try SocketPair.open();
+    defer sp.close();
+
+    try std.testing.expect((c.fcntl(sp.parent, posix.F.GETFD) & @as(c_int, posix.FD_CLOEXEC)) != 0);
+    try std.testing.expect((c.fcntl(sp.child, posix.F.GETFD) & @as(c_int, posix.FD_CLOEXEC)) != 0);
+
+    // Bidirectional transfer across the raw socketpair before closing parent end.
+    try std.testing.expectEqual(WriteResult{ .bytes = 4 }, fdWrite(sp.parent, "ping"));
+    var rbuf: [16]u8 = undefined;
+    try std.testing.expectEqual(ReadResult{ .bytes = 4 }, fdRead(sp.child, &rbuf));
+    try std.testing.expectEqualStrings("ping", rbuf[0..4]);
+
+    // Clear O_NONBLOCK on child fd for blocking shell `read` in this test.
+    const child_fl = c.fcntl(sp.child, posix.F.GETFL);
+    try std.testing.expect(child_fl >= 0);
+    const nb_bit: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+    try std.testing.expect(c.fcntl(sp.child, posix.F.SETFL, child_fl & ~nb_bit) >= 0);
+
+    var fd_arg_buf: [16]u8 = undefined;
+    const fd_arg = try std.fmt.bufPrint(&fd_arg_buf, "{d}", .{sp.child});
+
+    const child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "exec 0<&- ; printf 'ok' >&\"$1\" ; read dummy <&\"$1\" ; exit 0",
+            "sh",
+            fd_arg,
+        },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+        .inherit_files = &.{.{ .handle = sp.child, .flags = .{ .nonblocking = false } }},
+    });
+    const pid = child.id orelse return error.SpawnNoPid;
+
+    // Close child end in parent so parent's close of sp.parent delivers EOF to the child.
+    closeFd(sp.child);
+    sp.child = -1;
+
+    var pfd: [1]posix.pollfd = .{.{ .fd = sp.parent, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd, 2000);
+    var reply: [8]u8 = undefined;
+    try std.testing.expectEqual(ReadResult{ .bytes = 2 }, fdRead(sp.parent, &reply));
+    try std.testing.expectEqualStrings("ok", reply[0..2]);
+    try std.testing.expect(!childExitedPeek(pid));
+
+    closeFd(sp.parent);
+    sp.parent = -1;
+
+    try std.testing.expect(reapBlockingBounded(pid, 2000));
+    try std.testing.expect(waitProcessGroupGone(pid, 500));
 }

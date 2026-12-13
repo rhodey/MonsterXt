@@ -45,7 +45,7 @@ remote_stop_previous() {
             echo \"Stopping previous detached demo (pid=\$pid)...\"
             kill -TERM \"\$pid\" 2>/dev/null || true
             i=0
-            while [ \"\$i\" -lt 60 ]; do
+            while [ \"\$i\" -lt 80 ]; do
                 if ! kill -0 \"\$pid\" 2>/dev/null; then
                     break
                 fi
@@ -53,7 +53,7 @@ remote_stop_previous() {
                 i=\$((i + 1))
             done
             if kill -0 \"\$pid\" 2>/dev/null; then
-                echo \"Demo did not exit within 6s; sending SIGKILL...\"
+                echo \"Demo did not exit within 8s; sending SIGKILL...\"
                 kill -KILL \"\$pid\" 2>/dev/null || true
                 sleep 0.2
             fi
@@ -61,7 +61,7 @@ remote_stop_previous() {
             echo \"Stopping previous detached demo (found via pgrep)...\"
             pkill -TERM -f 'demo/super/zig-out/bin/demo' 2>/dev/null || true
             i=0
-            while [ \"\$i\" -lt 60 ]; do
+            while [ \"\$i\" -lt 80 ]; do
                 if ! pgrep -f 'demo/super/zig-out/bin/demo' >/dev/null 2>&1; then
                     break
                 fi

@@ -84,6 +84,14 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    const super_node_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/super_node.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(wire_tests).step);
@@ -91,4 +99,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(voter_tests).step);
     test_step.dependOn(&b.addRunArtifact(hud_tests).step);
     test_step.dependOn(&b.addRunArtifact(sys_tests).step);
+    test_step.dependOn(&b.addRunArtifact(super_node_tests).step);
 }

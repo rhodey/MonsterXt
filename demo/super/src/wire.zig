@@ -9,7 +9,8 @@ pub const TAG_POLL_REQ: u8 = 0x03; // payload: empty
 pub const TAG_POLL_RES: u8 = 0x04; // payload: JSON (PollXtReply or PollFtReply)
 pub const TAG_OUT_SEND: u8 = 0x05; // payload: JSON forwarded to --out-addr over UDP
 pub const TAG_WORKER_PIDS: u8 = 0x06; // payload: JSON (WorkerPids)
-pub const TAG_PING: u8 = 0x07; // payload: empty (1s child keepalive)
+pub const TAG_PING: u8 = 0x07; // payload: [gate_open: u8] (1s child keepalive)
+pub const TAG_PONG: u8 = 0x08; // payload: empty (super-node keepalive reply)
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (matches superlink.rs; room for multi-hour SQLite DB1/DB2 repair snapshots)
 
@@ -108,29 +109,36 @@ pub const StreamBuf = struct {
         }
     }
 
+    pub const ReadStatus = enum {
+        ok,
+        eof,
+        err,
+    };
+
     /// Drain available bytes from a non-blocking stream fd into `rx`.
-    /// Returns false if the peer closed or errored.
-    pub fn readFromFd(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t) bool {
+    /// Returns `.eof` if the peer closed cleanly (after appending any available bytes to `rx`),
+    /// or `.err` on read/overflow error.
+    pub fn readFromFd(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t) ReadStatus {
         return self.readFromFdOpts(alloc, fd, false);
     }
 
     /// Drain available bytes from a non-blocking UART tty fd into `rx`.
     /// On Linux with VMIN=0/VTIME=0, read() returns 0 when idle rather than EAGAIN.
-    pub fn readFromUartFd(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t) bool {
+    pub fn readFromUartFd(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t) ReadStatus {
         return self.readFromFdOpts(alloc, fd, true);
     }
 
-    fn readFromFdOpts(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t, eof_is_empty: bool) bool {
+    fn readFromFdOpts(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t, eof_is_empty: bool) ReadStatus {
         var tmp: [8192]u8 = undefined;
         while (true) {
             switch (sys.fdRead(fd, &tmp)) {
                 .bytes => |n| {
-                    if (self.rx.items.len + n > MAX_FRAME_BYTES * 2) return false;
-                    self.rx.appendSlice(alloc, tmp[0..n]) catch return false;
+                    if (self.rx.items.len + n > MAX_FRAME_BYTES * 2) return .err;
+                    self.rx.appendSlice(alloc, tmp[0..n]) catch return .err;
                 },
-                .would_block => return true,
-                .eof => return eof_is_empty,
-                .err => return false,
+                .would_block => return .ok,
+                .eof => return if (eof_is_empty) .ok else .eof,
+                .err => return .err,
             }
         }
     }
@@ -362,4 +370,28 @@ test "maybeShrink releases oversized empty or small-tail buffers and retains lar
     buf.rx.clearRetainingCapacity();
     buf.maybeShrink(gpa);
     try std.testing.expectEqual(@as(usize, 0), buf.rx.capacity);
+}
+
+test "readFromFd returns .eof while preserving trailing frames for popLenFrame" {
+    const gpa = std.testing.allocator;
+    var sp = try sys.SocketPair.open();
+    defer sp.close();
+
+    var writer_buf: StreamBuf = .{};
+    defer writer_buf.deinit(gpa);
+    try writer_buf.pushSuperFrame(gpa, TAG_OUT_SEND, "{\"kind\":\"supervisor_fatal\"}");
+    try std.testing.expect(writer_buf.flushToFd(sp.child));
+    sys.closeFd(sp.child);
+    sp.child = -1;
+
+    var reader_buf: StreamBuf = .{};
+    defer reader_buf.deinit(gpa);
+    try std.testing.expectEqual(StreamBuf.ReadStatus.eof, reader_buf.readFromFd(gpa, sp.parent));
+
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(gpa);
+    try std.testing.expect(try reader_buf.popLenFrame(gpa, &frame));
+    try std.testing.expectEqual(TAG_OUT_SEND, frame.items[0]);
+    try std.testing.expectEqualStrings("{\"kind\":\"supervisor_fatal\"}", frame.items[1..]);
+    try std.testing.expect(!try reader_buf.popLenFrame(gpa, &frame));
 }

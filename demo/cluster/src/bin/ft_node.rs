@@ -476,12 +476,16 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     let owner_id = args.id.clone();
     let owner_role = args.role.clone();
     let owner = async {
-        if let Err(err) = proc.run(receiver).await {
-            eprintln!("[ft-{owner_id}/{owner_role}] stopped: {err}");
-        }
-        // Stay alive until Supervisor closes the lifetime pipe so Gate receives
-        // any final RepairStartup / error reply before child exit is observed.
-        std::future::pending::<Result<()>>().await
+        let exit_err = match proc.run(receiver).await {
+            Ok(()) => error(format!("{owner_role} stopped unexpectedly")),
+            Err(err) => {
+                eprintln!("[ft-{owner_id}/{owner_role}] stopped: {err}");
+                err
+            }
+        };
+        // Briefly allow Gate to read any final RepairStartup / error reply over IPC before exit.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Err(exit_err)
     };
     let network = async {
         loop {
@@ -526,12 +530,16 @@ async fn run_apply_child(args: ChildArgs) -> Result<()> {
     let (incoming, receiver) = mpsc::channel(1024);
     let owner_id = args.id.clone();
     let owner = async {
-        if let Err(err) = apply.run(receiver, local_send).await {
-            eprintln!("[ft-{owner_id}/apply] stopped: {err}");
-        }
-        // Stay alive until Supervisor closes the lifetime pipe so Gate receives
-        // any final error/repair reply cleanly.
-        std::future::pending::<Result<()>>().await
+        let exit_err = match apply.run(receiver, local_send).await {
+            Ok(()) => error("apply stopped unexpectedly"),
+            Err(err) => {
+                eprintln!("[ft-{owner_id}/apply] stopped: {err}");
+                err
+            }
+        };
+        // Briefly allow Gate to read any final error/repair reply over IPC before exit.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Err(exit_err)
     };
     let network = async {
         loop {
@@ -620,7 +628,7 @@ async fn setup_attempt(
             "hot crash-restart loop (>=6 attempts in 10s) — exiting for super-node backoff"
                 .to_string();
         eprintln!("[ft-{id}/supervisor] {detail}");
-        sink.emit(&FtToSim::Fault {
+        sink.emit_priority(&FtToSim::Fault {
             from: id,
             kind: "ft_supervisor_fatal".into(),
             detail,
@@ -1021,6 +1029,17 @@ impl EventSink {
             EventSink::Super(link) => link.send_out(msg),
         }
     }
+
+    fn emit_priority(&self, msg: &FtToSim) {
+        match self {
+            EventSink::Udp(sock, addr) => {
+                if let Ok(bytes) = serde_json::to_vec(msg) {
+                    let _ = sock.send_to(&bytes, addr);
+                }
+            }
+            EventSink::Super(link) => link.send_out_priority(msg),
+        }
+    }
 }
 
 fn state_str(s: &State) -> &'static str {
@@ -1035,6 +1054,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let mut id = String::new();
     let mut data_dir = PathBuf::new();
     let mut super_addr: Option<String> = None;
+    let mut super_fd: Option<RawFd> = None;
     let mut peers_spec = String::new();
     let mut sim_bind = String::new();
     let mut sim_addr_str = String::new();
@@ -1053,6 +1073,16 @@ async fn run_parent(args: &[String]) -> Result<()> {
             "--super-addr" => {
                 i += 1;
                 super_addr = Some(args.get(i).cloned().unwrap_or_default());
+            }
+            "--super-fd" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| error("missing --super-fd value"))?;
+                let fd: RawFd = raw
+                    .parse()
+                    .map_err(|_| error(format!("invalid --super-fd: {raw}")))?;
+                super_fd = Some(fd);
             }
             "--peers" => {
                 i += 1;
@@ -1077,7 +1107,20 @@ async fn run_parent(args: &[String]) -> Result<()> {
     let _data_lock = acquire_data_dir_lock(&data_dir)?;
 
     let (cluster_mode, sink, super_link_opt, mut super_tasks, udp_rx_opt) =
-        if let Some(ref addr) = super_addr {
+        if let Some(fd) = super_fd {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            }
+            let (link, tasks) = SuperLink::from_fd(fd)?;
+            (
+                ClusterMode::SuperProxy(link.clone()),
+                EventSink::Super(link.clone()),
+                Some(link),
+                Some(tasks),
+                None,
+            )
+        } else if let Some(ref addr) = super_addr {
             let (link, tasks) = SuperLink::connect(addr).await?;
             (
                 ClusterMode::SuperProxy(link.clone()),
@@ -1158,7 +1201,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
             Some(code) => format!("[{code:?}] {err}"),
             None => err.to_string(),
         };
-        diag_sink.emit(&FtToSim::Fault {
+        let msg = FtToSim::Fault {
             from: diag_id.clone(),
             kind: if is_fatal {
                 "ft_supervisor_fatal".into()
@@ -1166,7 +1209,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 "ft_supervisor_error".into()
             },
             detail,
-        });
+        };
+        if is_fatal {
+            diag_sink.emit_priority(&msg);
+        } else {
+            diag_sink.emit(&msg);
+        }
         if diag_sup.is_stopped() {
             diag_notify.notify_one();
         }
@@ -1269,6 +1317,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         let mut ticker = tokio::time::interval(Duration::from_millis(250));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick_count: u8 = 0;
+        let mut link_failed_logged = false;
         loop {
             let send_now = tokio::select! {
                 _ = ticker.tick() => {
@@ -1288,7 +1337,10 @@ async fn run_parent(args: &[String]) -> Result<()> {
             }
             if send_now && let Some(ref link) = health_link {
                 let gate_open = health_gate.borrow().as_ref().is_some_and(|g| g.is_open());
-                link.send_health(gate_open);
+                if !link.send_health(gate_open) && !link_failed_logged {
+                    link_failed_logged = true;
+                    eprintln!("[ft-{health_id}] SuperLink health check failed — closing link");
+                }
             }
         }
     });
@@ -1343,7 +1395,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
         if !health_done {
             health_task.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_millis(1200), supervisor.close(false)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(1000), supervisor.close(false)).await;
         if !open_driver_done
             && tokio::time::timeout(Duration::from_millis(300), &mut driver_task)
                 .await
@@ -1351,11 +1403,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
         {
             driver_task.abort();
         }
-        if let Some(ref link) = super_link_opt {
-            link.shutdown();
-        }
-        if let Some(tasks) = super_tasks {
-            tasks.abort();
+        if let (Some(link), Some(tasks)) = (super_link_opt.as_ref(), super_tasks.take()) {
+            link.shutdown_graceful(tasks, Duration::from_millis(100)).await;
         }
         return open_driver_err.map_or(Ok(()), Err);
     }
@@ -1568,14 +1617,14 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if !health_done {
         health_task.abort();
     }
-    let closed = match tokio::time::timeout(Duration::from_millis(1200), supervisor.close(false)).await {
+    let closed = match tokio::time::timeout(Duration::from_millis(1000), supervisor.close(false)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => {
             eprintln!("[ft-{id}] supervisor.close(false) failed: {err}");
             Err(err)
         }
         Err(_) => {
-            eprintln!("[ft-{id}] supervisor.close(false) timed out after 1200ms");
+            eprintln!("[ft-{id}] supervisor.close(false) timed out after 1000ms");
             Err(error("supervisor.close(false) timed out"))
         }
     };
@@ -1591,11 +1640,8 @@ async fn run_parent(args: &[String]) -> Result<()> {
             }
         }
     }
-    if let Some(ref link) = super_link_opt {
-        link.shutdown();
-    }
-    if let Some(tasks) = super_tasks {
-        tasks.abort();
+    if let (Some(link), Some(tasks)) = (super_link_opt.as_ref(), super_tasks.take()) {
+        link.shutdown_graceful(tasks, Duration::from_millis(100)).await;
     }
     if let Some(err) = driver_join_err.or(task_exited_err) {
         return Err(err);
@@ -1639,7 +1685,7 @@ fn main() -> Result<()> {
 
         LocalSet::new().run_until(run_parent(&args)).await
     });
-    rt.shutdown_timeout(Duration::from_millis(200));
+    rt.shutdown_timeout(Duration::from_millis(150));
     res
 }
 
