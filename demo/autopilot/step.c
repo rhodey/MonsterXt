@@ -347,6 +347,11 @@ static void handle_command(const struct command_input *cmd) {
 
     if (cmd->mode == MODE_ORBIT) {
         state.phase = PHASE_IDLE;
+        /* Explicit ORBIT reset clears accumulated PID integrators (e.g. post-crash teleport). */
+        state.roll_rate_int = 0.0f;
+        state.pitch_rate_int = 0.0f;
+        state.vsi_int = 0.0f;
+        state.ias_int = 0.0f;
         if (cmd->param_deg != 0.0f) {
             state.orbit_bank_deg = clampf(cmd->param_deg, -45.0f, 45.0f);
         } else {
@@ -507,21 +512,22 @@ static void fly_stabilized(
     float target_p = clampf(1.5f * roll_err, -max_p, max_p);
 
     float target_pitch_deg;
-    if (s->ias_kt < stall_low) {
+    if (inverted) {
+        /* Unload elevator and roll wings-level past 60 deg bank/inverted *before* applying any
+           earth-frame pitch target (stall or dive), avoiding reversed body-pitch input while
+           upside down. Full throttle still engages below 175 kt below. */
+        target_pitch_deg = s->pitch_deg;
+        max_q = 0.0f;
+        state.vsi_int = 0.0f;
+    } else if (s->ias_kt < stall_low) {
         target_pitch_deg = -4.0f;
         state.vsi_int = 0.0f;
     } else if (s->ias_kt < stall_high) {
         target_pitch_deg = 0.0f;
         state.vsi_int *= 0.95f;
-    } else if (steep_dive && !inverted) {
+    } else if (steep_dive) {
         target_pitch_deg = 12.0f;
         max_q = 42.0f;
-        state.vsi_int = 0.0f;
-    } else if (steep_dive || inverted) {
-        /* Unload elevator and roll wings-level past 60 deg bank/inverted (even before pitch
-           drops below dive_limit), avoiding pulling deeper toward ground while upside down. */
-        target_pitch_deg = s->pitch_deg;
-        max_q = 0.0f;
         state.vsi_int = 0.0f;
     } else {
         float target_vsi = clampf(alt_err * alt_kp, -max_desc_vsi, max_climb_vsi);
@@ -681,6 +687,23 @@ static void fly_aerobatic(
     }
 
     if (state.phase == PHASE_EXEC) {
+        /* Low-speed departure guard (non-dive stunts). Thresholds stay safely below natural
+           aerobatic deceleration — in particular MODE_LOOP only aborts on a genuine tail-slide
+           (< 95 kt) so normal 120-170 kt vertical loop apexes never false-abort. */
+        if (state.mode != MODE_DIVE) {
+            float stall_abort_ias = (state.mode == MODE_LOOP) ? 95.0f
+                : ((state.mode == MODE_HIGH_G_TURN) ? 155.0f
+                    : ((state.mode == MODE_BARREL_ROLL) ? 145.0f : 150.0f));
+            if (s->ias_kt < stall_abort_ias) {
+                state.phase = PHASE_RECOVER;
+                state.maneuver_timer = 0.0f;
+                state.vsi_int = 0.0f;
+                float recover_bank = geofence_bank(s, 0.0f, 25.0f);
+                fly_stabilized(s, dt, recover_bank, out_roll, out_pitch, out_yaw, out_thr);
+                return;
+            }
+        }
+
         float target_p = 0.0f;
         float target_q = 0.0f;
         float target_r = 0.0f;
@@ -755,11 +778,14 @@ static void fly_aerobatic(
             done_deg = 1e9f;
         } else {
             /* MODE_LOOP: brisk body-rate pull-up over the top with zero gimbal-lock issues;
-               cut throttle to idle over the top so backside airspeed stays crisp for dive exit. */
+               keep full thrust over the top if airspeed is below 220 kt, otherwise cut to idle
+               on the backside so dive exit speed stays crisp. */
             target_p = 0.0f;
             target_q = 28.0f;
-            thr = (state.maneuver_accum < 165.0f) ? 1.0f : 0.02f;
-            state.maneuver_accum += s->pitch_rate_dps * dt;
+            thr = (state.maneuver_accum < 165.0f || s->ias_kt < 220.0f) ? 1.0f : 0.02f;
+            if (s->pitch_rate_dps > 0.0f) {
+                state.maneuver_accum += s->pitch_rate_dps * dt;
+            }
             done_deg = 340.0f;
         }
 

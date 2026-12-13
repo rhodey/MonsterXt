@@ -265,6 +265,15 @@ const SuperNode = struct {
         sys.cleanupShmPrefix(self.io, shm_pfx);
     }
 
+    fn clearPeripheralQueues(self: *SuperNode) void {
+        self.latest_imu_len = 0;
+        self.latest_imu_ms = 0;
+        for (self.rf_cmd_queue.items) |s| self.alloc.free(s);
+        self.rf_cmd_queue.clearRetainingCapacity();
+        for (self.ft_cmd_queue.items) |s| self.alloc.free(s);
+        self.ft_cmd_queue.clearRetainingCapacity();
+    }
+
     fn resetChildTicks(self: *SuperNode) void {
         self.rx_seen_this_tick = false;
         self.rx_silent_ticks = 0;
@@ -395,6 +404,7 @@ const SuperNode = struct {
         self.child_eof_reason = "";
         self.resetChildTicks();
         self.dropChildSocket();
+        self.clearPeripheralQueues();
         // Once `pid` is reaped, never re-send kill(-draining_pgid, .KILL) (avoids PID reuse hazard):
         // every worker already received SIGKILL before reap; only wait for pgroup & flock to drain.
         if ((pid > 0 and sys.processGroupAlive(pid)) or self.isNodeLockHeld()) {
@@ -451,6 +461,7 @@ const SuperNode = struct {
     /// Sudden power-pull simulation (SIGKILL child process group immediately, non-blocking reap).
     fn beginKillChild(self: *SuperNode, restart_ms: ?u64, now: u64) void {
         self.dropChildSocket();
+        self.clearPeripheralQueues();
         self.gate_open = false;
         self.gate_open_ticks = 0;
         self.gate_closed_ticks = 0;
@@ -1045,6 +1056,7 @@ const SuperNode = struct {
             .ignore_unknown_fields = true,
         }) catch return;
         if (std.mem.eql(u8, msg.type, "imu")) {
+            if (self.child_state != .running) return;
             if (raw.len <= self.latest_imu_buf.len) {
                 @memcpy(self.latest_imu_buf[0..raw.len], raw);
                 self.latest_imu_len = raw.len;
@@ -1053,6 +1065,7 @@ const SuperNode = struct {
             return;
         }
         if (std.mem.eql(u8, msg.type, "command")) {
+            if (self.child_state != .running) return;
             if (self.rf_cmd_queue.items.len >= 32) {
                 self.alloc.free(self.rf_cmd_queue.orderedRemove(0));
             }
@@ -1066,6 +1079,7 @@ const SuperNode = struct {
             std.mem.eql(u8, msg.type, "record_black_box") or
             std.mem.eql(u8, msg.type, "record_fault"))
         {
+            if (self.child_state != .running) return;
             if (self.ft_cmd_queue.items.len >= 64) {
                 self.alloc.free(self.ft_cmd_queue.orderedRemove(0));
             }
@@ -2083,4 +2097,40 @@ test "peer TX caps, strict admission rule, and UART retry backoff" {
     try std.testing.expectEqual(@as(u64, 250), SuperNode.nextUartRetryDelayMs(&streak));
     try std.testing.expectEqual(@as(u64, 1_000), SuperNode.nextUartRetryDelayMs(&streak));
     try std.testing.expectEqual(@as(u64, 1_000), SuperNode.nextUartRetryDelayMs(&streak));
+}
+
+test "peripheral queues drop frames while powered off and clear on beginKillChild" {
+    const gpa = std.testing.allocator;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1" },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(8),
+    };
+    defer node.deinit();
+
+    // While child_state is .idle (powered off), incoming IMU/RF/Ft commands are dropped.
+    node.handleBridgePacket("{\"type\":\"imu\",\"tick\":1}", 100);
+    node.handleBridgePacket("{\"type\":\"command\",\"mode\":1}", 100);
+    node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":1}", 100);
+    try std.testing.expectEqual(@as(usize, 0), node.latest_imu_len);
+    try std.testing.expectEqual(@as(usize, 0), node.rf_cmd_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), node.ft_cmd_queue.items.len);
+
+    // While .running, packets enqueue normally; beginKillChild clears all peripheral queues.
+    node.child_state = .running;
+    node.handleBridgePacket("{\"type\":\"imu\",\"tick\":2}", 200);
+    node.handleBridgePacket("{\"type\":\"command\",\"mode\":2}", 200);
+    node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":2}", 200);
+    try std.testing.expect(node.latest_imu_len > 0);
+    try std.testing.expectEqual(@as(usize, 1), node.rf_cmd_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 1), node.ft_cmd_queue.items.len);
+
+    node.beginKillChild(3000, 300);
+    try std.testing.expectEqual(@as(usize, 0), node.latest_imu_len);
+    try std.testing.expectEqual(@as(usize, 0), node.rf_cmd_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), node.ft_cmd_queue.items.len);
 }

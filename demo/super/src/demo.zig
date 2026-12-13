@@ -556,7 +556,8 @@ fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, ar
 }
 
 fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: SimState, corrupt_spike: bool, corrupt_crc: bool) void {
-    const roll: f32 = if (corrupt_spike) 90.0 else sim.roll_deg;
+    const base_roll = wrap180(sim.roll_deg);
+    const roll: f32 = if (corrupt_spike) wrap180(base_roll + 90.0) else base_roll;
     const roll_rate: f32 = if (corrupt_spike) 120.0 else 0.0;
     var crc = voter_mod.imuSampleCrc32(roll, sim.pitch_deg, sim.heading_deg, roll_rate, 0.0, 0.0, sim.ias_kt, sim.alt_ft, 0.0, sim.lat_deg, sim.lon_deg);
     if (corrupt_crc) crc ^= 0x0000_0001;
@@ -566,6 +567,45 @@ fn sendSynthImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, sim: S
         "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":{d},\"roll_rate_dps\":{d},\"pitch_rate_dps\":0.0,\"yaw_rate_dps\":0.0,\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":0.0,\"lat_deg\":{d},\"lon_deg\":{d},\"crc32\":{d}}}}}",
         .{ tick, dt_s, roll, sim.pitch_deg, sim.heading_deg, roll_rate, sim.ias_kt, sim.alt_ft, sim.lat_deg, sim.lon_deg, crc },
     );
+}
+
+fn isStaleFtLeader(
+    cur_leader: []const u8,
+    cur_term: i64,
+    cur_seq: i64,
+    cur_followers: usize,
+    last_activity_age_ms: u64,
+    from: []const u8,
+    msg_term: i64,
+    msg_seq: i64,
+    msg_followers: usize,
+) bool {
+    if (msg_term > 0 and cur_term > 0 and msg_term < cur_term) return true;
+    if (msg_term == cur_term and cur_leader.len > 0 and !std.mem.eql(u8, cur_leader, from)) {
+        if (msg_seq < cur_seq) return true;
+        if (msg_followers == 0 and cur_followers > 0 and last_activity_age_ms < 3000) return true;
+    }
+    return false;
+}
+
+fn isStaleXtLeader(
+    same_run: bool,
+    cur_leader: []const u8,
+    cur_term: i64,
+    cur_followers: usize,
+    ctrl_fresh: bool,
+    from: []const u8,
+    msg_term: i64,
+    msg_followers: usize,
+) bool {
+    if (!same_run) return false;
+    if (msg_term > 0 and cur_term > 0 and msg_term < cur_term) return true;
+    if (msg_term == cur_term and cur_leader.len > 0 and !std.mem.eql(u8, cur_leader, from) and
+        msg_followers == 0 and cur_followers > 0 and ctrl_fresh)
+    {
+        return true;
+    }
+    return false;
 }
 
 fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd, drop_node: ?[]const u8) void {
@@ -1230,6 +1270,8 @@ pub fn main(init: std.process.Init) !void {
 
     var xt_leader: SmallStr = .{};
     var xt_run: SmallStr = .{};
+    var xt_logged_run: SmallStr = .{};
+    var xt_term: i64 = 0;
     var xt_followers: SmallStr = .{};
     var xt_follower_mask: [3]bool = .{ false, false, false };
     var xt_node_notes: [3]hud_mod.NodeNote = @splat(.{});
@@ -1241,12 +1283,15 @@ pub fn main(init: std.process.Init) !void {
     var last_control_ms: ?u64 = null;
     var actuator_voters: u8 = 0;
     var synth_voter: voter_mod.ActuatorVoter = .{};
+    var last_outlier_seq: i64 = -1;
+    var last_outlier_node: SmallStr = .{};
     var stale_logged = false;
     var controls_applied: u64 = 0;
     var last_sync_log_seq: i64 = -1;
     var ever_unpaused = false;
 
     var ft_leader: SmallStr = .{};
+    var ft_term: i64 = 0;
     var ft_followers: SmallStr = .{};
     var ft_follower_mask: [3]bool = .{ false, false, false };
     var ft_node_notes: [3]hud_mod.NodeNote = @splat(.{});
@@ -1255,6 +1300,7 @@ pub fn main(init: std.process.Init) !void {
     var ft_seq: i64 = 0;
     var last_ft_mission_seq: u64 = 0;
     var ft_maneuver_inflight_ms: ?u64 = null;
+    var pending_show_advance = false;
     var last_ft_activity_ms: u64 = start_ms;
 
     var rf_up = true;
@@ -1403,6 +1449,7 @@ pub fn main(init: std.process.Init) !void {
                 from: ?[]const u8 = null,
                 state: ?[]const u8 = null,
                 leader: ?[]const u8 = null,
+                term: i64 = 0,
                 seq: i64 = 0,
                 followers: []const []const u8 = &.{},
                 ft_seq: i64 = 0,
@@ -1423,11 +1470,20 @@ pub fn main(init: std.process.Init) !void {
 
             if (std.mem.eql(u8, m.type, "ft_change")) {
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
-                    if (!ft_leader.isEmpty() and !ft_leader.eql(from) and m.followers.len == 0 and
-                        ((ft_follower_count > 0 and (t -| last_ft_activity_ms) < 3000) or m.seq < ft_seq))
-                    {
+                    if (isStaleFtLeader(
+                        ft_leader.slice(),
+                        ft_term,
+                        ft_seq,
+                        ft_follower_count,
+                        t -| last_ft_activity_ms,
+                        from,
+                        m.term,
+                        m.seq,
+                        m.followers.len,
+                    )) {
                         continue;
                     }
+                    if (m.term > ft_term) ft_term = m.term;
                     last_ft_activity_ms = t;
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
@@ -1449,6 +1505,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                     if (leader_changed) {
                         ft_maneuver_inflight_ms = null;
+                        pending_show_advance = false;
                         logLine("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}", .{ from, m.seq, f_str.slice() });
                         hud_dirty = true;
                     } else if (followers_changed) {
@@ -1456,6 +1513,8 @@ pub fn main(init: std.process.Init) !void {
                         hud_dirty = true;
                     }
                 } else {
+                    if (m.term > 0 and ft_term > 0 and m.term < ft_term) continue;
+                    if (m.term > ft_term) ft_term = m.term;
                     if (ft_leader.eql(from)) {
                         ft_leader.clear();
                         ft_follower_count = 0;
@@ -1494,6 +1553,11 @@ pub fn main(init: std.process.Init) !void {
                 if (is_new) {
                     last_ft_mission_seq = m.mission_seq;
                     ft_maneuver_inflight_ms = null;
+                    show_idle_since_ms = null;
+                    if (pending_show_advance) {
+                        show_idx += 1;
+                        pending_show_advance = false;
+                    }
                     ft_missions = @intCast(m.mission_seq);
                     active_maneuver_dir = m.param_deg;
                     hud_dirty = true;
@@ -1522,7 +1586,7 @@ pub fn main(init: std.process.Init) !void {
                     pending_rf_cmd = rf_cmd;
                 }
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
-                if (m.missions >= 0) ft_missions = m.missions;
+                if (m.missions > ft_missions) ft_missions = m.missions;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
                 if (ft_leader.eql(from)) {
                     last_ft_activity_ms = t;
@@ -1572,9 +1636,10 @@ pub fn main(init: std.process.Init) !void {
                 heading_deg: f32 = 0,
                 lat_deg: f32 = 0,
                 lon_deg: f32 = 0,
-                // actuator_voted fields (from flight-bridge 2-of-3 voter)
+                // actuator_voted fields (from flight-bridge authoritative 2-of-3 voter)
                 voters: u8 = 0,
                 applied: bool = false,
+                outlier: ?[]const u8 = null,
                 // bridge_stall / rref_stale / crash_reset fields (from flight-bridge)
                 stall_ms: u64 = 0,
                 stale_ms: u64 = 0,
@@ -1585,6 +1650,7 @@ pub fn main(init: std.process.Init) !void {
                 state: ?[]const u8 = null,
                 leader: ?[]const u8 = null,
                 run: ?[]const u8 = null,
+                term: i64 = 0,
                 seq: i64 = 0,
                 latency_us: u64 = 0,
                 sample_count: u32 = 0,
@@ -1677,11 +1743,20 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, m.type, "crash_reset")) {
                 bridge_rx_this_tick = true;
                 bridge_silent_ticks = 0;
+                show_idle_since_ms = null;
+                pending_rf_cmd = null;
+                pending_show_advance = false;
+                ft_maneuver_inflight_ms = null;
                 logError(
                     "AIRCRAFT_CRASH_RESET alt={d:.1}ft ias={d:.1}kt has_crashed={s} onground={s} — teleported to SF Bay",
                     .{ m.alt_ft, m.ias_kt, if (m.has_crashed) "true" else "false", if (m.onground) "true" else "false" },
                 );
                 logCallout("[BRIDGE] >>> AIRCRAFT_CRASH_RESET — repositioned to SF Bay (9,000 ft / 350 kt) <<<", .{});
+                if (!ft_leader.isEmpty()) {
+                    if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                        sendFtIssueManeuver(ft_udp, cfg.ft_addrs[ft_idx], MODE_ORBIT, 15.0);
+                    }
+                }
                 continue;
             }
             if (std.mem.eql(u8, m.type, "bridge_stall")) {
@@ -1699,8 +1774,33 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, m.type, "actuator_voted")) {
                 bridge_rx_this_tick = true;
                 bridge_silent_ticks = 0;
-                actuator_voters = m.voters;
+                if (m.outlier) |bad_id| {
+                    last_outlier_seq = m.seq;
+                    last_outlier_node.set(bad_id);
+                    if ((t -| last_out_disagree_log_ms) >= 2000) {
+                        last_out_disagree_log_ms = t;
+                        logLine("[XT-FC] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)", .{ bad_id, m.seq });
+                    }
+                }
+                if (m.voters >= 2) {
+                    actuator_voters = m.voters;
+                }
                 if (m.applied) {
+                    const run_s = m.run orelse "";
+                    if (run_s.len > 0) {
+                        synth_voter.observeAppliedRun(run_s, m.seq);
+                        if (!xt_run.eql(run_s)) {
+                            xt_run.set(run_s);
+                            xt_term = 0;
+                            last_sync_log_seq = -1;
+                            show_idle_since_ms = null;
+                            hud_dirty = true;
+                        }
+                    }
+                    if (m.output) |out| {
+                        last_control = out;
+                        last_control_seq = m.seq;
+                    }
                     if (blackout_alerted) {
                         logError("XT_RECOVERED control resumed after {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1})", .{
                             t -| blackout_since_ms,
@@ -1721,7 +1821,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, m.type, "control")) {
                 if (m.output) |out| {
                     const run_s = m.run orelse "";
-                    const vote = synth_voter.submit(from, run_s, m.seq, .{
+                    const cmd = voter_mod.ActuatorCmd{
                         .roll = out.roll,
                         .pitch = out.pitch,
                         .yaw = out.yaw,
@@ -1730,46 +1830,43 @@ pub fn main(init: std.process.Init) !void {
                         .phase = out.phase,
                         .mission_seq = out.mission_seq,
                         .crc32 = out.crc32,
-                    });
-                    if (vote.crc_bad) {
-                        if ((t -| last_out_crc_log_ms) >= 2000) {
-                            last_out_crc_log_ms = t;
-                            logLine("[XT-FC] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped (2/3 majority flying)", .{ from, m.seq });
-                        }
-                        continue;
-                    }
-                    if (vote.disagreed and (t -| last_out_disagree_log_ms) >= 2000) {
-                        last_out_disagree_log_ms = t;
-                        logLine("[XT-FC] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)", .{ from, m.seq });
-                    }
-                    if (vote.apply_now) {
-                        if (run_s.len > 0) xt_run.set(run_s);
-                        last_control = .{
-                            .roll = vote.cmd.roll,
-                            .pitch = vote.cmd.pitch,
-                            .yaw = vote.cmd.yaw,
-                            .throttle = vote.cmd.throttle,
-                            .mode = vote.cmd.mode,
-                            .phase = vote.cmd.phase,
-                            .abort_reason = out.abort_reason,
-                            .mission_seq = vote.cmd.mission_seq,
-                            .crc32 = vote.cmd.crc32,
-                        };
-                        last_control_seq = m.seq;
-                    }
-                    if (m.sample_count > 0 and vote.voters > 0 and !vote.disagreed) {
-                        if (xt_leader.isEmpty() and
-                            (std.mem.eql(u8, from, "1") or std.mem.eql(u8, from, "2") or std.mem.eql(u8, from, "3")))
-                        {
-                            xt_leader.set(from);
-                        }
-                        last_control_from.set(from);
-                        last_control_lat_us = m.latency_us;
-                        last_control_samples = m.sample_count;
-                    }
+                    };
                     if (cfg.no_xplane) {
-                        if (vote.voters >= 2) actuator_voters = vote.voters;
+                        // Headless mode: synth_voter is the single authoritative 2-of-3 actuator voter.
+                        const vote = synth_voter.submit(from, run_s, m.seq, cmd);
+                        if (vote.crc_bad) {
+                            if ((t -| last_out_crc_log_ms) >= 2000) {
+                                last_out_crc_log_ms = t;
+                                logLine("[XT-FC] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped (2/3 majority flying)", .{ from, m.seq });
+                            }
+                            continue;
+                        }
+                        if (voter_mod.firstNodeFromMask(vote.outlier_mask)) |bad_id| {
+                            if ((t -| last_out_disagree_log_ms) >= 2000) {
+                                last_out_disagree_log_ms = t;
+                                logLine("[XT-FC] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)", .{ bad_id, m.seq });
+                            }
+                        }
                         if (vote.apply_now) {
+                            if (run_s.len > 0 and !xt_run.eql(run_s)) {
+                                xt_run.set(run_s);
+                                xt_term = 0;
+                                last_sync_log_seq = -1;
+                                show_idle_since_ms = null;
+                                hud_dirty = true;
+                            }
+                            last_control = .{
+                                .roll = vote.cmd.roll,
+                                .pitch = vote.cmd.pitch,
+                                .yaw = vote.cmd.yaw,
+                                .throttle = vote.cmd.throttle,
+                                .mode = vote.cmd.mode,
+                                .phase = vote.cmd.phase,
+                                .abort_reason = out.abort_reason,
+                                .mission_seq = vote.cmd.mission_seq,
+                                .crc32 = vote.cmd.crc32,
+                            };
+                            last_control_seq = m.seq;
                             if (blackout_alerted) {
                                 logError("XT_RECOVERED control resumed after {d}ms (alt={d:.0}ft)", .{
                                     t -| blackout_since_ms,
@@ -1781,37 +1878,79 @@ pub fn main(init: std.process.Init) !void {
                             last_control_ms = t;
                             stale_logged = false;
                         }
+                        if (vote.voters >= 2) actuator_voters = vote.voters;
+                        if (m.sample_count > 0 and vote.voters > 0 and !vote.is_outlier) {
+                            if (xt_leader.isEmpty() and nodeIndex(from) != null) {
+                                xt_leader.set(from);
+                            }
+                            last_control_from.set(from);
+                            last_control_lat_us = m.latency_us;
+                            last_control_samples = m.sample_count;
+                        }
+                    } else {
+                        // X-Plane mode: flight-bridge is the single authoritative voter (via actuator_voted);
+                        // mirrored control frames only validate CRC/range for logging and extract leader timing/IMU count.
+                        if (!cmd.isValid() or !cmd.verifyCrc32()) {
+                            if ((t -| last_out_crc_log_ms) >= 2000) {
+                                last_out_crc_log_ms = t;
+                                logLine("[XT-FC] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped (2/3 majority flying)", .{ from, m.seq });
+                            }
+                            continue;
+                        }
+                        if (run_s.len > 0 and synth_voter.isRetiredRun(run_s)) continue;
+                        const is_known_outlier = (last_outlier_seq == m.seq and last_outlier_node.eql(from));
+                        if (m.sample_count > 0 and !is_known_outlier) {
+                            if (xt_leader.isEmpty() and nodeIndex(from) != null) {
+                                xt_leader.set(from);
+                            }
+                            last_control_from.set(from);
+                            last_control_lat_us = m.latency_us;
+                            last_control_samples = m.sample_count;
+                        }
                     }
                 }
             } else if (std.mem.eql(u8, m.type, "status")) {
                 if (m.run) |r| {
                     if (r.len > 0 and synth_voter.isRetiredRun(r)) continue;
                 }
+                const run_s = m.run orelse "-";
+                const same_run = !xt_run.isEmpty() and xt_run.eql(run_s);
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
                     var cur_xt_followers: usize = 0;
                     for (xt_follower_mask) |b| {
                         if (b) cur_xt_followers += 1;
                     }
                     const xt_ctrl_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
-                    if (!xt_leader.isEmpty() and !xt_leader.eql(from) and m.followers.len == 0 and
-                        cur_xt_followers > 0 and xt_ctrl_fresh)
-                    {
+                    if (isStaleXtLeader(
+                        same_run,
+                        xt_leader.slice(),
+                        xt_term,
+                        cur_xt_followers,
+                        xt_ctrl_fresh,
+                        from,
+                        m.term,
+                        m.followers.len,
+                    )) {
                         continue;
                     }
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
-                    const run_s = m.run orelse "-";
                     const run_changed = !xt_run.eql(run_s);
-                    const changed = !xt_leader.eql(from) or run_changed;
+                    const logged_run_changed = !xt_logged_run.eql(run_s);
+                    const changed = !xt_leader.eql(from) or run_changed or logged_run_changed;
                     const followers_changed = !xt_followers.eql(f_str.slice());
                     xt_leader.set(from);
                     xt_run.set(run_s);
-                    xt_followers = f_str;
-                    setFollowerMask(&xt_follower_mask, m.followers);
+                    xt_logged_run.set(run_s);
                     if (run_changed) {
+                        xt_term = m.term;
                         last_control_seq = 0;
                         last_sync_log_seq = -1;
+                    } else if (m.term > xt_term) {
+                        xt_term = m.term;
                     }
+                    xt_followers = f_str;
+                    setFollowerMask(&xt_follower_mask, m.followers);
                     if (changed) {
                         show_idle_since_ms = null;
                         logLine(
@@ -1829,6 +1968,8 @@ pub fn main(init: std.process.Init) !void {
                         hud_dirty = true;
                     }
                 } else {
+                    if (same_run and m.term > 0 and xt_term > 0 and m.term < xt_term) continue;
+                    if (same_run and m.term > xt_term) xt_term = m.term;
                     if (xt_leader.eql(from)) {
                         xt_leader.clear();
                         xt_followers.clear();
@@ -2138,12 +2279,17 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // 5. Log stale control notice when flight-bridge centers stick during election.
+        // 5. Log stale control notice when flight-bridge fail-safe takes over during election.
         const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
             xt_leader.clear();
-            logLine("[XT-FC] NO FRESH CONTROL (>500ms) — centering stick while cluster elects", .{});
+            xt_followers.clear();
+            xt_follower_mask = .{ false, false, false };
+            actuator_voters = 0;
+            last_control_samples = 0;
+            hud_dirty = true;
+            logLine("[XT-FC] NO FRESH CONTROL (>500ms) — emergency fail-safe active while cluster elects", .{});
         }
         if (!sim.paused) {
             if (unpaused_since_ms == null) unpaused_since_ms = t;
@@ -2299,7 +2445,10 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (ft_maneuver_inflight_ms) |at| {
-            if ((t -| at) >= 1000) ft_maneuver_inflight_ms = null;
+            if ((t -| at) >= 1000) {
+                ft_maneuver_inflight_ms = null;
+                pending_show_advance = false;
+            }
         }
 
         // 7. Airshow maneuver scheduler: commits via Ft GCS -> RF multi-drop -> Xt.
@@ -2321,19 +2470,16 @@ pub fn main(init: std.process.Init) !void {
                             const slot = show_idx % SHOW_SEQUENCE.len;
                             const cycle = show_idx / SHOW_SEQUENCE.len;
                             const alt_dir: f32 = if ((cycle + slot) % 2 == 0) 1.0 else -1.0;
-                            const next_mode: u32 = if (need_dive) MODE_DIVE else if (rim_override) MODE_HIGH_G_TURN else blk: {
-                                const m = SHOW_SEQUENCE[slot];
-                                show_idx += 1;
-                                break :blk m;
-                            };
+                            const is_show_stunt = !need_dive and !rim_override;
+                            const next_mode: u32 = if (need_dive) MODE_DIVE else if (rim_override) MODE_HIGH_G_TURN else SHOW_SEQUENCE[slot];
                             const dir: f32 = if (next_mode == MODE_HIGH_G_TURN) blk: {
                                 if (nav) |n| {
                                     if (n.dist_nm >= 3.5 or rim_override) break :blk n.home_dir;
                                 }
                                 break :blk alt_dir;
                             } else alt_dir;
-                            show_idle_since_ms = null;
 
+                            pending_show_advance = is_show_stunt;
                             ft_maneuver_inflight_ms = t;
                             sendFtIssueManeuver(
                                 ft_udp,
@@ -2846,4 +2992,20 @@ test "formatHudSnapshot falls back to fewer log lines instead of dropping on tig
     const tight_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, tight_json, .{});
     defer tight_parsed.deinit();
     try std.testing.expectEqual(@as(usize, 0), tight_parsed.value.object.get("logs").?.array.items.len);
+}
+
+test "Raft term filtering rejects deposed Ft and Xt leaders even with stale followers" {
+    // Deposed Ft leader at term 3 (even reporting 2 followers and higher seq!) is rejected once term 4 is active.
+    try std.testing.expect(isStaleFtLeader("2", 4, 100, 2, 100, "1", 3, 105, 2));
+    // New Ft leader at term 5 is accepted even with 0 followers initially.
+    try std.testing.expect(!isStaleFtLeader("2", 4, 100, 2, 100, "3", 5, 100, 0));
+    // Same-term lower-seq different node is rejected.
+    try std.testing.expect(isStaleFtLeader("2", 4, 100, 2, 100, "1", 4, 99, 2));
+
+    // Deposed Xt leader on same run at term 2 (even with 2 stale followers) is rejected at term 3.
+    try std.testing.expect(isStaleXtLeader(true, "2", 3, 2, true, "1", 2, 2));
+    // New Xt leader on same run at term 4 is accepted immediately.
+    try std.testing.expect(!isStaleXtLeader(true, "2", 3, 2, true, "3", 4, 0));
+    // New non-retired Xt run resets term comparison.
+    try std.testing.expect(!isStaleXtLeader(false, "2", 9, 2, true, "1", 1, 0));
 }

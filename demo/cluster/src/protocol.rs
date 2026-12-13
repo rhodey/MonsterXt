@@ -121,6 +121,8 @@ pub enum NodeToSim {
         state: String,
         leader: Option<String>,
         run: Option<String>,
+        #[serde(default)]
+        term: i64,
         seq: i64,
         followers: Vec<String>,
         clock_ready: bool,
@@ -175,6 +177,8 @@ pub enum FtToSim {
         from: String,
         state: String,
         leader: Option<String>,
+        #[serde(default)]
+        term: i64,
         seq: i64,
         followers: Vec<String>,
     },

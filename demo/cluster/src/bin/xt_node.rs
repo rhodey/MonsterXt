@@ -58,6 +58,16 @@ const TDMA_PERIOD_NS: u64 = 33_000_000;
 const TDMA_POLL_PHASE_NS: u64 = 0;
 const TDMA_FLIGHT_PHASE_NS: u64 = 12_000_000;
 const IMU_FRESHNESS_WINDOW: Duration = Duration::from_millis(100);
+const RF_RETRY_TTL: Duration = Duration::from_secs(5);
+const RF_RETRY_MAX: usize = 16;
+
+struct InFlightSensor {
+    run: String,
+    seq_before: i64,
+    actual_seq: Option<i64>,
+    started_at: Instant,
+    sample_count: u32,
+}
 
 fn next_tdma_delay(gate: Option<&Gate>, period_ns: u64, phase_ns: u64) -> Duration {
     if let Some(Ok(Some(now_ns))) = gate.map(Gate::now) {
@@ -370,7 +380,7 @@ struct AttemptHandles {
     active_gate: Rc<RefCell<Option<Gate>>>,
     active_listeners: Rc<RefCell<Vec<monsterxt::gate::ListenerId>>>,
     fault_ctrl: WorkerFaultController,
-    pending_append_meta: Rc<RefCell<BTreeMap<(String, i64), (Instant, u32)>>>,
+    in_flight_sensor: Rc<RefCell<Option<InFlightSensor>>>,
     last_stop_at: Rc<Cell<Option<Instant>>>,
     attempt_starts: Rc<RefCell<VecDeque<Instant>>>,
     crash_loop: Rc<Cell<bool>>,
@@ -397,7 +407,7 @@ async fn setup_attempt(
         active_gate,
         active_listeners,
         fault_ctrl,
-        pending_append_meta,
+        in_flight_sensor,
         last_stop_at,
         attempt_starts,
         crash_loop,
@@ -580,7 +590,7 @@ async fn setup_attempt(
     let stop_gate = active_gate.clone();
     let stop_listeners = active_listeners.clone();
     let stop_faults = fault_ctrl.clone();
-    let stop_meta = pending_append_meta.clone();
+    let stop_meta = in_flight_sensor;
     let ready_faults = fault_ctrl.clone();
     let cleanup_faults = fault_ctrl;
     let cleanup_ipc = active_ipc;
@@ -611,7 +621,7 @@ async fn setup_attempt(
         .stop(move || {
             stop_mark.set(Some(Instant::now()));
             stopping.set(true);
-            stop_meta.borrow_mut().clear();
+            *stop_meta.borrow_mut() = None;
             // Thaw frozen worker and block new fault injections, while preserving unreaped_pids
             // until Supervisor finishes reaping all workers and enters `.cleanup()`.
             stop_faults.on_stop();
@@ -721,11 +731,9 @@ fn select_imu_batch(
     fresh_imu.retain(|_, (_, tick, _, _)| *tick <= anchor_tick.saturating_add(5));
 
     let mut newest_tick: u64 = 0;
-    let mut dt_s = 0.033f32;
-    for (_, tick, dt, _) in fresh_imu.values() {
+    for (_, tick, _, _) in fresh_imu.values() {
         if *tick >= newest_tick {
             newest_tick = *tick;
-            dt_s = *dt;
         }
     }
     if newest_tick == 0 {
@@ -738,15 +746,35 @@ fn select_imu_batch(
         return None;
     }
 
-    let samples: Vec<_> = fresh_imu
-        .values()
-        .filter(|(_, tick, _, _)| tick.saturating_add(1) >= newest_tick)
-        .take(3)
-        .map(|(_, _, _, s)| *s)
-        .collect();
+    let mut dts: Vec<f32> = Vec::with_capacity(3);
+    let mut samples = Vec::with_capacity(3);
+    for (_, tick, dt, s) in fresh_imu.values() {
+        if tick.saturating_add(1) >= newest_tick {
+            dts.push(dt.clamp(0.005, 0.25));
+            samples.push(*s);
+            if samples.len() == 3 {
+                break;
+            }
+        }
+    }
     if samples.is_empty() {
         return None;
     }
+    let median_dt = match dts.len() {
+        1 => dts[0],
+        2 => 0.5 * (dts[0] + dts[1]),
+        _ => {
+            dts.sort_by(|a, b| a.total_cmp(b));
+            dts[1]
+        }
+    };
+    let prev_tick = *last_stepped_tick;
+    let delta_ticks = if prev_tick > 0 && newest_tick > prev_tick && newest_tick - prev_tick <= 5 {
+        (newest_tick - prev_tick) as f32
+    } else {
+        1.0
+    };
+    let dt_s = (median_dt * delta_ticks).clamp(0.005, 0.25);
     *last_stepped_tick = newest_tick;
     Some((dt_s, samples))
 }
@@ -774,8 +802,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     let active_listeners: Rc<RefCell<Vec<monsterxt::gate::ListenerId>>> =
         Rc::new(RefCell::new(Vec::new()));
     let fault_ctrl = WorkerFaultController::default();
-    let pending_append_meta: Rc<RefCell<BTreeMap<(String, i64), (Instant, u32)>>> =
-        Rc::new(RefCell::new(BTreeMap::new()));
+    let in_flight_sensor: Rc<RefCell<Option<InFlightSensor>>> = Rc::new(RefCell::new(None));
     let last_stop_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let attempt_starts: Rc<RefCell<VecDeque<Instant>>> = Rc::new(RefCell::new(VecDeque::new()));
     let crash_loop: Rc<Cell<bool>> = Rc::new(Cell::new(false));
@@ -793,7 +820,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         active_gate: active_gate.clone(),
         active_listeners: active_listeners.clone(),
         fault_ctrl: fault_ctrl.clone(),
-        pending_append_meta: pending_append_meta.clone(),
+        in_flight_sensor: in_flight_sensor.clone(),
         last_stop_at: last_stop_at.clone(),
         attempt_starts: attempt_starts.clone(),
         crash_loop: crash_loop.clone(),
@@ -863,7 +890,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     let open_listeners = active_listeners.clone();
     let open_id = id.clone();
     let open_link = super_link.clone();
-    let open_tick_meta = pending_append_meta.clone();
+    let open_tick_meta = in_flight_sensor.clone();
     let open_stop_at = last_stop_at.clone();
     let open_lid = match supervisor.on_open(move |gate| {
         if let Some(stopped_at) = open_stop_at.take() {
@@ -905,6 +932,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                     state: state_str(&status.state).into(),
                     leader: status.leader.clone(),
                     run: status.run.clone(),
+                    term: status.term,
                     seq: status.seq,
                     followers: status.followers.clone(),
                     clock_ready,
@@ -929,6 +957,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                 state: state_str(&status.state).into(),
                 leader: status.leader.clone(),
                 run: status.run.clone(),
+                term: status.term,
                 seq: status.seq,
                 followers: status.followers.clone(),
                 clock_ready: true,
@@ -960,7 +989,9 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                         disagree: disagree.clone(),
                     });
                 }
-                if let Some(vals) = values {
+                if *quorum
+                    && let Some(vals) = values
+                {
                     let run = g_weak
                         .upgrade()
                         .and_then(|slot| slot.borrow().as_ref().and_then(|g| g.status().run))
@@ -968,13 +999,20 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                     let (latency_us, sample_count) = if run.is_empty() {
                         (0, 0)
                     } else {
-                        let mut map = meta.borrow_mut();
-                        let entry = map
-                            .remove(&(run.clone(), *cmd_seq))
-                            .or_else(|| map.remove(&(run.clone(), *cmd_seq - 1)));
-                        if let Some((started_at, cnt)) = entry {
-                            map.retain(|(r, k), _| r == &run && *k > *cmd_seq);
-                            (started_at.elapsed().as_micros() as u64, cnt)
+                        let mut slot = meta.borrow_mut();
+                        let matched = slot.as_ref().is_some_and(|in_flight| {
+                            in_flight.run == run
+                                && match in_flight.actual_seq {
+                                    Some(actual) => actual == *cmd_seq,
+                                    None => *cmd_seq > in_flight.seq_before,
+                                }
+                        });
+                        if matched {
+                            let in_flight = slot.take().unwrap();
+                            (
+                                in_flight.started_at.elapsed().as_micros() as u64,
+                                in_flight.sample_count,
+                            )
                         } else {
                             (0, 0)
                         }
@@ -1124,6 +1162,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     let p_id = id.clone();
     let mut poll_task = tokio::task::spawn_local(async move {
         let mut last_tick: Option<u64> = None;
+        let mut pending_rf_retry: VecDeque<([u8; COMMAND_INPUT_SIZE], Instant)> = VecDeque::new();
         loop {
             let delay = {
                 let g = p_gate.borrow();
@@ -1149,6 +1188,8 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                     break;
                 }
             };
+            let now = Instant::now();
+            pending_rf_retry.retain(|(_, queued_at)| now.duration_since(*queued_at) <= RF_RETRY_TTL);
             if !reply.rf_cmds.is_empty() {
                 for rf in reply.rf_cmds {
                     let cmd = encode_command_input_with_crc(
@@ -1159,8 +1200,20 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                         rf.param_deg,
                         rf.crc32,
                     );
-                    let wire = encode_rf_cmd_sample(&cmd);
-                    let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                    if !pending_rf_retry.iter().any(|(existing, _)| existing == &cmd) {
+                        while pending_rf_retry.len() >= RF_RETRY_MAX {
+                            pending_rf_retry.pop_front();
+                        }
+                        pending_rf_retry.push_back((cmd, now));
+                    }
+                }
+            }
+            while let Some((cmd, queued_at)) = pending_rf_retry.pop_front() {
+                let wire = encode_rf_cmd_sample(&cmd);
+                if !matches!(gate.sample(Bytes::copy_from_slice(&wire)), Ok(Some(_))) {
+                    // Clock not synced or election in progress: keep at front and retry next tick.
+                    pending_rf_retry.push_front((cmd, queued_at));
+                    break;
                 }
             }
             if let Some(imu) = reply.imu
@@ -1168,9 +1221,10 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                 && imu.dt_s.is_finite()
                 && imu_sample_is_valid(&imu.sample)
             {
-                last_tick = Some(imu.tick);
                 let wire = encode_imu_sample(imu.tick, imu.dt_s, &imu.sample);
-                let _ = gate.sample(Bytes::copy_from_slice(&wire));
+                if matches!(gate.sample(Bytes::copy_from_slice(&wire)), Ok(Some(_))) {
+                    last_tick = Some(imu.tick);
+                }
             }
         }
     });
@@ -1179,7 +1233,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     // phase-0 IMU samples have arrived, drains Gate::samples(), and submits batches to step.c.
     // Verified Control outputs are emitted by EVERY node (leader + followers) in EventKind::Sync.
     let loop_gate = active_gate.clone();
-    let loop_tick_meta = pending_append_meta.clone();
+    let loop_tick_meta = in_flight_sensor;
     let loop_link = super_link.clone();
     let loop_id = id.clone();
     let mut flight_task = tokio::task::spawn_local(async move {
@@ -1221,7 +1275,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                 last_stepped_tick = 0;
                 rf_pending.clear();
                 fresh_imu.clear();
-                loop_tick_meta.borrow_mut().clear();
+                *loop_tick_meta.borrow_mut() = None;
             }
 
             let Ok(Some((_sample_run, entries))) = gate.samples() else {
@@ -1317,29 +1371,24 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             let sample_count = samples.len() as u32;
             let input = encode_sensor_input(dt_s, &samples);
 
-            let exp_seq = gate.status().seq + 1;
-            let meta_key = (active_run.clone(), exp_seq);
+            let seq_before = gate.status().seq;
             let started_at = Instant::now();
-            {
-                let mut map = loop_tick_meta.borrow_mut();
-                while map.len() >= 16 {
-                    if let Some(oldest) = map.keys().next().cloned() {
-                        map.remove(&oldest);
-                    }
-                }
-                map.insert(meta_key.clone(), (started_at, sample_count));
-            }
+            *loop_tick_meta.borrow_mut() = Some(InFlightSensor {
+                run: active_run.clone(),
+                seq_before,
+                actual_seq: None,
+                started_at,
+                sample_count,
+            });
             match gate.append(Bytes::copy_from_slice(&input)).await {
-                Ok((_run, actual_seq, _)) => {
-                    if actual_seq != exp_seq {
-                        let mut map = loop_tick_meta.borrow_mut();
-                        if let Some(entry) = map.remove(&meta_key) {
-                            map.entry((active_run.clone(), actual_seq)).or_insert(entry);
-                        }
+                Ok((actual_run, actual_seq, _)) => {
+                    if let Some(in_flight) = loop_tick_meta.borrow_mut().as_mut() {
+                        in_flight.run = actual_run;
+                        in_flight.actual_seq = Some(actual_seq);
                     }
                 }
                 Err(_) => {
-                    loop_tick_meta.borrow_mut().remove(&meta_key);
+                    *loop_tick_meta.borrow_mut() = None;
                 }
             }
         }
@@ -1368,6 +1417,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                     state: state_str(&st.state).into(),
                     leader: st.leader,
                     run: st.run,
+                    term: st.term,
                     seq: st.seq,
                     followers: st.followers,
                     clock_ready,
@@ -1538,15 +1588,26 @@ mod tests {
             ..Default::default()
         };
 
+        // Consecutive tick with 1-tick skew + median dt_s rejecting single outlier dt.
         let mut map = BTreeMap::new();
         map.insert("1".to_string(), (now, 100, 0.033, make_sample(1.0)));
         map.insert("2".to_string(), (now, 101, 0.033, make_sample(2.0)));
-        map.insert("3".to_string(), (now, 101, 0.033, make_sample(3.0)));
-        let mut last_tick = 99;
+        map.insert("3".to_string(), (now, 101, 0.250, make_sample(3.0)));
+        let mut last_tick = 100;
         let (dt, batch) = select_imu_batch(&mut map, now, &mut last_tick).expect("3-node batch");
         assert!((dt - 0.033).abs() < 1e-6);
         assert_eq!(batch.len(), 3);
         assert_eq!(last_tick, 101);
+
+        // Skipped tick (delta_ticks = 2, e.g. --hz 60 at 30 Hz TDMA) scales median dt accurately.
+        let mut map_skip = BTreeMap::new();
+        map_skip.insert("1".to_string(), (now, 103, 0.0167, make_sample(1.0)));
+        map_skip.insert("2".to_string(), (now, 103, 0.0167, make_sample(2.0)));
+        let (dt_skip, batch_skip) =
+            select_imu_batch(&mut map_skip, now, &mut last_tick).expect("skipped-tick batch");
+        assert!((dt_skip - 0.0334).abs() < 1e-4, "got dt_skip={dt_skip}");
+        assert_eq!(batch_skip.len(), 2);
+        assert_eq!(last_tick, 103);
 
         let mut map_stale = BTreeMap::new();
         map_stale.insert("1".to_string(), (now, 98, 0.033, make_sample(10.0)));

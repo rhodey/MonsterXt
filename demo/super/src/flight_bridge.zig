@@ -46,6 +46,79 @@ fn wrap180(deg: f32) f32 {
     return @mod(deg + 180.0, 360.0) - 180.0;
 }
 
+fn wrap360(deg: f32) f32 {
+    if (!std.math.isFinite(deg)) return 0.0;
+    return @mod(deg, 360.0);
+}
+
+fn clampFinite(v: f32, lo: f32, hi: f32, fallback: f32) f32 {
+    if (!std.math.isFinite(v)) return fallback;
+    return std.math.clamp(v, lo, hi);
+}
+
+const ClampedImu = struct {
+    roll_deg: f32,
+    pitch_deg: f32,
+    heading_deg: f32,
+    roll_rate_dps: f32,
+    pitch_rate_dps: f32,
+    yaw_rate_dps: f32,
+    ias_kt: f32,
+    alt_ft: f32,
+    vsi_fpm: f32,
+    lat_deg: f32,
+    lon_deg: f32,
+    crc32: u32,
+};
+
+fn buildImuSample(st: xplane.FlightState, corrupt_spike: bool, corrupt_crc: bool) ClampedImu {
+    const base_roll = wrap180(st.roll_deg);
+    const pitch = clampFinite(st.pitch_deg, -180.0, 180.0, 0.0);
+    const heading = wrap360(st.heading_deg);
+    const base_roll_rate = clampFinite(st.roll_rate_dps, -999.0, 999.0, 0.0);
+    const pitch_rate = clampFinite(st.pitch_rate_dps, -999.0, 999.0, 0.0);
+    const yaw_rate = clampFinite(st.yaw_rate_dps, -999.0, 999.0, 0.0);
+    const ias = clampFinite(st.ias_kt, -50.0, 1200.0, 0.0);
+    const alt_ft = clampFinite(st.altFt(), -2000.0, 100000.0, 0.0);
+    const vsi = clampFinite(st.vsi_fpm, -59000.0, 59000.0, 0.0);
+    const lat = clampFinite(st.lat_deg, -90.0, 90.0, 0.0);
+    const lon = clampFinite(st.lon_deg, -180.0, 180.0, 0.0);
+
+    const roll: f32 = if (corrupt_spike) wrap180(base_roll + 90.0) else base_roll;
+    const roll_rate: f32 = if (corrupt_spike)
+        clampFinite(base_roll_rate + 120.0, -999.0, 999.0, 120.0)
+    else
+        base_roll_rate;
+    var crc = voter_mod.imuSampleCrc32(
+        roll,
+        pitch,
+        heading,
+        roll_rate,
+        pitch_rate,
+        yaw_rate,
+        ias,
+        alt_ft,
+        vsi,
+        lat,
+        lon,
+    );
+    if (corrupt_crc) crc ^= 0x0000_0001;
+    return .{
+        .roll_deg = roll,
+        .pitch_deg = pitch,
+        .heading_deg = heading,
+        .roll_rate_dps = roll_rate,
+        .pitch_rate_dps = pitch_rate,
+        .yaw_rate_dps = yaw_rate,
+        .ias_kt = ias,
+        .alt_ft = alt_ft,
+        .vsi_fpm = vsi,
+        .lat_deg = lat,
+        .lon_deg = lon,
+        .crc32 = crc,
+    };
+}
+
 fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
     var it = std.mem.splitScalar(u8, spec, ',');
     while (it.next()) |entry| {
@@ -64,28 +137,12 @@ fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, ar
 }
 
 fn sendImu(fd: sys.fd_t, dest: sys.SockAddrV4, tick: u64, dt_s: f32, st: xplane.FlightState, corrupt_spike: bool, corrupt_crc: bool) void {
-    const roll: f32 = if (corrupt_spike) 90.0 else st.roll_deg;
-    const roll_rate: f32 = if (corrupt_spike) 120.0 else st.roll_rate_dps;
-    const alt_ft = st.altFt();
-    var crc = voter_mod.imuSampleCrc32(
-        roll,
-        st.pitch_deg,
-        st.heading_deg,
-        roll_rate,
-        st.pitch_rate_dps,
-        st.yaw_rate_dps,
-        st.ias_kt,
-        alt_ft,
-        st.vsi_fpm,
-        st.lat_deg,
-        st.lon_deg,
-    );
-    if (corrupt_crc) crc ^= 0x0000_0001;
+    const s = buildImuSample(st, corrupt_spike, corrupt_crc);
     sendJson(
         fd,
         dest,
         "{{\"type\":\"imu\",\"tick\":{d},\"dt_s\":{d},\"sample\":{{\"roll_deg\":{d},\"pitch_deg\":{d},\"heading_deg\":{d},\"roll_rate_dps\":{d},\"pitch_rate_dps\":{d},\"yaw_rate_dps\":{d},\"ias_kt\":{d},\"alt_ft\":{d},\"vsi_fpm\":{d},\"lat_deg\":{d},\"lon_deg\":{d},\"crc32\":{d}}}}}",
-        .{ tick, dt_s, roll, st.pitch_deg, st.heading_deg, roll_rate, st.pitch_rate_dps, st.yaw_rate_dps, st.ias_kt, alt_ft, st.vsi_fpm, st.lat_deg, st.lon_deg, crc },
+        .{ tick, dt_s, s.roll_deg, s.pitch_deg, s.heading_deg, s.roll_rate_dps, s.pitch_rate_dps, s.yaw_rate_dps, s.ias_kt, s.alt_ft, s.vsi_fpm, s.lat_deg, s.lon_deg, s.crc32 },
     );
 }
 
@@ -216,6 +273,7 @@ pub fn main(init: std.process.Init) !void {
     var last_override_assert_ms: u64 = sys.nowMs();
     var crash_since_ms: ?u64 = null;
     var last_crash_reset_ms: u64 = 0;
+    var crash_settle_until_ms: u64 = 0;
     var crash_unpause_until_ms: u64 = 0;
     var last_crash_unpause_ms: u64 = 0;
     var gear_retracted = false;
@@ -374,12 +432,15 @@ pub fn main(init: std.process.Init) !void {
                         }
                         continue;
                     }
-                    if (vote.disagreed and (t -| last_disagree_warn_ms) >= 2000) {
-                        last_disagree_warn_ms = t;
-                        std.debug.print(
-                            "[BRIDGE] ACTUATOR DISAGREE from=xt-{s} :{d} voters={d}/3 — rejected\n",
-                            .{ from, m.seq, vote.voters },
-                        );
+                    const outlier_node = voter_mod.firstNodeFromMask(vote.outlier_mask);
+                    if (outlier_node) |bad_id| {
+                        if ((t -| last_disagree_warn_ms) >= 2000) {
+                            last_disagree_warn_ms = t;
+                            std.debug.print(
+                                "[BRIDGE] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)\n",
+                                .{ bad_id, m.seq },
+                            );
+                        }
                     }
                     if (vote.apply_now) {
                         last_control_ms = t;
@@ -388,13 +449,70 @@ pub fn main(init: std.process.Init) !void {
                             xp.setYoke(vote.cmd.roll, vote.cmd.pitch, vote.cmd.yaw);
                             xp.setThrottle(vote.cmd.throttle);
                         }
-                    }
-                    if (vote.voters >= 2) {
+                        if (outlier_node) |bad_id| {
+                            sendJson(
+                                xt_udp,
+                                cfg.director_addr,
+                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":true,\"outlier\":\"{s}\"," ++
+                                    "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
+                                .{
+                                    run,
+                                    m.seq,
+                                    vote.voters,
+                                    bad_id,
+                                    vote.cmd.roll,
+                                    vote.cmd.pitch,
+                                    vote.cmd.yaw,
+                                    vote.cmd.throttle,
+                                    vote.cmd.mode,
+                                    vote.cmd.phase,
+                                    vote.cmd.mission_seq,
+                                    vote.cmd.crc32,
+                                },
+                            );
+                        } else {
+                            sendJson(
+                                xt_udp,
+                                cfg.director_addr,
+                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":true," ++
+                                    "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
+                                .{
+                                    run,
+                                    m.seq,
+                                    vote.voters,
+                                    vote.cmd.roll,
+                                    vote.cmd.pitch,
+                                    vote.cmd.yaw,
+                                    vote.cmd.throttle,
+                                    vote.cmd.mode,
+                                    vote.cmd.phase,
+                                    vote.cmd.mission_seq,
+                                    vote.cmd.crc32,
+                                },
+                            );
+                        }
+                    } else if (vote.voters >= 2) {
+                        if (outlier_node) |bad_id| {
+                            sendJson(
+                                xt_udp,
+                                cfg.director_addr,
+                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":false,\"outlier\":\"{s}\"}}",
+                                .{ run, m.seq, vote.voters, bad_id },
+                            );
+                        } else {
+                            sendJson(
+                                xt_udp,
+                                cfg.director_addr,
+                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":false}}",
+                                .{ run, m.seq, vote.voters },
+                            );
+                        }
+                    } else if (outlier_node) |bad_id| {
                         sendJson(
                             xt_udp,
                             cfg.director_addr,
-                            "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":{s}}}",
-                            .{ run, m.seq, vote.voters, if (vote.apply_now) "true" else "false" },
+                            "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":0,\"applied\":false,\"outlier\":\"{s}\"}}",
+                            .{ run, m.seq, bad_id },
                         );
                     }
                 }
@@ -415,7 +533,8 @@ pub fn main(init: std.process.Init) !void {
                 unpaused_grace_until_ms = t + 500;
             }
             if (ready_to_fly and !control_fresh and t >= unpaused_grace_until_ms and
-                state.hasCoreFlightState() and state.attitude_updates > 0 and (t -| last_rref_ms) < 2000 and
+                state.hasCoreFlightState() and state.attitude_updates > 0 and
+                (t -| last_rref_ms) < 2000 and (t -| last_att_ms) < 2000 and
                 (failsafe_last_ms == null or (t -| failsafe_last_ms.?) >= 33))
             {
                 failsafe_last_ms = t;
@@ -602,9 +721,15 @@ pub fn main(init: std.process.Init) !void {
                         .{ state.altFt(), state.ias_kt, if (state.has_crashed) "true" else "false", if (state.onground_any) "true" else "false" },
                     );
                     xp.fixAllSystems();
+                    xp.setYoke(0.0, 0.0, 0.0);
+                    xp.setThrottle(0.62);
                     if (state.paused) xp.togglePause();
                     xp.sendPrel(SF_LAT_DEG, SF_LON_DEG, SF_ELE_MTR, SF_PSI_TRU, SF_SPD_MSC);
                     xp.retractLandingGear();
+                    state.has_crashed = false;
+                    state.onground_any = false;
+                    last_step_ms = null;
+                    crash_settle_until_ms = t + 300;
                     gear_retracted = false;
                     gear_retract_at_ms = t + 1000;
                     xp.setJoystickOverride(true);
@@ -747,8 +872,13 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // Ignore 1 Hz fuel/clock-only packets; step Xt only on 30 Hz flight-model packets.
+        // Ignore 1 Hz fuel/clock-only packets; step Xt only on 30 Hz flight-model packets,
+        // and hold IMU fanout briefly during PREL crash-reset relocation.
         if (state.attitude_updates == prev_att) continue;
+        if (t < crash_settle_until_ms) {
+            last_step_ms = null;
+            continue;
+        }
 
         const default_dt_s: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hz, 1)));
         const wall_dt_s: f32 = if (last_step_ms) |prev|
@@ -771,4 +901,42 @@ pub fn main(init: std.process.Init) !void {
             sendImu(xt_udp, cfg.xt_addrs[idx], tick, dt_s, state, corrupt, corrupt_crc);
         }
     }
+}
+
+test "buildImuSample clamps extreme X-Plane telemetry and injects relative +90 deg roll spike" {
+    var st: xplane.FlightState = .{
+        .roll_deg = 70.0,
+        .pitch_deg = 210.0,
+        .heading_deg = 375.0,
+        .roll_rate_dps = 1500.0,
+        .pitch_rate_dps = -1500.0,
+        .yaw_rate_dps = 2000.0,
+        .ias_kt = 1500.0,
+        .alt_m = 40_000.0,
+        .vsi_fpm = 90_000.0,
+        .lat_deg = 95.0,
+        .lon_deg = -190.0,
+    };
+    const clean = buildImuSample(st, false, false);
+    try std.testing.expectApproxEqAbs(@as(f32, 70.0), clean.roll_deg, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 180.0), clean.pitch_deg, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 15.0), clean.heading_deg, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 999.0), clean.roll_rate_dps, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, -999.0), clean.pitch_rate_dps, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 999.0), clean.yaw_rate_dps, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1200.0), clean.ias_kt, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 100000.0), clean.alt_ft, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 59000.0), clean.vsi_fpm, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 90.0), clean.lat_deg, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, -180.0), clean.lon_deg, 1e-3);
+
+    // At 70 deg bank, corrupt_spike must be +90 deg relative (160 deg), not hardcoded 90 deg.
+    st.roll_rate_dps = 10.0;
+    const spiked = buildImuSample(st, true, false);
+    try std.testing.expectApproxEqAbs(@as(f32, 160.0), spiked.roll_deg, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 130.0), spiked.roll_rate_dps, 1e-3);
+
+    // CRC corruption flips exactly 1 bit relative to clean CRC.
+    const bad_crc = buildImuSample(st, false, true);
+    try std.testing.expectEqual(clean.crc32 ^ 1, bad_crc.crc32);
 }

@@ -35,6 +35,16 @@ pub const ActuatorCmd = struct {
             std.math.isFinite(self.throttle);
     }
 
+    pub fn isValid(self: ActuatorCmd) bool {
+        return self.isFinite() and
+            self.roll >= -1.0 and self.roll <= 1.0 and
+            self.pitch >= -1.0 and self.pitch <= 1.0 and
+            self.yaw >= -1.0 and self.yaw <= 1.0 and
+            self.throttle >= 0.0 and self.throttle <= 1.0 and
+            self.mode <= 5 and
+            self.phase <= 3;
+    }
+
     pub fn matches(self: ActuatorCmd, other: ActuatorCmd) bool {
         const eps: f32 = 1e-4;
         return self.mode == other.mode and
@@ -97,20 +107,31 @@ pub fn rfCommandCrc32(
 }
 
 pub const VoteOutcome = struct {
-    /// True if the packet failed the step.c output CRC32 check and was rejected outright.
+    /// True if the packet failed range/finiteness or step.c output CRC32 check and was rejected outright.
     crc_bad: bool = false,
     /// True only once per (run, seq) when 2 distinct nodes agree AND (run, seq) is newer
     /// than the last applied actuator command.
     apply_now: bool = false,
-    /// Current number of agreeing nodes for this (run, seq) (1, 2, or 3).
+    /// Current number of agreeing nodes in the submitting node's bucket (1, 2, or 3).
     voters: u8 = 0,
     /// Bitmask of agreeing node indices (bit 0 = node "1", bit 1 = "2", bit 2 = "3").
     voter_mask: u8 = 0,
     /// True if a node sent a conflicting output for this (run, seq).
     disagreed: bool = false,
+    /// True if a 2-of-3 majority exists in this slot and the submitting node is NOT in it.
+    is_outlier: bool = false,
+    /// Bitmask of known dissenting node(s) once a 2-of-3 majority exists in this slot (0 until majority forms).
+    outlier_mask: u8 = 0,
     /// Agreed actuator output (valid when `apply_now` is true).
     cmd: ActuatorCmd = .{},
 };
+
+pub fn firstNodeFromMask(mask: u8) ?[]const u8 {
+    if ((mask & (1 << 0)) != 0) return "1";
+    if ((mask & (1 << 1)) != 0) return "2";
+    if ((mask & (1 << 2)) != 0) return "3";
+    return null;
+}
 
 const VoteBucket = struct {
     from_mask: u8 = 0,
@@ -170,11 +191,27 @@ pub const ActuatorVoter = struct {
         self.retired_head = (self.retired_head + 1) % self.retired_runs.len;
     }
 
+    /// Record an authoritative applied `(run, seq)` observed from `flight-bridge` so
+    /// `isRetiredRun()` stays aligned without running a duplicate voter in `demo`.
+    pub fn observeAppliedRun(self: *ActuatorVoter, run: []const u8, seq: i64) void {
+        if (run.len == 0 or run.len > 32 or seq < 0) return;
+        const same_run = self.last_run_len > 0 and std.mem.eql(u8, self.last_run_buf[0..self.last_run_len], run);
+        if (!same_run and self.isRetiredRun(run)) return;
+        if (!same_run) {
+            self.retireCurrentRun();
+            @memcpy(self.last_run_buf[0..run.len], run);
+            self.last_run_len = run.len;
+            self.last_seq = seq;
+        } else if (seq > self.last_seq) {
+            self.last_seq = seq;
+        }
+    }
+
     pub fn submit(self: *ActuatorVoter, from: []const u8, run: []const u8, seq: i64, cmd: ActuatorCmd) VoteOutcome {
         const bit = nodeBit(from);
         if (bit == 0 or run.len == 0 or run.len > 32 or seq < 0) return .{};
 
-        if (!cmd.isFinite()) return .{ .crc_bad = true };
+        if (!cmd.isValid()) return .{ .crc_bad = true };
 
         // End-to-end CRC32 check generated inside step.c before accepting any vote.
         if (!cmd.verifyCrc32()) {
@@ -218,11 +255,28 @@ pub const ActuatorVoter = struct {
         const bucket = slot.buckets[chosen];
         const voters: u8 = @popCount(bucket.from_mask);
         const disagreed = slot.bucket_count > 1;
+        var majority_idx: ?usize = null;
+        for (slot.buckets[0..slot.bucket_count], 0..) |b, idx| {
+            if (@popCount(b.from_mask) >= 2) {
+                majority_idx = idx;
+                break;
+            }
+        }
+        var outlier_mask: u8 = 0;
+        var is_outlier = false;
+        if (majority_idx) |maj| {
+            for (slot.buckets[0..slot.bucket_count], 0..) |b, idx| {
+                if (idx != maj) outlier_mask |= b.from_mask;
+            }
+            is_outlier = (chosen != maj);
+        }
 
         var out = VoteOutcome{
             .voters = voters,
             .voter_mask = bucket.from_mask,
             .disagreed = disagreed,
+            .is_outlier = is_outlier,
+            .outlier_mask = outlier_mask,
             .cmd = bucket.cmd,
         };
 
@@ -407,4 +461,47 @@ test "voter distinguishes mode/phase/mission_seq and evicts older runs by order"
     // New runC seq=1 evicts oldest runB entry despite having lower numeric seq (1 < 100).
     _ = v.submit("1", "runC", 1, cmd_a);
     try std.testing.expect(v.submit("2", "runC", 1, cmd_a).apply_now);
+}
+
+test "voter accurately attributes outlier regardless of arrival order and rejects out-of-range outputs" {
+    var v: ActuatorVoter = .{};
+    const good = stamped(.{ .roll = 0.2, .pitch = -0.1, .yaw = 0.0, .throttle = 0.65, .mode = 0, .phase = 0, .mission_seq = 1 });
+    const rogue = stamped(.{ .roll = -1.0, .pitch = -0.8, .yaw = 0.0, .throttle = 0.65, .mode = 0, .phase = 0, .mission_seq = 1 });
+
+    // Out-of-range values with valid CRC32 are rejected before entering a bucket.
+    const bad_roll = stamped(.{ .roll = 1.5, .pitch = 0.0, .yaw = 0.0, .throttle = 0.5, .mode = 0, .phase = 0, .mission_seq = 1 });
+    try std.testing.expect(v.submit("1", "runA", 1, bad_roll).crc_bad);
+    const bad_mode = stamped(.{ .roll = 0.0, .pitch = 0.0, .yaw = 0.0, .throttle = 0.5, .mode = 99, .phase = 0, .mission_seq = 1 });
+    try std.testing.expect(v.submit("1", "runA", 1, bad_mode).crc_bad);
+
+    // Order 1: Rogue node "1" arrives FIRST, honest "2" second, honest "3" third.
+    const o1 = v.submit("1", "runA", 10, rogue);
+    try std.testing.expectEqual(@as(u8, 0), o1.outlier_mask);
+    try std.testing.expect(!o1.is_outlier);
+
+    const o2 = v.submit("2", "runA", 10, good);
+    try std.testing.expect(o2.disagreed);
+    try std.testing.expect(!o2.is_outlier);
+    try std.testing.expectEqual(@as(u8, 0), o2.outlier_mask);
+
+    const o3 = v.submit("3", "runA", 10, good);
+    try std.testing.expect(o3.apply_now);
+    try std.testing.expect(!o3.is_outlier);
+    try std.testing.expectEqualStrings("1", firstNodeFromMask(o3.outlier_mask).?);
+
+    // Order 2: Honest "2" & "3" form majority FIRST, rogue "1" arrives LAST.
+    _ = v.submit("2", "runA", 11, good);
+    const m2 = v.submit("3", "runA", 11, good);
+    try std.testing.expect(m2.apply_now);
+    try std.testing.expectEqual(@as(u8, 0), m2.outlier_mask);
+
+    const m3 = v.submit("1", "runA", 11, rogue);
+    try std.testing.expect(!m3.apply_now);
+    try std.testing.expect(m3.is_outlier);
+    try std.testing.expectEqualStrings("1", firstNodeFromMask(m3.outlier_mask).?);
+
+    // observeAppliedRun retires old run without needing duplicate votes.
+    v.observeAppliedRun("runB", 1);
+    try std.testing.expect(v.isRetiredRun("runA"));
+    try std.testing.expect(!v.isRetiredRun("runB"));
 }

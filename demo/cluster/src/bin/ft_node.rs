@@ -200,7 +200,7 @@ fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
                  target_ias_kt REAL NOT NULL,
                  param_deg REAL NOT NULL
              );
-             INSERT OR IGNORE INTO mission_state VALUES (1, 0, 1, 9000.0, 350.0, 25.0);
+             INSERT OR IGNORE INTO mission_state VALUES (1, 0, 0, 9000.0, 350.0, 15.0);
              CREATE TABLE IF NOT EXISTS black_box_log (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  xt_run TEXT NOT NULL,
@@ -942,6 +942,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                     from: node.clone(),
                     state: state_str(&st.state).into(),
                     leader: st.leader.clone(),
+                    term: st.term,
                     seq: st.seq,
                     followers: st.followers.clone(),
                 });
@@ -1206,6 +1207,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                     from: hb_id.clone(),
                     state: state_str(&st.state).into(),
                     leader: st.leader,
+                    term: st.term,
                     seq: st.seq,
                     followers: st.followers,
                 });

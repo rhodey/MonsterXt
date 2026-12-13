@@ -263,10 +263,16 @@ pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
     if ![out.roll, out.pitch, out.yaw, out.throttle]
         .into_iter()
         .all(f32::is_finite)
+        || !(-1.0..=1.0).contains(&out.roll)
+        || !(-1.0..=1.0).contains(&out.pitch)
+        || !(-1.0..=1.0).contains(&out.yaw)
+        || !(0.0..=1.0).contains(&out.throttle)
+        || out.mode > MODE_DIVE
+        || out.phase > PHASE_RECOVER
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "non-finite control output",
+            "control output out of valid bounds",
         ));
     }
     if !verify_control_output_crc(&out) {
@@ -984,5 +990,139 @@ mod tests {
         let out_abort_inv = ap_entry.step_sensor(0.05, &[entry_inverted]).unwrap();
         assert_eq!(out_abort_inv.mode, MODE_ORBIT);
         assert_eq!(out_abort_inv.phase, PHASE_IDLE);
+    }
+
+    #[test]
+    fn inverted_stall_loop_apex_departure_and_orbit_reset() {
+        // 1. Inverted + stalling (<185 kt, roll=180, pitch=-20) must unload elevator (no earth-frame
+        //    pull into the ground), command full throttle (1.0), and roll wings level first.
+        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let inv_stall = ImuSample {
+            roll_deg: 175.0,
+            pitch_deg: -20.0,
+            heading_deg: 90.0,
+            ias_kt: 145.0,
+            alt_ft: 8500.0,
+            ..Default::default()
+        };
+        let mut out = ap.step_sensor(0.05, &[inv_stall]).unwrap();
+        for _ in 0..8 {
+            out = ap.step_sensor(0.05, &[inv_stall]).unwrap();
+        }
+        assert_eq!(out.throttle, 1.0, "inverted stall must command full throttle");
+        assert!(
+            out.roll < -0.3,
+            "inverted stall must roll aggressively toward upright, got roll={}",
+            out.roll
+        );
+        assert!(
+            out.pitch.abs() <= 0.05,
+            "inverted stall must unload elevator rather than pulling inverted, got pitch={}",
+            out.pitch
+        );
+
+        // 2. Vertical loop slowing naturally to 125 kt at the inverted apex (past 165 deg) must
+        //    keep full throttle and NOT abort, whereas a true tail-slide (<95 kt) aborts to RECOVER.
+        let mut ap_loop = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        ap_loop.send_command(MODE_LOOP, 1, 0.0, 0.0, 1.0).unwrap();
+        let entry = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: 2.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            ..Default::default()
+        };
+        let out_e = ap_loop.step_sensor(0.05, &[entry]).unwrap();
+        assert_eq!(out_e.phase, PHASE_EXEC);
+
+        // Advance past 170 deg of loop accumulation at healthy speed.
+        let climbing = ImuSample {
+            pitch_rate_dps: 28.0,
+            ias_kt: 240.0,
+            alt_ft: 10500.0,
+            ..entry
+        };
+        for _ in 0..130 {
+            let _ = ap_loop.step_sensor(0.05, &[climbing]).unwrap();
+        }
+        // Apex at 125 kt inverted: stays in PHASE_EXEC with full throttle (no false abort).
+        let apex_slow = ImuSample {
+            roll_deg: 180.0,
+            pitch_deg: 0.0,
+            pitch_rate_dps: 24.0,
+            ias_kt: 125.0,
+            alt_ft: 11200.0,
+            ..entry
+        };
+        let mut out_apex = ap_loop.step_sensor(0.05, &[apex_slow]).unwrap();
+        for _ in 0..10 {
+            out_apex = ap_loop.step_sensor(0.05, &[apex_slow]).unwrap();
+        }
+        assert_eq!(out_apex.mode, MODE_LOOP);
+        assert_eq!(out_apex.phase, PHASE_EXEC);
+        assert!(
+            out_apex.throttle >= 0.99,
+            "low-speed loop apex (<220 kt) should keep full throttle, got {}",
+            out_apex.throttle
+        );
+
+        // True tail-slide departure (85 kt): aborts cleanly into PHASE_RECOVER with full throttle.
+        let tailslide = ImuSample {
+            ias_kt: 85.0,
+            ..apex_slow
+        };
+        let out_abort = ap_loop.step_sensor(0.05, &[tailslide]).unwrap();
+        assert_eq!(out_abort.phase, PHASE_RECOVER);
+        assert_eq!(out_abort.throttle, 1.0);
+
+        // 3. Explicit MODE_ORBIT reset clears accumulated PID integrators (e.g. post-crash teleport).
+        let mut ap_rst = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let windup = ImuSample {
+            roll_deg: 0.0,
+            pitch_deg: 2.0,
+            ias_kt: 220.0,
+            alt_ft: 5000.0,
+            vsi_fpm: -2000.0,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            let _ = ap_rst.step_sensor(0.05, &[windup]).unwrap();
+        }
+        let steady = ImuSample {
+            roll_deg: 15.0,
+            pitch_deg: 2.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            vsi_fpm: 0.0,
+            ..Default::default()
+        };
+        // Issue explicit MODE_ORBIT reset and verify pitch/throttle settle cleanly toward neutral cruise.
+        ap_rst
+            .send_command(MODE_ORBIT, 1, 9000.0, 350.0, 15.0)
+            .unwrap();
+        let mut out_rst = ap_rst.step_sensor(0.05, &[steady]).unwrap();
+        for _ in 0..20 {
+            out_rst = ap_rst.step_sensor(0.05, &[steady]).unwrap();
+        }
+        assert_eq!(out_rst.mode, MODE_ORBIT);
+        assert!(
+            (out_rst.throttle - 0.62).abs() < 0.05,
+            "expected cruise throttle ~0.62 after MODE_ORBIT integrator reset, got {}",
+            out_rst.throttle
+        );
+
+        // 4. decode_control_output rejects out-of-range fields even with valid CRC32.
+        let mut raw = [0u8; CONTROL_OUTPUT_SIZE];
+        raw[0..4].copy_from_slice(&1.5_f32.to_le_bytes()); // roll > 1.0
+        raw[12..16].copy_from_slice(&0.5_f32.to_le_bytes());
+        let sum = crc32(&raw[0..32]);
+        raw[32..36].copy_from_slice(&sum.to_le_bytes());
+        assert!(decode_control_output(&raw).is_err());
+
+        raw[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
+        raw[16..20].copy_from_slice(&99_u32.to_le_bytes()); // mode > MODE_DIVE
+        let sum2 = crc32(&raw[0..32]);
+        raw[32..36].copy_from_slice(&sum2.to_le_bytes());
+        assert!(decode_control_output(&raw).is_err());
     }
 }
