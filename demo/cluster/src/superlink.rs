@@ -25,11 +25,12 @@ pub const TAG_PING: u8 = 0x07;
 pub const TAG_PONG: u8 = 0x08;
 
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_MAX_MISSED_PINGS: u32 = 8;
 
 type PeerCallback = Rc<RefCell<Option<Box<dyn FnMut(Bytes)>>>>;
-type FaultCallback = Rc<RefCell<Option<Box<dyn FnMut(Vec<u8>)>>>>;
+type FaultCallback = Rc<RefCell<Option<Box<dyn FnMut(Bytes)>>>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DisconnectReason {
@@ -61,9 +62,11 @@ fn record_reason_once(slot: &Cell<Option<DisconnectReason>>, reason: DisconnectR
 pub struct SuperLink {
     tx: mpsc::Sender<Vec<u8>>,
     prio_tx: mpsc::Sender<Vec<u8>>,
+    queued_bytes: Rc<Cell<usize>>,
+    max_queued_bytes: usize,
     peer_cb: PeerCallback,
     fault_cb: FaultCallback,
-    pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>>,
+    pending_poll: Rc<RefCell<Option<oneshot::Sender<Bytes>>>>,
     closed: Rc<Cell<bool>>,
     disconnect_reason: Rc<Cell<Option<DisconnectReason>>>,
     rx_seq: Rc<Cell<u64>>,
@@ -140,19 +143,20 @@ impl SuperLink {
         let std_stream = StdUnixStream::from(owned);
         let stream = UnixStream::from_std(std_stream)?;
         let (rd, wr) = stream.into_split();
-        Ok(Self::spawn_io(rd, wr))
+        Ok(Self::spawn_io(rd, wr, DEFAULT_MAX_QUEUED_BYTES))
     }
 
-    fn spawn_io<R, W>(mut rd: R, mut wr: W) -> (Self, SuperLinkTasks)
+    fn spawn_io<R, W>(mut rd: R, mut wr: W, max_queued_bytes: usize) -> (Self, SuperLinkTasks)
     where
         R: AsyncRead + Unpin + 'static,
         W: AsyncWrite + Unpin + 'static,
     {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
         let (prio_tx, mut prio_rx) = mpsc::channel::<Vec<u8>>(64);
+        let queued_bytes = Rc::new(Cell::new(0usize));
         let peer_cb: PeerCallback = Rc::new(RefCell::new(None));
         let fault_cb: FaultCallback = Rc::new(RefCell::new(None));
-        let pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>> =
+        let pending_poll: Rc<RefCell<Option<oneshot::Sender<Bytes>>>> =
             Rc::new(RefCell::new(None));
         let closed = Rc::new(Cell::new(false));
         let disconnect_reason = Rc::new(Cell::new(None));
@@ -166,6 +170,7 @@ impl SuperLink {
         let closed_wr = closed.clone();
         let reason_wr = disconnect_reason.clone();
         let shutdown_tx_wr = shutdown_tx.clone();
+        let queued_wr = queued_bytes.clone();
         let writer = tokio::task::spawn_local(async move {
             let mut write_failed = false;
             loop {
@@ -181,7 +186,10 @@ impl SuperLink {
                         None => break,
                     },
                     res = rx.recv() => match res {
-                        Some(b) => b,
+                        Some(b) => {
+                            queued_wr.set(queued_wr.get().saturating_sub(b.len()));
+                            b
+                        }
                         None => break,
                     },
                 };
@@ -206,7 +214,11 @@ impl SuperLink {
                 }
             }
             if *drain_wr.borrow() && !*shutdown_wr.borrow() && !write_failed {
-                while let Ok(buf) = prio_rx.try_recv().or_else(|_| rx.try_recv()) {
+                while let Ok(buf) = prio_rx.try_recv().or_else(|_| {
+                    rx.try_recv().inspect(|b| {
+                        queued_wr.set(queued_wr.get().saturating_sub(b.len()));
+                    })
+                }) {
                     let write_res = tokio::select! {
                         biased;
                         _ = shutdown_wr.wait_for(|&v| v) => {
@@ -228,6 +240,11 @@ impl SuperLink {
                     };
                 }
             }
+            rx.close();
+            while rx.try_recv().is_ok() {}
+            prio_rx.close();
+            while prio_rx.try_recv().is_ok() {}
+            queued_wr.set(0);
             closed_wr.set(true);
             let _ = shutdown_tx_wr.send(true);
         });
@@ -281,25 +298,26 @@ impl SuperLink {
                     record_reason_once(&reason_rd, reason);
                     break;
                 }
+                let body = Bytes::from(body);
                 let tag = body[0];
-                let payload = &body[1..];
+                let payload = body.slice(1..);
                 match tag {
                     TAG_PEER_RECV => {
                         rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
                         if let Some(cb) = cb_slot.borrow_mut().as_mut() {
-                            cb(Bytes::copy_from_slice(payload));
+                            cb(payload);
                         }
                     }
                     TAG_POLL_RES => {
                         rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
                         if let Some(reply) = poll_slot.borrow_mut().take() {
-                            let _ = reply.send(payload.to_vec());
+                            let _ = reply.send(payload);
                         }
                     }
                     TAG_FAULT_INJECT => {
                         rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
                         if let Some(cb) = fault_slot.borrow_mut().as_mut() {
-                            cb(payload.to_vec());
+                            cb(payload);
                         }
                     }
                     TAG_PONG => {
@@ -308,9 +326,15 @@ impl SuperLink {
                     _ => {}
                 }
             }
-            // Drop any waiter on disconnect and ensure writer closes too.
+            // Drop callbacks and any poll waiter on disconnect so Gate/controllers never stay pinned.
             closed_rd.set(true);
             let _ = poll_slot.borrow_mut().take();
+            if let Ok(mut cb) = cb_slot.try_borrow_mut() {
+                *cb = None;
+            }
+            if let Ok(mut cb) = fault_slot.try_borrow_mut() {
+                *cb = None;
+            }
             let _ = shutdown_tx_rd.send(true);
         });
 
@@ -319,6 +343,8 @@ impl SuperLink {
             Self {
                 tx,
                 prio_tx,
+                queued_bytes,
+                max_queued_bytes,
                 peer_cb,
                 fault_cb,
                 pending_poll,
@@ -356,6 +382,12 @@ impl SuperLink {
         self.closed.set(true);
         record_reason_once(&self.disconnect_reason, reason);
         let _ = self.pending_poll.borrow_mut().take();
+        if let Ok(mut cb) = self.peer_cb.try_borrow_mut() {
+            *cb = None;
+        }
+        if let Ok(mut cb) = self.fault_cb.try_borrow_mut() {
+            *cb = None;
+        }
         let _ = self.shutdown_tx.send(true);
     }
 
@@ -380,13 +412,28 @@ impl SuperLink {
 
     pub fn set_fault_handler<F>(&self, handler: F)
     where
-        F: FnMut(Vec<u8>) + 'static,
+        F: FnMut(Bytes) + 'static,
     {
         *self.fault_cb.borrow_mut() = Some(Box::new(handler));
     }
 
     pub fn clear_fault_handler(&self) {
         *self.fault_cb.borrow_mut() = None;
+    }
+
+    fn try_send_normal(&self, buf: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        let len = buf.len();
+        let cur = self.queued_bytes.get();
+        if cur > 0 && cur.saturating_add(len) > self.max_queued_bytes {
+            return Err(mpsc::error::TrySendError::Full(buf));
+        }
+        self.tx.try_send(buf)?;
+        self.queued_bytes.set(cur.saturating_add(len));
+        Ok(())
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.get()
     }
 
     /// Forward an opaque cluster RPC frame to `super-node` for delivery over UART or TCP.
@@ -418,7 +465,7 @@ impl SuperLink {
         buf.push(to_bytes.len() as u8);
         buf.extend_from_slice(to_bytes);
         buf.extend_from_slice(&frame);
-        match self.tx.try_send(buf) {
+        match self.try_send_normal(buf) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.closed.set(true);
@@ -437,7 +484,7 @@ impl SuperLink {
         if let Ok(json) = serde_json::to_vec(msg)
             && json.len() < MAX_FRAME_LEN
         {
-            let _ = self.tx.try_send(build_frame(TAG_OUT_SEND, &json));
+            let _ = self.try_send_normal(build_frame(TAG_OUT_SEND, &json));
         }
     }
 
@@ -657,7 +704,7 @@ mod tests {
                 let fd_flags = unsafe { libc::fcntl(child_raw, libc::F_GETFD) };
                 assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
 
-                let seen_fault = Rc::new(RefCell::new(Vec::<u8>::new()));
+                let seen_fault = Rc::new(RefCell::new(Bytes::new()));
                 let seen_clone = seen_fault.clone();
                 link.set_fault_handler(move |payload| {
                     *seen_clone.borrow_mut() = payload;
@@ -672,7 +719,7 @@ mod tests {
                     .await
                     .unwrap();
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                assert_eq!(seen_fault.borrow().as_slice(), fault_json);
+                assert_eq!(seen_fault.borrow().as_ref(), fault_json);
 
                 link.send_out_priority(&serde_json::json!({"kind": "supervisor_fatal"}));
                 link.shutdown_graceful(tasks, Duration::from_millis(200)).await;
@@ -770,6 +817,53 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
                 assert!(link.is_closed());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn normal_tx_respects_byte_budget_and_disconnect_releases_callbacks() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut parent, child) = tokio::io::duplex(256);
+                let (rd, wr) = tokio::io::split(child);
+                let (link, mut tasks) = SuperLink::spawn_io(rd, wr, 4096);
+
+                let dropped = Rc::new(Cell::new(false));
+                struct DropFlag(Rc<Cell<bool>>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.set(true);
+                    }
+                }
+                let flag = DropFlag(dropped.clone());
+                link.set_peer_handler(move |_frame| {
+                    let _ = &flag;
+                });
+
+                // Enqueue payloads larger than the 4 KiB budget while parent isn't reading.
+                for _ in 0..16 {
+                    link.send_peer("2", Bytes::from(vec![0xABu8; 1024]))
+                        .expect("enqueue");
+                }
+                assert!(link.queued_bytes() <= 4096);
+
+                // Drain from parent and verify queued_bytes returns to 0.
+                let mut sink = [0u8; 512];
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                while link.queued_bytes() > 0 && tokio::time::Instant::now() < deadline {
+                    let _ = tokio::time::timeout(Duration::from_millis(20), parent.read(&mut sink))
+                        .await;
+                }
+                assert_eq!(link.queued_bytes(), 0);
+
+                // Closing peer releases peer_cb without needing external clear_peer_handler().
+                drop(parent);
+                let _ = tokio::time::timeout(Duration::from_millis(200), tasks.wait_disconnected())
+                    .await
+                    .expect("disconnect");
+                assert!(dropped.get());
             })
             .await;
     }

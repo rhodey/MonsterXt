@@ -98,13 +98,16 @@ if pgrep -f "$zig_pat" >/dev/null 2>&1 || pgrep -f "$rust_pat" >/dev/null 2>&1; 
         sleep 0.1
         i=$((i + 1))
     done
-    if pgrep -f "$zig_pat" >/dev/null 2>&1 || pgrep -f "$rust_pat" >/dev/null 2>&1; then
-        echo "WARNING: some demo processes survived SIGKILL; skipping /tmp cleanup:" >&2
-        pgrep -fl "$zig_pat" >&2 || true
-        pgrep -fl "$rust_pat" >&2 || true
-    else
-        rm -rf /tmp/mxt-demo-* /tmp/mft-demo-* /tmp/mxt-gcs-* 2>/dev/null || true
-    fi
+fi
+
+if pgrep -f "$zig_pat" >/dev/null 2>&1 || pgrep -f "$rust_pat" >/dev/null 2>&1; then
+    echo "WARNING: some demo processes survived SIGKILL; skipping /tmp cleanup:" >&2
+    pgrep -fl "$zig_pat" >&2 || true
+    pgrep -fl "$rust_pat" >&2 || true
+elif [ -x ./demo/super/zig-out/bin/demo ] && ./demo/super/zig-out/bin/demo --cleanup-tmp >/dev/null 2>&1; then
+    :
+else
+    rm -rf /tmp/mxt-demo-* /tmp/mft-demo-* /tmp/mxt-gcs-* 2>/dev/null || true
 fi
 rm -f demo.pid
 EOF

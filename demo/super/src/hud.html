@@ -655,6 +655,59 @@
   }
 
   const el = (id) => document.getElementById(id);
+  const dom = {
+    ias: el('val-ias'),
+    alt: el('val-alt'),
+    roll: el('val-roll'),
+    pitch: el('val-pitch'),
+    stickDot: el('stick-dot'),
+    stickVec: el('stick-vec'),
+    thrFill: el('thr-fill'),
+    thrVal: el('val-thr'),
+    mTitle: el('maneuver-title'),
+    mPhases: el('maneuver-phases'),
+    phEntry: el('ph-entry'),
+    phExec: el('ph-exec'),
+    phRecover: el('ph-recover'),
+    toast: el('toast'),
+    toastDot: el('toast-dot'),
+    toastTitle: el('toast-title'),
+    toastDetailRow: el('toast-detail-row'),
+    toastDetail: el('toast-detail'),
+    ftBox: el('ft-box'),
+    ftMeta: el('ft-meta'),
+    ftNodes: el('ft-nodes'),
+    rfBar: el('rf-bar'),
+    rfDot: el('rf-dot'),
+    rfState: el('rf-state'),
+    rfSub: el('rf-sub'),
+    xtLat: el('xt-lat'),
+    xtNodes: el('xt-nodes'),
+    xtImu: el('xt-imu'),
+    xtOut: el('xt-out'),
+    cliBox: el('cli-box'),
+  };
+  const intFmt = new Intl.NumberFormat('en-US');
+
+  function setText(node, val) {
+    if (node.textContent !== val) node.textContent = val;
+  }
+  function setClass(node, val) {
+    if (node.className !== val) node.className = val;
+  }
+  function setAttr(node, name, val) {
+    if (node.getAttribute(name) !== val) node.setAttribute(name, val);
+  }
+  function setStyle(node, prop, val) {
+    if (node.style[prop] !== val) node.style[prop] = val;
+  }
+  function toggleClass(node, cls, on) {
+    if (node.classList.contains(cls) !== on) node.classList.toggle(cls, on);
+  }
+  function scaleStick(v) {
+    const clamped = Math.max(-1, Math.min(1, v || 0));
+    return Math.sign(clamped) * Math.pow(Math.abs(clamped), 0.55);
+  }
 
   function sortNodes(nodes) {
     return [...nodes].sort((a, b) => {
@@ -760,109 +813,105 @@
   function applyState(st) {
     // Telemetry
     const sim = st.sim || {};
-    el('val-ias').textContent = Math.round(sim.ias_kt || 0).toString();
-    el('val-alt').textContent = Math.round(sim.alt_ft || 0).toLocaleString('en-US');
-    el('val-roll').textContent = formatSignedDeg(sim.roll_deg || 0);
-    el('val-pitch').textContent = formatSignedDeg(sim.pitch_deg || 0);
+    setText(dom.ias, Math.round(sim.ias_kt || 0).toString());
+    setText(dom.alt, intFmt.format(Math.round(sim.alt_ft || 0)));
+    setText(dom.roll, formatSignedDeg(sim.roll_deg || 0));
+    setText(dom.pitch, formatSignedDeg(sim.pitch_deg || 0));
 
     // 2D Stick XY & Throttle (non-linear curve amplifies small trim/orbit inputs while preserving full-range headroom)
     const stick = st.stick || {};
-    const scaleStick = (v) => {
-      const clamped = Math.max(-1, Math.min(1, v || 0));
-      return Math.sign(clamped) * Math.pow(Math.abs(clamped), 0.55);
-    };
     const rx = scaleStick(stick.roll);
     const py = scaleStick(stick.pitch);
-    const cx = 46 + rx * 38;
-    const cy = 46 - py * 38; // nose-up pitch moves dot up
-    el('stick-dot').setAttribute('cx', cx.toFixed(1));
-    el('stick-dot').setAttribute('cy', cy.toFixed(1));
-    el('stick-vec').setAttribute('x2', cx.toFixed(1));
-    el('stick-vec').setAttribute('y2', cy.toFixed(1));
+    const cxStr = (46 + rx * 38).toFixed(1);
+    const cyStr = (46 - py * 38).toFixed(1); // nose-up pitch moves dot up
+    setAttr(dom.stickDot, 'cx', cxStr);
+    setAttr(dom.stickDot, 'cy', cyStr);
+    setAttr(dom.stickVec, 'x2', cxStr);
+    setAttr(dom.stickVec, 'y2', cyStr);
 
     const thr = Math.max(0, Math.min(1, stick.throttle || 0));
     const thrPct = Math.round(thr * 100);
-    el('thr-fill').style.height = thrPct + '%';
-    el('val-thr').textContent = thrPct + '%';
+    const thrStr = thrPct + '%';
+    setStyle(dom.thrFill, 'height', thrStr);
+    setText(dom.thrVal, thrStr);
 
     // Maneuver
     const m = st.maneuver || {};
-    const mTitle = el('maneuver-title');
-    const mPhases = el('maneuver-phases');
-    const isStunt = m.mode && m.mode !== 'ORBIT' && m.phase !== 'IDLE';
+    const isStunt = !!(m.mode && m.mode !== 'ORBIT' && m.phase !== 'IDLE');
     if (isStunt) {
-      mTitle.classList.remove('idle');
-      mTitle.textContent = maneuverDisplayName(m.mode, m.dir || '');
-      mPhases.style.opacity = '1';
-      el('ph-entry').classList.toggle('active', m.phase === 'ENTRY');
-      el('ph-exec').classList.toggle('active', m.phase === 'EXEC');
-      el('ph-recover').classList.toggle('active', m.phase === 'RECOVER');
-      el('ph-entry').textContent = m.phase === 'ENTRY' ? '[ENTRY]' : 'ENTRY';
-      el('ph-exec').textContent = m.phase === 'EXEC' ? '[EXEC]' : 'EXEC';
-      el('ph-recover').textContent = m.phase === 'RECOVER' ? '[RECOVER]' : 'RECOVER';
+      toggleClass(dom.mTitle, 'idle', false);
+      setText(dom.mTitle, maneuverDisplayName(m.mode, m.dir || ''));
+      setStyle(dom.mPhases, 'opacity', '1');
+      const isEntry = m.phase === 'ENTRY';
+      const isExec = m.phase === 'EXEC';
+      const isRecover = m.phase === 'RECOVER';
+      toggleClass(dom.phEntry, 'active', isEntry);
+      toggleClass(dom.phExec, 'active', isExec);
+      toggleClass(dom.phRecover, 'active', isRecover);
+      setText(dom.phEntry, isEntry ? '[ENTRY]' : 'ENTRY');
+      setText(dom.phExec, isExec ? '[EXEC]' : 'EXEC');
+      setText(dom.phRecover, isRecover ? '[RECOVER]' : 'RECOVER');
     } else {
-      mTitle.classList.add('idle');
-      mTitle.textContent = 'ORBIT · STANDBY';
-      mPhases.style.opacity = '0.70';
-      for (const [id, lbl] of [['ph-entry', 'ENTRY'], ['ph-exec', 'EXEC'], ['ph-recover', 'RECOVER']]) {
-        el(id).classList.remove('active');
-        el(id).textContent = lbl;
-      }
+      toggleClass(dom.mTitle, 'idle', true);
+      setText(dom.mTitle, 'ORBIT · STANDBY');
+      setStyle(dom.mPhases, 'opacity', '0.7');
+      toggleClass(dom.phEntry, 'active', false);
+      setText(dom.phEntry, 'ENTRY');
+      toggleClass(dom.phExec, 'active', false);
+      setText(dom.phExec, 'EXEC');
+      toggleClass(dom.phRecover, 'active', false);
+      setText(dom.phRecover, 'RECOVER');
     }
 
     // Chaos / Event Toast
     const toast = st.toast || {};
-    const toastEl = el('toast');
     if (toast.active && toast.title) {
-      toastEl.classList.add('visible');
-      el('toast-dot').className = 'dot ' + (toast.kind === 'ok' ? 'leader' : toast.kind === 'down' ? 'offline' : 'warn');
-      el('toast-title').textContent = toast.title;
-      const detailRow = el('toast-detail-row');
+      toggleClass(dom.toast, 'visible', true);
+      setClass(dom.toastDot, 'dot ' + (toast.kind === 'ok' ? 'leader' : toast.kind === 'down' ? 'offline' : 'warn'));
+      setText(dom.toastTitle, toast.title);
       if (toast.detail) {
-        detailRow.classList.remove('hidden');
-        el('toast-detail').textContent = toast.detail;
+        toggleClass(dom.toastDetailRow, 'hidden', false);
+        setText(dom.toastDetail, toast.detail);
       } else {
-        detailRow.classList.add('hidden');
+        toggleClass(dom.toastDetailRow, 'hidden', true);
       }
     } else {
-      toastEl.classList.remove('visible');
+      toggleClass(dom.toast, 'visible', false);
     }
 
     // MonsterFt Cluster
-    const ftBox = el('ft-box');
-    const rfBar = el('rf-bar');
-    ftBox.classList.remove('hidden');
-    rfBar.classList.remove('hidden');
+    toggleClass(dom.ftBox, 'hidden', false);
+    toggleClass(dom.rfBar, 'hidden', false);
     const ft = st.ft || {};
-    el('ft-meta').textContent = `m=${ft.missions || 0}`;
-    renderCluster(el('ft-nodes'), 'ft', ft.nodes || [], ft.seq || 0, 'ok');
+    setText(dom.ftMeta, `m=${ft.missions || 0}`);
+    renderCluster(dom.ftNodes, 'ft', ft.nodes || [], ft.seq || 0, 'ok');
 
     // RF Link
     if (st.rf_up !== false) {
-      el('rf-dot').className = 'dot leader';
-      el('rf-state').textContent = 'UP';
-      el('rf-sub').textContent = 'GCS ⇄ FC';
+      setClass(dom.rfDot, 'dot leader');
+      setText(dom.rfState, 'UP');
+      setText(dom.rfSub, 'GCS ⇄ FC');
     } else {
-      el('rf-dot').className = 'dot offline';
-      el('rf-state').textContent = 'DOWN';
-      el('rf-sub').textContent = st.rf_queued ? 'QUEUED · AUTO' : 'AUTONOMOUS';
+      setClass(dom.rfDot, 'dot offline');
+      setText(dom.rfState, 'DOWN');
+      setText(dom.rfSub, st.rf_queued ? 'QUEUED · AUTO' : 'AUTONOMOUS');
     }
 
     // MonsterXt Cluster
     const xt = st.xt || {};
-    el('xt-lat').textContent = xt.lat_ms != null ? `${Number(xt.lat_ms).toFixed(1)}ms` : '-- ms';
-    renderCluster(el('xt-nodes'), 'xt', xt.nodes || [], xt.seq || 0, 'ok');
+    setText(dom.xtLat, xt.lat_ms != null ? `${Number(xt.lat_ms).toFixed(1)}ms` : '-- ms');
+    renderCluster(dom.xtNodes, 'xt', xt.nodes || [], xt.seq || 0, 'ok');
 
-    const imuEl = el('xt-imu');
-    const outEl = el('xt-out');
-    imuEl.textContent = `IMU ${xt.imu || 0}/3`;
-    outEl.textContent = `OUT ${xt.out || 0}/3`;
-    imuEl.classList.toggle('degraded', (xt.imu || 0) < 3);
-    outEl.classList.toggle('degraded', (xt.out || 0) < 3);
+    const imuVal = xt.imu || 0;
+    const outVal = xt.out || 0;
+    setText(dom.xtImu, `IMU ${imuVal}/3`);
+    setText(dom.xtOut, `OUT ${outVal}/3`);
+    toggleClass(dom.xtImu, 'degraded', imuVal < 3);
+    toggleClass(dom.xtOut, 'degraded', outVal < 3);
 
     // Bottom-right CLI logs (last 4 lines, updated in-place to avoid DOM churn)
     if (Array.isArray(st.logs) && st.logs.length > 0) {
-      const cli = el('cli-box');
+      const cli = dom.cliBox;
       const slice = st.logs.slice(-4);
       while (cli.children.length < slice.length) {
         const lineEl = document.createElement('div');
@@ -875,9 +924,10 @@
       for (let i = 0; i < slice.length; i++) {
         const line = slice[i];
         const lineEl = cli.children[i];
-        const cls = 'cli-line ' + classifyLog(line);
-        if (lineEl.className !== cls) lineEl.className = cls;
-        if (lineEl.textContent !== line) lineEl.textContent = line;
+        const kind = classifyLog(line);
+        const cls = kind ? 'cli-line ' + kind : 'cli-line';
+        setClass(lineEl, cls);
+        setText(lineEl, line);
       }
     }
   }
@@ -922,12 +972,29 @@
     return;
   }
 
-  // Live SSE stream with single-connection lifecycle, automatic reconnect,
-  // 5s staleness watchdog, and auto-reload when HUD build changes.
+  // Live SSE stream with single-connection lifecycle, automatic reconnect with
+  // capped backoff, 5s staleness watchdog, and auto-reload when HUD build changes.
   let seenVersion = null;
   let activeEs = null;
+  let activeVersionHandler = null;
   let reconnectTimer = null;
   let lastMsgAt = performance.now();
+  let errStreak = 0;
+
+  function closeActiveEs() {
+    if (activeEs === null) return;
+    const es = activeEs;
+    const vh = activeVersionHandler;
+    activeEs = null;
+    activeVersionHandler = null;
+    es.onopen = null;
+    es.onmessage = null;
+    es.onerror = null;
+    if (vh !== null) {
+      es.removeEventListener('version', vh);
+    }
+    es.close();
+  }
 
   function scheduleReconnect(delayMs) {
     if (reconnectTimer !== null) return;
@@ -942,31 +1009,32 @@
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    if (activeEs !== null) {
-      activeEs.close();
-      activeEs = null;
-    }
+    closeActiveEs();
     const es = new EventSource('/events');
     activeEs = es;
     lastMsgAt = performance.now();
 
     es.onopen = () => {
       if (activeEs !== es) return;
+      errStreak = 0;
       lastMsgAt = performance.now();
     };
-    es.addEventListener('version', (ev) => {
+    const onVersion = (ev) => {
       if (activeEs !== es) return;
+      errStreak = 0;
       lastMsgAt = performance.now();
       if (seenVersion !== null && ev.data !== seenVersion) {
-        activeEs = null;
-        es.close();
+        closeActiveEs();
         window.location.reload();
         return;
       }
       seenVersion = ev.data;
-    });
+    };
+    activeVersionHandler = onVersion;
+    es.addEventListener('version', onVersion);
     es.onmessage = (ev) => {
       if (activeEs !== es) return;
+      errStreak = 0;
       lastMsgAt = performance.now();
       try {
         applyState(JSON.parse(ev.data));
@@ -974,17 +1042,16 @@
     };
     es.onerror = () => {
       if (activeEs !== es) return;
-      activeEs = null;
-      es.close();
-      scheduleReconnect(1000);
+      closeActiveEs();
+      const delay = Math.min(1000 * Math.pow(2, errStreak), 5000);
+      errStreak = Math.min(errStreak + 1, 4);
+      scheduleReconnect(delay);
     };
   }
 
   const stalenessTimer = setInterval(() => {
     if (activeEs !== null && performance.now() - lastMsgAt > 5000) {
-      const stale = activeEs;
-      activeEs = null;
-      stale.close();
+      closeActiveEs();
       scheduleReconnect(200);
     }
   }, 1000);
@@ -994,10 +1061,7 @@
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    if (activeEs !== null) {
-      activeEs.close();
-      activeEs = null;
-    }
+    closeActiveEs();
   });
   connect();
 })();

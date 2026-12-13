@@ -481,10 +481,8 @@ fn writeClusterNodesJson(
     try w.writeByte(']');
 }
 
-fn publishHudSnapshot(hud: *hud_mod.HudServer, a: HudSnapshotArgs) void {
-    if (!hud.isEnabled()) return;
-    var buf: [8192]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
+fn formatHudSnapshot(buf: []u8, a: HudSnapshotArgs, logs: *const hud_mod.LogRing) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
 
     const out = a.last_control orelse ControlOutput{};
     const dir_trim = std.mem.trim(u8, dirSuffix(out.mode, a.active_dir), " ");
@@ -515,28 +513,40 @@ fn publishHudSnapshot(hud: *hud_mod.HudServer, a: HudSnapshotArgs) void {
             a.ft_seq,
             a.ft_missions,
         },
-    ) catch return;
-    writeClusterNodesJson(&w, a.ft_leader, a.ft_followers, a.ft_notes, a.now_ms) catch return;
+    ) catch return null;
+    writeClusterNodesJson(&w, a.ft_leader, a.ft_followers, a.ft_notes, a.now_ms) catch return null;
 
     w.print(
         "}},\"xt\":{{\"seq\":{d},\"lat_ms\":{d:.2},\"imu\":{d},\"out\":{d},\"nodes\":",
         .{ a.xt_seq, lat_ms, a.xt_imu, a.xt_out },
-    ) catch return;
-    writeClusterNodesJson(&w, a.xt_leader, a.xt_followers, a.xt_notes, a.now_ms) catch return;
+    ) catch return null;
+    writeClusterNodesJson(&w, a.xt_leader, a.xt_followers, a.xt_notes, a.now_ms) catch return null;
 
     if (a.toast.isActive(a.now_ms)) {
-        w.print("}},\"toast\":{{\"active\":true,\"kind\":\"{s}\",\"title\":", .{a.toast.kind.str()}) catch return;
-        hud_mod.writeJsonEscaped(&w, a.toast.title[0..a.toast.title_len]) catch return;
-        w.writeAll(",\"detail\":") catch return;
-        hud_mod.writeJsonEscaped(&w, a.toast.detail[0..a.toast.detail_len]) catch return;
-        w.writeAll("},\"logs\":") catch return;
+        w.print("}},\"toast\":{{\"active\":true,\"kind\":\"{s}\",\"title\":", .{a.toast.kind.str()}) catch return null;
+        hud_mod.writeJsonEscaped(&w, a.toast.title[0..a.toast.title_len]) catch return null;
+        w.writeAll(",\"detail\":") catch return null;
+        hud_mod.writeJsonEscaped(&w, a.toast.detail[0..a.toast.detail_len]) catch return null;
+        w.writeAll("},\"logs\":") catch return null;
     } else {
-        w.writeAll("},\"toast\":{\"active\":false},\"logs\":") catch return;
+        w.writeAll("},\"toast\":{\"active\":false},\"logs\":") catch return null;
     }
 
-    hud_logs.writeJsonArray(&w) catch return;
-    w.writeByte('}') catch return;
-    hud.broadcast(w.buffered());
+    const logs_start = w.end;
+    for ([_]usize{ hud_mod.LogRing.CAP, 2, 0 }) |max_lines| {
+        w.end = logs_start;
+        logs.writeJsonArrayMax(&w, max_lines) catch continue;
+        w.writeByte('}') catch continue;
+        return w.buffered();
+    }
+    return null;
+}
+
+fn publishHudSnapshot(hud: *hud_mod.HudServer, a: HudSnapshotArgs) void {
+    if (!hud.isEnabled()) return;
+    var buf: [8192]u8 = undefined;
+    const payload = formatHudSnapshot(&buf, a, &hud_logs) orelse return;
+    hud.broadcast(payload);
 }
 
 fn sendJson(fd: sys.fd_t, dest: sys.SockAddrV4, comptime fmt_str: []const u8, args: anytype) void {
@@ -948,6 +958,7 @@ fn usage() noreturn {
         \\  --wasm PATH             Path to step.wasm
         \\  --cluster-bin-dir PATH  Directory containing xt-node and ft-node
         \\  --log-file PATH         Rotate main stdout/stderr log file at 100 MiB (.1 backup)
+        \\  --cleanup-tmp           Clean stale unlocked /tmp demo dirs & macOS SHM trampolines and exit
         \\
     , .{});
     std.process.exit(2);
@@ -960,12 +971,13 @@ fn usage() noreturn {
 ///   and live console status dashboard.
 pub fn main(init: std.process.Init) !void {
     sys.installStopSignals();
-    const alloc = init.gpa;
+    const alloc = sys.prodAllocator(init.gpa);
     const arena = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(arena);
 
     var cfg: Config = .{};
+    var cleanup_tmp = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -1012,6 +1024,8 @@ pub fn main(init: std.process.Init) !void {
             cfg.cluster_bin_dir = next(args, &i);
         } else if (std.mem.eql(u8, a, "--log-file")) {
             cfg.log_file = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--cleanup-tmp")) {
+            cleanup_tmp = true;
         } else if (std.mem.eql(u8, a, "--external-xt")) {
             const spec = next(args, &i);
             cfg.external_xt_spec = spec;
@@ -1022,6 +1036,11 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("unknown flag: {s}\n", .{a});
             usage();
         }
+    }
+
+    if (cleanup_tmp) {
+        cleanupDemoTmpDirs(io);
+        return;
     }
 
     const exe_path = try std.process.executablePathAlloc(io, arena);
@@ -1293,6 +1312,8 @@ pub fn main(init: std.process.Init) !void {
     var udp_buf: [8192]u8 = undefined;
     var pollfds: [3]posix.pollfd = undefined;
     const synth_period_ms: u64 = @intCast(@max(@divTrunc(1000, @max(cfg.hz, 1)), 10));
+    var json_arena = std.heap.ArenaAllocator.init(alloc);
+    defer json_arena.deinit();
 
     while (!sys.stop_requested.load(.acquire)) {
         const now = sys.nowMs();
@@ -1376,6 +1397,7 @@ pub fn main(init: std.process.Init) !void {
 
         // 2. Drain MonsterFt Ground Control messages (ft_change, maneuver_committed, black_box_stats, fault).
         while (sys.udpRecv(ft_udp, &udp_buf)) |pkt| {
+            defer _ = json_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             const FtMsg = struct {
                 type: []const u8,
                 from: ?[]const u8 = null,
@@ -1396,9 +1418,7 @@ pub fn main(init: std.process.Init) !void {
                 kind: ?[]const u8 = null,
                 detail: ?[]const u8 = null,
             };
-            const parsed = std.json.parseFromSlice(FtMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
-            defer parsed.deinit();
-            const m = parsed.value;
+            const m = std.json.parseFromSliceLeaky(FtMsg, json_arena.allocator(), pkt, .{ .ignore_unknown_fields = true }) catch continue;
             const from = m.from orelse "?";
 
             if (std.mem.eql(u8, m.type, "ft_change")) {
@@ -1540,6 +1560,7 @@ pub fn main(init: std.process.Init) !void {
 
         // 3. Drain mirrored Xt messages and X-Plane sim_state snapshots from flight-bridge (or direct Xt).
         while (sys.udpRecv(dir_udp, &udp_buf)) |pkt| {
+            defer _ = json_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             const DirMsg = struct {
                 type: []const u8,
                 // sim_state fields (from flight-bridge)
@@ -1581,9 +1602,7 @@ pub fn main(init: std.process.Init) !void {
                 gate_open: bool = false,
                 detail: ?[]const u8 = null,
             };
-            const parsed = std.json.parseFromSlice(DirMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
-            defer parsed.deinit();
-            const m = parsed.value;
+            const m = std.json.parseFromSliceLeaky(DirMsg, json_arena.allocator(), pkt, .{ .ignore_unknown_fields = true }) catch continue;
 
             if (std.mem.eql(u8, m.type, "super_hb")) {
                 const k = m.kind orelse "";
@@ -2775,4 +2794,56 @@ test "cleanupDemoTmpDirs preserves flock files and skips actively locked gcs dir
     locked_kept.close(io);
     // Stale unlocked gcs dir must be deleted.
     try std.testing.expectError(error.FileNotFound, tmp.openDir(io, stale_dir, .{}));
+}
+
+test "formatHudSnapshot falls back to fewer log lines instead of dropping on tight buffer" {
+    var logs: hud_mod.LogRing = .{};
+    var line_buf: [192]u8 = undefined;
+    for (0..64) |idx| {
+        @memcpy(line_buf[idx * 3 .. idx * 3 + 3], "\"\\x");
+    }
+    const long_line = line_buf[0..];
+    logs.push(long_line);
+    logs.push(long_line);
+    logs.push(long_line);
+    logs.push(long_line);
+
+    const ft_notes: [3]hud_mod.NodeNote = @splat(.{});
+    const xt_notes: [3]hud_mod.NodeNote = @splat(.{});
+    const toast: hud_mod.Toast = .{};
+    const args: HudSnapshotArgs = .{
+        .now_ms = 1000,
+        .rf_up = true,
+        .rf_queued = false,
+        .sim = .{},
+        .last_control = null,
+        .active_dir = 1.0,
+        .ft_leader = "1",
+        .ft_followers = .{ false, true, true },
+        .ft_seq = 10,
+        .ft_missions = 2,
+        .ft_notes = &ft_notes,
+        .xt_leader = "2",
+        .xt_followers = .{ true, false, true },
+        .xt_seq = 20,
+        .xt_lat_us = 1500,
+        .xt_imu = 3,
+        .xt_out = 3,
+        .xt_notes = &xt_notes,
+        .toast = &toast,
+    };
+
+    // Full 8 KiB buffer includes all 4 lines.
+    var full_buf: [8192]u8 = undefined;
+    const full_json = formatHudSnapshot(&full_buf, args, &logs) orelse return error.ExpectedJson;
+    const full_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, full_json, .{});
+    defer full_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 4), full_parsed.value.object.get("logs").?.array.items.len);
+
+    // Tight buffer that fits prefix + 0 logs (too small for 4 or 2 escaped lines) still emits valid JSON with [].
+    var tight_buf: [700]u8 = undefined;
+    const tight_json = formatHudSnapshot(&tight_buf, args, &logs) orelse return error.ExpectedFallbackJson;
+    const tight_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, tight_json, .{});
+    defer tight_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), tight_parsed.value.object.get("logs").?.array.items.len);
 }

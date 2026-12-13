@@ -876,7 +876,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     let diag_link = super_link.clone();
     let diag_sup = supervisor.clone();
     let diag_notify = health_notify.clone();
-    supervisor.on_error(move |err| {
+    let err_lid = supervisor.on_error(move |err| {
         eprintln!("[ft-{diag_id}/supervisor] {err}");
         let is_fatal = diag_sup.is_stopped()
             || err.message.contains("panicked")
@@ -912,7 +912,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     let open_id = id.clone();
     let open_link = super_link.clone();
     let open_stop_at = last_stop_at.clone();
-    if let Err(err) = supervisor.on_open(move |gate| {
+    let open_lid = match supervisor.on_open(move |gate| {
         if let Some(stopped_at) = open_stop_at.take() {
             let restart_ms = stopped_at.elapsed().as_millis();
             if restart_ms >= 1000 {
@@ -925,7 +925,11 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                 });
             }
         }
-        *open_gate_slot.borrow_mut() = Some(gate.clone());
+        if let Some(prev_gate) = open_gate_slot.borrow_mut().replace(gate.clone()) {
+            for lid in open_listeners.borrow_mut().drain(..) {
+                let _ = prev_gate.off(lid);
+            }
+        }
 
         let mut lids = open_listeners.borrow_mut();
         lids.clear();
@@ -985,16 +989,31 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             lids.push(lid);
         }
     }) {
-        return (Err(err), EmergencyCleanup::default());
-    }
+        Ok(lid) => lid,
+        Err(err) => {
+            supervisor.off(err_lid);
+            super_link.shutdown();
+            return (Err(err), EmergencyCleanup::default());
+        }
+    };
 
     let mut sigint = match signal(SignalKind::interrupt()) {
         Ok(s) => s,
-        Err(err) => return (Err(io_error(err)), EmergencyCleanup::default()),
+        Err(err) => {
+            supervisor.off(open_lid);
+            supervisor.off(err_lid);
+            super_link.shutdown();
+            return (Err(io_error(err)), EmergencyCleanup::default());
+        }
     };
     let mut sigterm = match signal(SignalKind::terminate()) {
         Ok(s) => s,
-        Err(err) => return (Err(io_error(err)), EmergencyCleanup::default()),
+        Err(err) => {
+            supervisor.off(open_lid);
+            supervisor.off(err_lid);
+            super_link.shutdown();
+            return (Err(io_error(err)), EmergencyCleanup::default());
+        }
     };
     let mut driver_task = tokio::task::spawn_local(driver.run());
     let health_sup = supervisor.clone();
@@ -1076,6 +1095,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             super_tasks.take(),
         )
         .await;
+        supervisor.off(open_lid);
+        supervisor.off(err_lid);
+        if let Some(g) = active_gate.borrow_mut().take() {
+            for lid in active_listeners.borrow_mut().drain(..) {
+                let _ = g.off(lid);
+            }
+        }
         let cleanup = EmergencyCleanup {
             unreaped_pids: fault_ctrl.take_unreaped_pids(),
             active_ipc: active_ipc.borrow_mut().take(),
@@ -1266,6 +1292,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         super_tasks.take(),
     )
     .await;
+    supervisor.off(open_lid);
+    supervisor.off(err_lid);
+    if let Some(g) = active_gate.borrow_mut().take() {
+        for lid in active_listeners.borrow_mut().drain(..) {
+            let _ = g.off(lid);
+        }
+    }
     if let Some(err) = shutdown_driver_err {
         driver_join_err.get_or_insert_with(|| join_error(err));
     }

@@ -118,7 +118,7 @@ fn usage() noreturn {
 /// - Accepts `corrupt_imu` fault commands from `demo` on `--ctrl-bind`.
 pub fn main(init: std.process.Init) !void {
     sys.installStopSignals();
-    const alloc = init.gpa;
+    const alloc = sys.prodAllocator(init.gpa);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var cfg: Config = .{};
@@ -257,6 +257,8 @@ pub fn main(init: std.process.Init) !void {
     var last_disagree_warn_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
+    var json_arena = std.heap.ArenaAllocator.init(alloc);
+    defer json_arena.deinit();
     var pollfds: [4]posix.pollfd = undefined;
     var last_loop_ms: u64 = sys.nowMs();
 
@@ -299,28 +301,28 @@ pub fn main(init: std.process.Init) !void {
 
         // 1. Handle control commands from `demo` (e.g. corrupt_imu, corrupt_imu_crc, ready_to_fly).
         while (sys.udpRecv(ctrl_udp, &udp_buf)) |pkt| {
+            defer _ = json_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             const CtrlMsg = struct {
                 type: []const u8,
                 node: ?[]const u8 = null,
                 duration_ms: u64 = 4000,
             };
-            const parsed = std.json.parseFromSlice(CtrlMsg, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
-            defer parsed.deinit();
-            if (std.mem.eql(u8, parsed.value.type, "corrupt_imu")) {
-                if (parsed.value.node) |n| {
+            const msg = std.json.parseFromSliceLeaky(CtrlMsg, json_arena.allocator(), pkt, .{ .ignore_unknown_fields = true }) catch continue;
+            if (std.mem.eql(u8, msg.type, "corrupt_imu")) {
+                if (msg.node) |n| {
                     const len = @min(n.len, corrupt_node_buf.len);
                     @memcpy(corrupt_node_buf[0..len], n[0..len]);
                     corrupt_node_len = len;
-                    corrupt_until_ms = t +| parsed.value.duration_ms;
+                    corrupt_until_ms = t +| msg.duration_ms;
                 }
-            } else if (std.mem.eql(u8, parsed.value.type, "corrupt_imu_crc")) {
-                if (parsed.value.node) |n| {
+            } else if (std.mem.eql(u8, msg.type, "corrupt_imu_crc")) {
+                if (msg.node) |n| {
                     const len = @min(n.len, corrupt_crc_node_buf.len);
                     @memcpy(corrupt_crc_node_buf[0..len], n[0..len]);
                     corrupt_crc_node_len = len;
-                    corrupt_crc_until_ms = t +| parsed.value.duration_ms;
+                    corrupt_crc_until_ms = t +| msg.duration_ms;
                 }
-            } else if (std.mem.eql(u8, parsed.value.type, "ready_to_fly")) {
+            } else if (std.mem.eql(u8, msg.type, "ready_to_fly")) {
                 ready_to_fly = true;
             }
         }
@@ -328,6 +330,7 @@ pub fn main(init: std.process.Init) !void {
         // 2. Receive Xt super-node messages: 2-of-3 actuator vote before moving X-Plane surfaces + mirror to `demo`.
         while (sys.udpRecv(xt_udp, &udp_buf)) |pkt| {
             sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
+            defer _ = json_arena.reset(.{ .retain_with_limit = 64 * 1024 });
 
             const Out = struct {
                 roll: f32 = 0,
@@ -346,9 +349,7 @@ pub fn main(init: std.process.Init) !void {
                 seq: i64 = -1,
                 output: ?Out = null,
             };
-            const parsed = std.json.parseFromSlice(XtCtrl, alloc, pkt, .{ .ignore_unknown_fields = true }) catch continue;
-            defer parsed.deinit();
-            const m = parsed.value;
+            const m = std.json.parseFromSliceLeaky(XtCtrl, json_arena.allocator(), pkt, .{ .ignore_unknown_fields = true }) catch continue;
             if (std.mem.eql(u8, m.type, "control")) {
                 if (m.output) |out| {
                     const from = m.from orelse continue;

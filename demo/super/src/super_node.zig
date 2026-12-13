@@ -23,6 +23,9 @@ const DIRECTOR_HB_INTERVAL_MS: u64 = 1_000;
 const INBOUND_IDLE_EVICT_MS: u64 = 15_000;
 const PEER_TX_STALL_MS: u64 = 3_000;
 const IMU_CACHE_TTL_MS: u64 = 500;
+const XT_PEER_TX_CAP_BYTES: usize = 2 * 1024 * 1024;
+const FT_PEER_TX_CAP_BYTES: usize = wire.MAX_FRAME_BYTES;
+const JSON_ARENA_RETAIN_LIMIT_BYTES: usize = 64 * 1024;
 
 const PeerKind = union(enum) {
     tcp: sys.SockAddrV4,
@@ -42,6 +45,7 @@ const PeerLink = struct {
     pfd_idx: ?usize = null,
     buf: wire.StreamBuf = .{},
     next_retry_ms: u64 = 0,
+    uart_fail_streak: u8 = 0,
     cut_until_ms: u64 = 0,
 
     fn deinit(self: *PeerLink, alloc: std.mem.Allocator) void {
@@ -56,6 +60,7 @@ const PeerLink = struct {
         self.connect_start_ms = 0;
         self.last_tx_progress_ms = 0;
         self.pfd_idx = null;
+        self.uart_fail_streak = 0;
         self.buf.clear();
         self.buf.maybeShrink(alloc);
     }
@@ -127,7 +132,8 @@ const SuperNode = struct {
     inbounds: std.ArrayList(InboundTcp) = .empty,
 
     // Cached peripheral state served on embedded-style POLL_REQ from the child.
-    latest_imu_json: ?[]u8 = null,
+    latest_imu_buf: [2048]u8 = undefined,
+    latest_imu_len: usize = 0,
     latest_imu_ms: u64 = 0,
     rf_cmd_queue: std.ArrayList([]u8) = .empty,
     ft_cmd_queue: std.ArrayList([]u8) = .empty,
@@ -144,6 +150,27 @@ const SuperNode = struct {
     // Scratch buffers reused across frames to avoid churn.
     frame_scratch: std.ArrayList(u8) = .empty,
     reply_scratch: std.ArrayList(u8) = .empty,
+    json_arena: ?std.heap.ArenaAllocator = null,
+
+    fn jsonAlloc(self: *SuperNode) std.mem.Allocator {
+        if (self.json_arena == null) {
+            self.json_arena = std.heap.ArenaAllocator.init(self.alloc);
+        }
+        return self.json_arena.?.allocator();
+    }
+
+    fn resetJsonArena(self: *SuperNode) void {
+        if (self.json_arena) |*arena| {
+            _ = arena.reset(.{ .retain_with_limit = JSON_ARENA_RETAIN_LIMIT_BYTES });
+        }
+    }
+
+    fn tcpPeerTxCapBytes(self: *const SuperNode) usize {
+        return switch (self.cfg.kind) {
+            .xt => XT_PEER_TX_CAP_BYTES,
+            .ft => FT_PEER_TX_CAP_BYTES,
+        };
+    }
 
     fn deinit(self: *SuperNode) void {
         self.stopChildGraceful();
@@ -164,7 +191,7 @@ const SuperNode = struct {
         }
         self.inbounds.deinit(self.alloc);
 
-        if (self.latest_imu_json) |s| self.alloc.free(s);
+        self.latest_imu_len = 0;
         for (self.rf_cmd_queue.items) |s| self.alloc.free(s);
         self.rf_cmd_queue.deinit(self.alloc);
         for (self.ft_cmd_queue.items) |s| self.alloc.free(s);
@@ -172,6 +199,10 @@ const SuperNode = struct {
 
         self.frame_scratch.deinit(self.alloc);
         self.reply_scratch.deinit(self.alloc);
+        if (self.json_arena) |*arena| {
+            arena.deinit();
+            self.json_arena = null;
+        }
 
         if (self.peer_listen_fd) |fd| sys.closeFd(fd);
         sys.closeFd(self.bridge_udp_fd);
@@ -286,12 +317,6 @@ const SuperNode = struct {
                     try argv.append(self.alloc, d);
                 }
             },
-        }
-
-        if (self.cfg.laptop_timeouts) {
-            try self.environ_map.put("MONSTERXT_LAPTOP_TIMEOUTS", "1");
-        } else {
-            _ = self.environ_map.swapRemove("MONSTERXT_LAPTOP_TIMEOUTS");
         }
 
         const child = try std.process.spawn(self.io, .{
@@ -581,7 +606,7 @@ const SuperNode = struct {
 
     fn deliverToChild(self: *SuperNode, frame: []const u8) void {
         const fd = self.child_fd orelse return;
-        if (self.child_buf.tx.items.len > wire.MAX_FRAME_BYTES * 2) {
+        if (self.child_buf.txLen() > wire.MAX_FRAME_BYTES * 2) {
             self.abortChildLink("tx_overflow", sys.nowMs());
             return;
         }
@@ -599,7 +624,7 @@ const SuperNode = struct {
     fn sendFaultInject(self: *SuperNode, raw_json: []const u8, now: u64) void {
         if (self.child_state != .running) return;
         const fd = self.child_fd orelse return;
-        if (self.child_buf.tx.items.len > wire.MAX_FRAME_BYTES * 2) {
+        if (self.child_buf.txLen() > wire.MAX_FRAME_BYTES * 2) {
             self.abortChildLink("tx_overflow", now);
             return;
         }
@@ -614,6 +639,11 @@ const SuperNode = struct {
         self.child_buf.maybeShrink(self.alloc);
     }
 
+    fn canQueuePeerBytes(cur_tx: usize, next_frame_bytes: usize, tx_cap: usize) bool {
+        // Always allow a single valid frame into an empty buffer; otherwise enforce strict byte cap.
+        return cur_tx == 0 or (cur_tx +| next_frame_bytes) <= tx_cap;
+    }
+
     fn sendToPeer(self: *SuperNode, to_id: []const u8, frame: []const u8, now: u64) void {
         if (self.isLinkBlocked(to_id, now)) return;
 
@@ -626,8 +656,11 @@ const SuperNode = struct {
                     }
                     // TCP peer wire frame carries [from_len: u8][from_id][cluster_frame]
                     // so the receiving super-node can enforce symmetric per-peer cut_link.
-                    if (p.fd != null and p.buf.tx.items.len < wire.MAX_FRAME_BYTES) {
-                        if (1 + self.cfg.id.len + frame.len > wire.MAX_FRAME_BYTES) return;
+                    const wire_payload_len = 1 + self.cfg.id.len + frame.len;
+                    if (wire_payload_len > wire.MAX_FRAME_BYTES) return;
+                    const wire_frame_len = 4 + wire_payload_len;
+                    const cur_tx = p.buf.txLen();
+                    if (p.fd != null and canQueuePeerBytes(cur_tx, wire_frame_len, self.tcpPeerTxCapBytes())) {
                         self.reply_scratch.clearRetainingCapacity();
                         defer {
                             if (self.reply_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
@@ -639,19 +672,20 @@ const SuperNode = struct {
                         self.reply_scratch.append(self.alloc, @intCast(self.cfg.id.len)) catch return;
                         self.reply_scratch.appendSlice(self.alloc, self.cfg.id) catch return;
                         self.reply_scratch.appendSlice(self.alloc, frame) catch return;
-                        const was_empty = p.buf.tx.items.len == 0;
+                        const was_empty = cur_tx == 0;
                         p.buf.pushLenFrame(self.alloc, self.reply_scratch.items) catch return;
-                        if (was_empty and p.buf.tx.items.len > 0) {
+                        if (was_empty and p.buf.txLen() > 0) {
                             p.last_tx_progress_ms = now;
                         }
                         if (!p.connecting) {
-                            const before = p.buf.tx.items.len;
+                            const before = p.buf.txLen();
                             if (!p.buf.flushToFd(p.fd.?)) {
                                 p.close(self.alloc);
                             } else {
-                                if (p.buf.tx.items.len == 0) {
+                                const rem = p.buf.txLen();
+                                if (rem == 0) {
                                     p.last_tx_progress_ms = 0;
-                                } else if (p.buf.tx.items.len < before) {
+                                } else if (rem < before) {
                                     p.last_tx_progress_ms = now;
                                 }
                                 p.buf.maybeShrink(self.alloc);
@@ -661,19 +695,23 @@ const SuperNode = struct {
                 },
                 .uart => {
                     if (p.fd) |fd| {
-                        if (p.buf.tx.items.len < wire.MAX_UART_FRAME_BYTES * 2) {
-                            const was_empty = p.buf.tx.items.len == 0;
+                        if (frame.len > wire.MAX_UART_FRAME_BYTES) return;
+                        const est_cobs_len = frame.len + (frame.len / 254) + 3;
+                        const cur_tx = p.buf.txLen();
+                        if (canQueuePeerBytes(cur_tx, est_cobs_len, wire.MAX_UART_FRAME_BYTES * 2)) {
+                            const was_empty = cur_tx == 0;
                             p.buf.pushUartFrame(self.alloc, frame) catch return;
-                            if (was_empty and p.buf.tx.items.len > 0) {
+                            if (was_empty and p.buf.txLen() > 0) {
                                 p.last_tx_progress_ms = now;
                             }
-                            const before = p.buf.tx.items.len;
+                            const before = p.buf.txLen();
                             if (!p.buf.flushToFd(fd)) {
                                 p.close(self.alloc);
                             } else {
-                                if (p.buf.tx.items.len == 0) {
+                                const rem = p.buf.txLen();
+                                if (rem == 0) {
                                     p.last_tx_progress_ms = 0;
-                                } else if (p.buf.tx.items.len < before) {
+                                } else if (rem < before) {
                                     p.last_tx_progress_ms = now;
                                 }
                                 p.buf.maybeShrink(self.alloc);
@@ -686,12 +724,22 @@ const SuperNode = struct {
         }
     }
 
+    fn nextUartRetryDelayMs(streak: *u8) u64 {
+        const delay: u64 = switch (streak.*) {
+            0 => 50,
+            1 => 250,
+            else => 1_000,
+        };
+        if (streak.* < 2) streak.* += 1;
+        return delay;
+    }
+
     fn tryStartPeerConnect(self: *SuperNode, p: *PeerLink, now: u64) void {
         _ = self;
         if (p.fd != null or now < p.next_retry_ms) return;
-        p.next_retry_ms = now + 50;
         switch (p.kind) {
             .tcp => |addr| {
+                p.next_retry_ms = now + 50;
                 if (sys.tcpConnectNonBlock(addr)) |res| {
                     p.fd = res.fd;
                     p.connecting = !res.connected;
@@ -699,8 +747,16 @@ const SuperNode = struct {
                 }
             },
             .uart => |u| {
-                p.fd = sys.uartOpen(u.path, u.baud) catch null;
-                p.connecting = false;
+                if (sys.uartOpen(u.path, u.baud)) |fd| {
+                    p.fd = fd;
+                    p.connecting = false;
+                    p.uart_fail_streak = 0;
+                    p.next_retry_ms = now + 50;
+                } else |_| {
+                    p.fd = null;
+                    p.connecting = false;
+                    p.next_retry_ms = now + nextUartRetryDelayMs(&p.uart_fail_streak);
+                }
             },
         }
     }
@@ -734,7 +790,7 @@ const SuperNode = struct {
                     "1b", "1b-wal", "1b-shm", "1b-journal",
                     "1c", "1c-wal", "1c-shm", "1c-journal",
                     "2",  "2-wal",  "2-shm",  "2-journal",
-                    "2.incomplete",
+                    "2.incomplete", ".repair", ".repair.tmp",
                 };
                 for (db_suffixes) |sfx| {
                     unlinkZ(&path_buf, base, sfx);
@@ -746,7 +802,7 @@ const SuperNode = struct {
                 unlinkZ(&path_buf, base, "2-wal");
                 unlinkZ(&path_buf, base, "2-shm");
                 const db2 = formatPathZ(&path_buf, base, "2") orelse return;
-                const fd = c.open(db2, .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
+                const fd = c.open(db2, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, @as(c.mode_t, 0));
                 if (fd < 0) return;
                 defer _ = c.close(fd);
                 var hdr: [64]u8 = undefined;
@@ -791,12 +847,11 @@ const SuperNode = struct {
             sample_count: u32 = 0,
             output: ?Out = null,
         };
-        const parsed = std.json.parseFromSlice(Ctrl, self.alloc, payload, .{ .ignore_unknown_fields = true }) catch {
+        defer self.resetJsonArena();
+        const m = std.json.parseFromSliceLeaky(Ctrl, self.jsonAlloc(), payload, .{ .ignore_unknown_fields = true }) catch {
             sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
             return;
         };
-        defer parsed.deinit();
-        const m = parsed.value;
         var out = m.output orelse {
             sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
             return;
@@ -885,7 +940,7 @@ const SuperNode = struct {
                 }
                 if (allow_reply) {
                     if (self.child_fd) |fd| {
-                        if (self.child_buf.tx.items.len > wire.MAX_FRAME_BYTES * 2) {
+                        if (self.child_buf.txLen() > wire.MAX_FRAME_BYTES * 2) {
                             self.abortChildLink("tx_overflow", now);
                             return;
                         }
@@ -907,7 +962,7 @@ const SuperNode = struct {
 
     fn handlePollReq(self: *SuperNode, now: u64) void {
         const fd = self.child_fd orelse return;
-        if (self.child_buf.tx.items.len > wire.MAX_FRAME_BYTES * 2) {
+        if (self.child_buf.txLen() > wire.MAX_FRAME_BYTES * 2) {
             self.abortChildLink("tx_overflow", now);
             return;
         }
@@ -923,16 +978,13 @@ const SuperNode = struct {
         const build_ok: bool = blk: {
             switch (self.cfg.kind) {
                 .xt => {
-                    if (self.latest_imu_json) |imu| {
-                        if ((now -| self.latest_imu_ms) > IMU_CACHE_TTL_MS) {
-                            self.alloc.free(imu);
-                            self.latest_imu_json = null;
-                            self.latest_imu_ms = 0;
-                        }
+                    if (self.latest_imu_len > 0 and (now -| self.latest_imu_ms) > IMU_CACHE_TTL_MS) {
+                        self.latest_imu_len = 0;
+                        self.latest_imu_ms = 0;
                     }
                     self.reply_scratch.appendSlice(self.alloc, "{\"imu\":") catch break :blk false;
-                    if (self.latest_imu_json) |imu| {
-                        self.reply_scratch.appendSlice(self.alloc, imu) catch break :blk false;
+                    if (self.latest_imu_len > 0) {
+                        self.reply_scratch.appendSlice(self.alloc, self.latest_imu_buf[0..self.latest_imu_len]) catch break :blk false;
                     } else {
                         self.reply_scratch.appendSlice(self.alloc, "null") catch break :blk false;
                     }
@@ -988,17 +1040,16 @@ const SuperNode = struct {
             restart_ms: ?u64 = null,
             pct: ?u8 = null,
         };
-        const parsed = std.json.parseFromSlice(Envelope, self.alloc, raw, .{
+        defer self.resetJsonArena();
+        const msg = std.json.parseFromSliceLeaky(Envelope, self.jsonAlloc(), raw, .{
             .ignore_unknown_fields = true,
         }) catch return;
-        defer parsed.deinit();
-
-        const msg = parsed.value;
         if (std.mem.eql(u8, msg.type, "imu")) {
-            const copy = self.alloc.dupe(u8, raw) catch return;
-            if (self.latest_imu_json) |old| self.alloc.free(old);
-            self.latest_imu_json = copy;
-            self.latest_imu_ms = now;
+            if (raw.len <= self.latest_imu_buf.len) {
+                @memcpy(self.latest_imu_buf[0..raw.len], raw);
+                self.latest_imu_len = raw.len;
+                self.latest_imu_ms = now;
+            }
             return;
         }
         if (std.mem.eql(u8, msg.type, "command")) {
@@ -1260,7 +1311,7 @@ const SuperNode = struct {
 
             // 2. Maintain peer connections (UART retry / TCP connect).
             for (self.peers.items) |*p| {
-                if (p.fd == null and (p.kind == .uart or p.buf.tx.items.len > 0)) {
+                if (p.fd == null and (p.kind == .uart or p.buf.txLen() > 0)) {
                     self.tryStartPeerConnect(p, now);
                 }
             }
@@ -1283,7 +1334,7 @@ const SuperNode = struct {
             _ = addPoll(&pollfds, &nfds, self.bridge_udp_fd, posix.POLL.IN);
             if (self.peer_listen_fd) |fd| _ = addPoll(&pollfds, &nfds, fd, posix.POLL.IN);
             if (self.child_fd) |fd| {
-                const ev: i16 = posix.POLL.IN | (if (self.child_buf.tx.items.len > 0) @as(i16, posix.POLL.OUT) else @as(i16, 0));
+                const ev: i16 = posix.POLL.IN | (if (self.child_buf.txLen() > 0) @as(i16, posix.POLL.OUT) else @as(i16, 0));
                 _ = addPoll(&pollfds, &nfds, fd, ev);
             }
             for (self.peers.items) |*p| {
@@ -1291,7 +1342,7 @@ const SuperNode = struct {
                 if (p.fd) |fd| {
                     var ev: i16 = 0;
                     if (p.kind == .uart or !p.connecting) ev |= posix.POLL.IN;
-                    if (p.connecting or p.buf.tx.items.len > 0) ev |= posix.POLL.OUT;
+                    if (p.connecting or p.buf.txLen() > 0) ev |= posix.POLL.OUT;
                     if (ev != 0) p.pfd_idx = addPoll(&pollfds, &nfds, fd, ev);
                 }
             }
@@ -1401,7 +1452,7 @@ const SuperNode = struct {
                             if (sys.tcpConnectOk(fd)) {
                                 p.connecting = false;
                                 p.connect_start_ms = 0;
-                                if (p.buf.tx.items.len > 0) {
+                                if (p.buf.txLen() > 0) {
                                     p.last_tx_progress_ms = after;
                                 }
                             } else {
@@ -1416,7 +1467,11 @@ const SuperNode = struct {
                 } else if (p.kind == .tcp) {
                     if (p.pfd_idx) |pi| {
                         const pfd = pollfds[pi];
-                        if (pfd.fd == fd and (pfd.revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP)) != 0) {
+                        if (pfd.fd == fd and (pfd.revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) {
+                            if ((pfd.revents & posix.POLL.NVAL) != 0) {
+                                p.close(self.alloc);
+                                continue;
+                            }
                             var tmp: [256]u8 = undefined;
                             switch (sys.fdRead(fd, &tmp)) {
                                 .eof, .err => {
@@ -1434,16 +1489,17 @@ const SuperNode = struct {
                     }
                 }
 
-                if (p.buf.tx.items.len > 0) {
-                    const before = p.buf.tx.items.len;
+                if (p.buf.txLen() > 0) {
+                    const before = p.buf.txLen();
                     if (!p.buf.flushToFd(fd)) {
                         p.close(self.alloc);
                         continue;
                     }
-                    if (p.buf.tx.items.len == 0) {
+                    const rem = p.buf.txLen();
+                    if (rem == 0) {
                         p.last_tx_progress_ms = 0;
                     } else {
-                        if (p.buf.tx.items.len < before) {
+                        if (rem < before) {
                             p.last_tx_progress_ms = after;
                         } else if (p.last_tx_progress_ms > 0 and (after -| p.last_tx_progress_ms) >= PEER_TX_STALL_MS) {
                             std.debug.print("[super-{s}-{s}] peer {s} tx stalled >3s — closing link\n", .{
@@ -1467,12 +1523,20 @@ const SuperNode = struct {
                             p.close(self.alloc);
                             continue;
                         }
+                        var uart_pop_err = false;
                         while (true) {
-                            const got = p.buf.popUartFrame(self.alloc, &self.frame_scratch) catch false;
+                            const got = p.buf.popUartFrame(self.alloc, &self.frame_scratch) catch {
+                                uart_pop_err = true;
+                                break;
+                            };
                             if (!got) break;
                             if (!self.isLinkBlocked(p.id, after)) {
                                 self.deliverToChild(self.frame_scratch.items);
                             }
+                        }
+                        if (uart_pop_err) {
+                            p.close(self.alloc);
+                            continue;
                         }
                         p.buf.maybeShrink(self.alloc);
                     }
@@ -1502,7 +1566,7 @@ const SuperNode = struct {
                     idx += 1;
                     continue;
                 }
-                const prev_rx = inb.buf.rx.items.len;
+                const prev_rx = inb.buf.rxLen();
                 const inb_read_st = inb.buf.readFromFd(self.alloc, inb.fd);
                 if (inb_read_st == .err) {
                     sys.closeFd(inb.fd);
@@ -1510,7 +1574,7 @@ const SuperNode = struct {
                     _ = self.inbounds.swapRemove(idx);
                     continue;
                 }
-                if (inb.buf.rx.items.len > prev_rx) {
+                if (inb.buf.rxLen() > prev_rx) {
                     inb.last_rx_ms = after;
                 }
                 var dead = (inb_read_st == .eof);
@@ -1594,7 +1658,7 @@ fn usage() noreturn {
 
 pub fn main(init: std.process.Init) !void {
     sys.installStopSignals();
-    const alloc = init.gpa;
+    const alloc = sys.prodAllocator(init.gpa);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var cfg: Config = .{};
@@ -1657,6 +1721,12 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.child_bin.len == 0) {
         std.debug.print("missing --child-bin\n", .{});
         usage();
+    }
+
+    if (cfg.laptop_timeouts) {
+        try init.environ_map.put("MONSTERXT_LAPTOP_TIMEOUTS", "1");
+    } else {
+        _ = init.environ_map.swapRemove("MONSTERXT_LAPTOP_TIMEOUTS");
     }
 
     const bridge_udp = try sys.udpBind(cfg.bridge_bind);
@@ -1999,4 +2069,18 @@ test "beginKillChild preserves kill_wait_ticks and cleanupNodeIpcDirs respects a
     lock_open = false;
     node.cleanupNodeIpcDirs();
     try std.testing.expectError(error.FileNotFound, tmp.openDir(io, dir_name, .{}));
+}
+
+test "peer TX caps, strict admission rule, and UART retry backoff" {
+    try std.testing.expect(SuperNode.canQueuePeerBytes(0, wire.MAX_FRAME_BYTES, XT_PEER_TX_CAP_BYTES));
+    try std.testing.expect(SuperNode.canQueuePeerBytes(1024, 1024, XT_PEER_TX_CAP_BYTES));
+    try std.testing.expect(!SuperNode.canQueuePeerBytes(XT_PEER_TX_CAP_BYTES - 10, 100, XT_PEER_TX_CAP_BYTES));
+    try std.testing.expect(SuperNode.canQueuePeerBytes(FT_PEER_TX_CAP_BYTES - 100, 100, FT_PEER_TX_CAP_BYTES));
+    try std.testing.expect(!SuperNode.canQueuePeerBytes(FT_PEER_TX_CAP_BYTES - 100, 101, FT_PEER_TX_CAP_BYTES));
+
+    var streak: u8 = 0;
+    try std.testing.expectEqual(@as(u64, 50), SuperNode.nextUartRetryDelayMs(&streak));
+    try std.testing.expectEqual(@as(u64, 250), SuperNode.nextUartRetryDelayMs(&streak));
+    try std.testing.expectEqual(@as(u64, 1_000), SuperNode.nextUartRetryDelayMs(&streak));
+    try std.testing.expectEqual(@as(u64, 1_000), SuperNode.nextUartRetryDelayMs(&streak));
 }

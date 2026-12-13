@@ -6,6 +6,13 @@ const c = std.c;
 pub const fd_t = posix.fd_t;
 pub const pid_t = posix.pid_t;
 
+/// Returns `c_allocator` in release modes (`.safe`/`.fast`/`.small`) to avoid Zig 0.17's
+/// non-reusing `SafeAllocator` bump-bucket churn over multi-week 24/7 runs, while keeping
+/// `fallback` (`init.gpa`) in `.debug` builds. Unit tests continue using `std.testing.allocator`.
+pub fn prodAllocator(fallback: std.mem.Allocator) std.mem.Allocator {
+    return if (builtin.mode == .debug) fallback else std.heap.c_allocator;
+}
+
 /// Global stop flag flipped by SIGINT or SIGTERM.
 pub var stop_requested = std.atomic.Value(bool).init(false);
 
@@ -769,14 +776,23 @@ pub fn cleanupShmPrefix(io: std.Io, prefix: []const u8) void {
                 break;
             }
             if (read_ok) {
+                var unlinked_ok = true;
                 if (n > 0) {
                     const nul = std.mem.indexOfScalar(u8, buf[0..n], 0) orelse @min(n, 32);
                     if (nul > 0) {
                         buf[nul] = 0;
-                        _ = shm_unlink(@ptrCast(&buf));
+                        while (true) {
+                            const rc = shm_unlink(@ptrCast(&buf));
+                            if (rc == 0) break;
+                            const err = c.errno(rc);
+                            if (err == .INTR) continue;
+                            if (err == .NOENT) break;
+                            unlinked_ok = false;
+                            break;
+                        }
                     }
                 }
-                should_delete = true;
+                should_delete = unlinked_ok;
             }
         } else |err| {
             if (err == error.FileNotFound) should_delete = false;

@@ -29,8 +29,35 @@ pub fn writeJsonEscaped(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!vo
     try w.writeByte('"');
 }
 
+pub fn utf8TruncatePrefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    var back: usize = 0;
+    while (end > 0 and back < 3 and (s[end - 1] & 0xC0) == 0x80) : (back += 1) {
+        end -= 1;
+    }
+    if (end > 0) {
+        const lead = s[end - 1];
+        const seq_len: usize = if (lead < 0x80)
+            1
+        else if ((lead & 0xE0) == 0xC0)
+            2
+        else if ((lead & 0xF0) == 0xE0)
+            3
+        else if ((lead & 0xF8) == 0xF0)
+            4
+        else
+            1;
+        if ((end - 1) + seq_len <= max_bytes) {
+            return s[0 .. (end - 1) + seq_len];
+        }
+        return s[0 .. end - 1];
+    }
+    return s[0..0];
+}
+
 pub const LogRing = struct {
-    pub const CAP: usize = 8;
+    pub const CAP: usize = 4;
     pub const LINE_CAP: usize = 256;
 
     lines: [CAP][LINE_CAP]u8 = undefined,
@@ -41,23 +68,29 @@ pub const LogRing = struct {
     pub fn push(self: *LogRing, raw: []const u8) void {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len == 0) return;
-        const n = @min(trimmed.len, LINE_CAP);
-        @memcpy(self.lines[self.head][0..n], trimmed[0..n]);
-        self.lens[self.head] = n;
+        const cut = utf8TruncatePrefix(trimmed, LINE_CAP);
+        @memcpy(self.lines[self.head][0..cut.len], cut);
+        self.lens[self.head] = cut.len;
         self.head = (self.head + 1) % CAP;
         if (self.count < CAP) self.count += 1;
     }
 
-    pub fn writeJsonArray(self: *const LogRing, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn writeJsonArrayMax(self: *const LogRing, w: *std.Io.Writer, max_lines: usize) std.Io.Writer.Error!void {
         try w.writeByte('[');
-        const start = if (self.count < CAP) 0 else self.head;
+        const emit_count = @min(self.count, max_lines);
+        const oldest = if (self.count < CAP) 0 else self.head;
+        const skip = self.count - emit_count;
         var i: usize = 0;
-        while (i < self.count) : (i += 1) {
+        while (i < emit_count) : (i += 1) {
             if (i > 0) try w.writeByte(',');
-            const idx = (start + i) % CAP;
+            const idx = (oldest + skip + i) % CAP;
             try writeJsonEscaped(w, self.lines[idx][0..self.lens[idx]]);
         }
         try w.writeByte(']');
+    }
+
+    pub fn writeJsonArray(self: *const LogRing, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.writeJsonArrayMax(w, CAP);
     }
 };
 
@@ -67,9 +100,9 @@ pub const NodeNote = struct {
     until_ms: u64 = 0,
 
     pub fn set(self: *NodeNote, text: []const u8, now_ms: u64, ttl_ms: u64) void {
-        const n = @min(text.len, self.buf.len);
-        @memcpy(self.buf[0..n], text[0..n]);
-        self.len = n;
+        const cut = utf8TruncatePrefix(text, self.buf.len);
+        @memcpy(self.buf[0..cut.len], cut);
+        self.len = cut.len;
         self.until_ms = now_ms + ttl_ms;
     }
 
@@ -108,20 +141,20 @@ pub const Toast = struct {
 
     pub fn show(self: *Toast, kind: ToastKind, title: []const u8, detail: []const u8, now_ms: u64, ttl_ms: u64) void {
         self.kind = kind;
-        const tn = @min(title.len, self.title.len);
-        @memcpy(self.title[0..tn], title[0..tn]);
-        self.title_len = tn;
-        const dn = @min(detail.len, self.detail.len);
-        @memcpy(self.detail[0..dn], detail[0..dn]);
-        self.detail_len = dn;
+        const tcut = utf8TruncatePrefix(title, self.title.len);
+        @memcpy(self.title[0..tcut.len], tcut);
+        self.title_len = tcut.len;
+        const dcut = utf8TruncatePrefix(detail, self.detail.len);
+        @memcpy(self.detail[0..dcut.len], dcut);
+        self.detail_len = dcut.len;
         self.until_ms = now_ms + ttl_ms;
     }
 
     pub fn updateDetail(self: *Toast, kind: ?ToastKind, detail: []const u8, now_ms: u64, ttl_ms: u64) void {
         if (kind) |k| self.kind = k;
-        const dn = @min(detail.len, self.detail.len);
-        @memcpy(self.detail[0..dn], detail[0..dn]);
-        self.detail_len = dn;
+        const dcut = utf8TruncatePrefix(detail, self.detail.len);
+        @memcpy(self.detail[0..dcut.len], dcut);
+        self.detail_len = dcut.len;
         self.until_ms = @max(self.until_ms, now_ms + ttl_ms);
     }
 
@@ -202,26 +235,8 @@ pub const HudServer = struct {
         const lfd = self.listen_fd orelse return;
         const now = sys.nowMs();
 
-        // 1. Accept any pending connections.
-        while (sys.tcpAccept(lfd)) |cfd| {
-            var placed = false;
-            for (&self.clients) |*cl| {
-                if (cl.mode == .free) {
-                    cl.* = .{};
-                    cl.fd = cfd;
-                    cl.mode = .reading_req;
-                    cl.created_ms = now;
-                    cl.last_io_ms = now;
-                    placed = true;
-                    break;
-                }
-            }
-            if (!placed) {
-                sys.closeFd(cfd);
-            }
-        }
-
-        // 2. Service client reads and non-blocking writes, enforcing idle timeouts.
+        // 1. Service existing client reads/writes and evict expired/EOF/stalled clients first
+        // so freed slots are immediately available for new connections.
         for (&self.clients) |*cl| {
             switch (cl.mode) {
                 .free => {},
@@ -253,6 +268,40 @@ pub const HudServer = struct {
                     }
                     self.serviceSse(cl);
                 },
+            }
+        }
+
+        // 2. Accept pending connections; if all slots are full, evict the oldest SSE client
+        // so a fresh OBS/browser reload always succeeds.
+        while (sys.tcpAccept(lfd)) |cfd| {
+            var target: ?*Client = null;
+            for (&self.clients) |*cl| {
+                if (cl.mode == .free) {
+                    target = cl;
+                    break;
+                }
+            }
+            if (target == null) {
+                var oldest_sse: ?*Client = null;
+                for (&self.clients) |*cl| {
+                    if (cl.mode != .sse) continue;
+                    if (oldest_sse == null or cl.created_ms < oldest_sse.?.created_ms) {
+                        oldest_sse = cl;
+                    }
+                }
+                if (oldest_sse) |victim| {
+                    victim.close();
+                    target = victim;
+                }
+            }
+            if (target) |cl| {
+                cl.* = .{};
+                cl.fd = cfd;
+                cl.mode = .reading_req;
+                cl.created_ms = now;
+                cl.last_io_ms = now;
+            } else {
+                sys.closeFd(cfd);
             }
         }
     }
@@ -601,4 +650,117 @@ test "hud server evicts stalled sse client with pending out_buf and keeps idle d
     srv.clients[0].last_io_ms = sys.nowMs() -| (CLIENT_IDLE_TIMEOUT_MS + 100);
     srv.tick();
     try std.testing.expectEqual(ClientMode.free, srv.clients[0].mode);
+}
+
+test "utf8TruncatePrefix never splits multibyte codepoints and LogRing keeps 4 lines" {
+    // 2-byte degree sign: 'a' (1) + '°' (2) + 'b' (1) = 4 bytes
+    try std.testing.expectEqualStrings("a", utf8TruncatePrefix("a°b", 2));
+    try std.testing.expectEqualStrings("a°", utf8TruncatePrefix("a°b", 3));
+    // 3-byte em dash: 'a' (1) + '—' (3) + 'b' (1) = 5 bytes
+    try std.testing.expectEqualStrings("a", utf8TruncatePrefix("a—b", 2));
+    try std.testing.expectEqualStrings("a", utf8TruncatePrefix("a—b", 3));
+    try std.testing.expectEqualStrings("a—", utf8TruncatePrefix("a—b", 4));
+    // 4-byte emoji: 'a' (1) + '🚀' (4) + 'b' (1) = 6 bytes
+    try std.testing.expectEqualStrings("a", utf8TruncatePrefix("a🚀b", 4));
+    try std.testing.expectEqualStrings("a🚀", utf8TruncatePrefix("a🚀b", 5));
+    try std.testing.expectEqualStrings("", utf8TruncatePrefix("°a", 1));
+    try std.testing.expectEqualStrings("", utf8TruncatePrefix("abc", 0));
+
+    var ring: LogRing = .{};
+    ring.push("L1");
+    ring.push("L2");
+    ring.push("L3");
+    ring.push("L4");
+    ring.push("L5");
+    try std.testing.expectEqual(@as(usize, 4), ring.count);
+
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try ring.writeJsonArray(&w);
+    try std.testing.expectEqualStrings("[\"L2\",\"L3\",\"L4\",\"L5\"]", w.buffered());
+
+    w = .fixed(&buf);
+    try ring.writeJsonArrayMax(&w, 2);
+    try std.testing.expectEqualStrings("[\"L4\",\"L5\"]", w.buffered());
+
+    w = .fixed(&buf);
+    try ring.writeJsonArrayMax(&w, 0);
+    try std.testing.expectEqualStrings("[]", w.buffered());
+}
+
+test "hud server evicts oldest sse client when MAX_CLIENTS is full" {
+    var srv = HudServer.init(0);
+    const lfd = try sys.tcpListen(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    srv.listen_fd = lfd;
+    defer srv.deinit();
+
+    var sa: std.posix.sockaddr.in = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&sa), &len));
+    const port = std.mem.bigToNative(u16, sa.port);
+
+    // Fill all MAX_CLIENTS slots with active SSE connections; make slot 3 the oldest.
+    var fds: [MAX_CLIENTS]sys.fd_t = @splat(-1);
+    defer for (fds) |fd| {
+        if (fd >= 0) sys.closeFd(fd);
+    };
+    for (0..MAX_CLIENTS) |i| {
+        const c = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+        fds[i] = c.fd;
+        for (0..50) |_| {
+            srv.tick();
+            if (srv.clients[i].mode == .reading_req) break;
+            sys.sleepMs(1);
+        }
+        const req = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        var sent: usize = 0;
+        while (sent < req.len) {
+            switch (sys.fdWrite(c.fd, req[sent..])) {
+                .bytes => |n| sent += n,
+                .would_block => sys.sleepMs(1),
+                .err => return error.WriteFailed,
+            }
+        }
+        for (0..50) |_| {
+            srv.tick();
+            if (srv.clients[i].mode == .sse) break;
+            sys.sleepMs(1);
+        }
+        try std.testing.expectEqual(ClientMode.sse, srv.clients[i].mode);
+        srv.clients[i].created_ms = 1000 + @as(u64, i) * 10;
+    }
+    srv.clients[3].created_ms = 500; // Oldest SSE slot.
+
+    // A 17th connection must evict slot 3 instead of being dropped.
+    srv.broadcast("{\"fresh\":true}");
+    const fresh = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+    defer sys.closeFd(fresh.fd);
+    for (0..50) |_| {
+        srv.tick();
+        if (srv.clients[3].mode == .reading_req) break;
+        sys.sleepMs(1);
+    }
+    try std.testing.expectEqual(ClientMode.reading_req, srv.clients[3].mode);
+
+    const state_req = "GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    var sent: usize = 0;
+    while (sent < state_req.len) {
+        switch (sys.fdWrite(fresh.fd, state_req[sent..])) {
+            .bytes => |n| sent += n,
+            .would_block => sys.sleepMs(1),
+            .err => return error.WriteFailed,
+        }
+    }
+    var resp_buf: [512]u8 = undefined;
+    var resp_len: usize = 0;
+    for (0..50) |_| {
+        srv.tick();
+        switch (sys.fdRead(fresh.fd, resp_buf[resp_len..])) {
+            .bytes => |n| resp_len += n,
+            .would_block => sys.sleepMs(1),
+            .eof, .err => break,
+        }
+        if (std.mem.indexOf(u8, resp_buf[0..resp_len], "{\"fresh\":true}") != null) break;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..resp_len], "{\"fresh\":true}") != null);
 }
