@@ -31,6 +31,8 @@ use tokio::{
     time::Instant,
 };
 
+const DEFAULT_MAILBOX_CAPACITY: usize = 1024;
+
 #[derive(Clone, Debug)]
 pub struct GateOptions {
     pub tick_interval: Duration,
@@ -47,8 +49,7 @@ impl Default for GateOptions {
             tick_interval: Duration::from_millis(5),
             local_timeout: Duration::from_millis(250),
             apply_timeout: None,
-            mailbox_capacity: protocol::env_positive_usize("XT_MAILBOX_CAPACITY", 1024)
-                .unwrap_or(0),
+            mailbox_capacity: DEFAULT_MAILBOX_CAPACITY,
             max_samples: DEFAULT_MAX_SAMPLES,
             max_sample_bytes: DEFAULT_MAX_SAMPLE_BYTES,
             clock_sync_interval: DEFAULT_CLOCK_SYNC_INTERVAL,

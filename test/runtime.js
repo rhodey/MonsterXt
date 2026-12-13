@@ -302,7 +302,7 @@ test('wire rejects truncated containers, trailing bytes, and detaches large slab
   t.end()
 })
 
-test('XT_MAX_FRAME_BYTES, XT_MAX_QUEUED_BYTES, XT_NET_MAX_QUEUED_MESSAGES, XT_RPL_MAX, and XT_RPL_MAX_BYTES override defaults', async (t) => {
+test('XT_MAX_FRAME_BYTES overrides wire and frame defaults', async (t) => {
   const { maxFrameBytes } = await import('../src/wire.js')
   const { frameOptions } = await import('../src/net/stream.js')
   const { normalizeRaftOptions } = await import('../src/util.js')
@@ -312,33 +312,28 @@ test('XT_MAX_FRAME_BYTES, XT_MAX_QUEUED_BYTES, XT_NET_MAX_QUEUED_MESSAGES, XT_RP
     maxQueuedBytes: 128 * 1024 * 1024,
     maxQueuedMessages: 64,
   })
+  t.deepEqual(frameOptions({ maxFrameBytes: 256, maxQueuedBytes: 1024, maxQueuedMessages: 12 }), {
+    maxFrameBytes: 256,
+    maxQueuedBytes: 1024,
+    maxQueuedMessages: 12,
+  })
   t.equal(normalizeRaftOptions().rpcMax, 1024)
   t.equal(normalizeRaftOptions().rpcMaxBytes, 32 * 1024 * 1024, 'default rpcMaxBytes is 32 MiB')
-  const saved = {
-    frame: process.env.XT_MAX_FRAME_BYTES,
-    queued: process.env.XT_MAX_QUEUED_BYTES,
-    queuedMsgs: process.env.XT_NET_MAX_QUEUED_MESSAGES,
-    rpl: process.env.XT_RPL_MAX,
-    rplBytes: process.env.XT_RPL_MAX_BYTES,
-  }
+  t.equal(normalizeRaftOptions({ rpcMax: 17 }).rpcMax, 17)
+  t.equal(normalizeRaftOptions({ rpcMaxBytes: 4096 }).rpcMaxBytes, 4096)
+  const saved = process.env.XT_MAX_FRAME_BYTES
   try {
     process.env.XT_MAX_FRAME_BYTES = '256'
-    process.env.XT_MAX_QUEUED_BYTES = '1024'
-    process.env.XT_NET_MAX_QUEUED_MESSAGES = '12'
-    process.env.XT_RPL_MAX = '17'
-    process.env.XT_RPL_MAX_BYTES = '4096'
     t.equal(maxFrameBytes(), 256)
-    t.deepEqual(frameOptions(), { maxFrameBytes: 256, maxQueuedBytes: 1024, maxQueuedMessages: 12 })
+    t.deepEqual(frameOptions(), {
+      maxFrameBytes: 256,
+      maxQueuedBytes: 128 * 1024 * 1024,
+      maxQueuedMessages: 64,
+    })
     t.throws(() => encodeFrame({ data: Buffer.alloc(300) }), (err) => err.code === Err.FRAME_CORRUPT,
       'XT_MAX_FRAME_BYTES caps wire encoding')
-    t.equal(normalizeRaftOptions().rpcMax, 17)
-    t.equal(normalizeRaftOptions().rpcMaxBytes, 4096)
   } finally {
-    if (saved.frame === undefined) { delete process.env.XT_MAX_FRAME_BYTES } else { process.env.XT_MAX_FRAME_BYTES = saved.frame }
-    if (saved.queued === undefined) { delete process.env.XT_MAX_QUEUED_BYTES } else { process.env.XT_MAX_QUEUED_BYTES = saved.queued }
-    if (saved.queuedMsgs === undefined) { delete process.env.XT_NET_MAX_QUEUED_MESSAGES } else { process.env.XT_NET_MAX_QUEUED_MESSAGES = saved.queuedMsgs }
-    if (saved.rpl === undefined) { delete process.env.XT_RPL_MAX } else { process.env.XT_RPL_MAX = saved.rpl }
-    if (saved.rplBytes === undefined) { delete process.env.XT_RPL_MAX_BYTES } else { process.env.XT_RPL_MAX_BYTES = saved.rplBytes }
+    if (saved === undefined) { delete process.env.XT_MAX_FRAME_BYTES } else { process.env.XT_MAX_FRAME_BYTES = saved }
   }
   t.end()
 })
