@@ -11,7 +11,8 @@ const CHILD_WATCHDOG_MS: u64 = 5_000;
 const XT_GATE_CLOSED_WATCHDOG_MS: u64 = 15_000;
 const FT_GATE_CLOSED_WATCHDOG_MS: u64 = 45_000;
 const DIRECTOR_HB_INTERVAL_MS: u64 = 1_000;
-const INBOUND_IDLE_EVICT_MS: u64 = 5_000;
+const INBOUND_IDLE_EVICT_MS: u64 = 15_000;
+const PEER_TX_STALL_MS: u64 = 3_000;
 
 const PeerKind = union(enum) {
     tcp: sys.SockAddrV4,
@@ -27,6 +28,7 @@ const PeerLink = struct {
     fd: ?sys.fd_t = null,
     connecting: bool = false,
     connect_start_ms: u64 = 0,
+    last_tx_progress_ms: u64 = 0,
     pfd_idx: ?usize = null,
     buf: wire.StreamBuf = .{},
     next_retry_ms: u64 = 0,
@@ -42,6 +44,7 @@ const PeerLink = struct {
         self.fd = null;
         self.connecting = false;
         self.connect_start_ms = 0;
+        self.last_tx_progress_ms = 0;
         self.pfd_idx = null;
         self.buf.clear();
         self.buf.maybeShrink(alloc);
@@ -51,6 +54,7 @@ const PeerLink = struct {
 const InboundTcp = struct {
     fd: sys.fd_t,
     last_rx_ms: u64 = 0,
+    pfd_idx: ?usize = null,
     buf: wire.StreamBuf = .{},
 };
 
@@ -518,20 +522,33 @@ const SuperNode = struct {
                     // TCP peer wire frame carries [from_len: u8][from_id][cluster_frame]
                     // so the receiving super-node can enforce symmetric per-peer cut_link.
                     if (p.fd != null and p.buf.tx.items.len < wire.MAX_FRAME_BYTES) {
+                        if (1 + self.cfg.id.len + frame.len > wire.MAX_FRAME_BYTES) return;
                         self.reply_scratch.clearRetainingCapacity();
+                        defer {
+                            if (self.reply_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
+                                self.reply_scratch.shrinkAndFree(self.alloc, 0);
+                            } else {
+                                self.reply_scratch.clearRetainingCapacity();
+                            }
+                        }
                         self.reply_scratch.append(self.alloc, @intCast(self.cfg.id.len)) catch return;
                         self.reply_scratch.appendSlice(self.alloc, self.cfg.id) catch return;
                         self.reply_scratch.appendSlice(self.alloc, frame) catch return;
+                        const was_empty = p.buf.tx.items.len == 0;
                         p.buf.pushLenFrame(self.alloc, self.reply_scratch.items) catch return;
-                        if (self.reply_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
-                            self.reply_scratch.shrinkAndFree(self.alloc, 0);
-                        } else {
-                            self.reply_scratch.clearRetainingCapacity();
+                        if (was_empty and p.buf.tx.items.len > 0) {
+                            p.last_tx_progress_ms = now;
                         }
                         if (!p.connecting) {
+                            const before = p.buf.tx.items.len;
                             if (!p.buf.flushToFd(p.fd.?)) {
                                 p.close(self.alloc);
                             } else {
+                                if (p.buf.tx.items.len == 0) {
+                                    p.last_tx_progress_ms = 0;
+                                } else if (p.buf.tx.items.len < before) {
+                                    p.last_tx_progress_ms = now;
+                                }
                                 p.buf.maybeShrink(self.alloc);
                             }
                         }
@@ -540,8 +557,22 @@ const SuperNode = struct {
                 .uart => {
                     if (p.fd) |fd| {
                         if (p.buf.tx.items.len < wire.MAX_UART_FRAME_BYTES * 2) {
+                            const was_empty = p.buf.tx.items.len == 0;
                             p.buf.pushUartFrame(self.alloc, frame) catch return;
-                            _ = p.buf.flushToFd(fd);
+                            if (was_empty and p.buf.tx.items.len > 0) {
+                                p.last_tx_progress_ms = now;
+                            }
+                            const before = p.buf.tx.items.len;
+                            if (!p.buf.flushToFd(fd)) {
+                                p.close(self.alloc);
+                            } else {
+                                if (p.buf.tx.items.len == 0) {
+                                    p.last_tx_progress_ms = 0;
+                                } else if (p.buf.tx.items.len < before) {
+                                    p.last_tx_progress_ms = now;
+                                }
+                                p.buf.maybeShrink(self.alloc);
+                            }
                         }
                     }
                 },
@@ -757,6 +788,13 @@ const SuperNode = struct {
             return;
         }
         self.reply_scratch.clearRetainingCapacity();
+        defer {
+            if (self.reply_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
+                self.reply_scratch.shrinkAndFree(self.alloc, 0);
+            } else {
+                self.reply_scratch.clearRetainingCapacity();
+            }
+        }
 
         switch (self.cfg.kind) {
             .xt => {
@@ -795,11 +833,6 @@ const SuperNode = struct {
                 for (self.ft_cmd_queue.items) |cmd| self.alloc.free(cmd);
                 self.ft_cmd_queue.clearRetainingCapacity();
             },
-        }
-        if (self.reply_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
-            self.reply_scratch.shrinkAndFree(self.alloc, 0);
-        } else {
-            self.reply_scratch.clearRetainingCapacity();
         }
         if (!self.child_buf.flushToFd(fd)) {
             self.abortChildLink("poll_write_err", sys.nowMs());
@@ -1114,7 +1147,7 @@ const SuperNode = struct {
                 }
             }
             for (self.inbounds.items) |*inb| {
-                _ = addPoll(&pollfds, &nfds, inb.fd, posix.POLL.IN);
+                inb.pfd_idx = addPoll(&pollfds, &nfds, inb.fd, posix.POLL.IN);
             }
 
             _ = posix.poll(pollfds[0..nfds], 10) catch 0;
@@ -1206,6 +1239,9 @@ const SuperNode = struct {
                             if (sys.tcpConnectOk(fd)) {
                                 p.connecting = false;
                                 p.connect_start_ms = 0;
+                                if (p.buf.tx.items.len > 0) {
+                                    p.last_tx_progress_ms = after;
+                                }
                             } else {
                                 p.close(self.alloc);
                             }
@@ -1237,9 +1273,23 @@ const SuperNode = struct {
                 }
 
                 if (p.buf.tx.items.len > 0) {
+                    const before = p.buf.tx.items.len;
                     if (!p.buf.flushToFd(fd)) {
                         p.close(self.alloc);
                         continue;
+                    }
+                    if (p.buf.tx.items.len == 0) {
+                        p.last_tx_progress_ms = 0;
+                    } else {
+                        if (p.buf.tx.items.len < before) {
+                            p.last_tx_progress_ms = after;
+                        } else if (p.last_tx_progress_ms > 0 and (after -| p.last_tx_progress_ms) >= PEER_TX_STALL_MS) {
+                            std.debug.print("[super-{s}-{s}] peer {s} tx stalled >3s — closing link\n", .{
+                                self.tagPrefix(), self.cfg.id, p.id,
+                            });
+                            p.close(self.alloc);
+                            continue;
+                        }
                     }
                     p.buf.maybeShrink(self.alloc);
                 }
@@ -1267,10 +1317,29 @@ const SuperNode = struct {
                 }
             }
 
-            // 10. Service inbound TCP peer links.
+            // 10. Service inbound TCP peer links and proactively evict idle connections.
             var idx: usize = 0;
             while (idx < self.inbounds.items.len) {
                 var inb = &self.inbounds.items[idx];
+                if ((after -| inb.last_rx_ms) >= INBOUND_IDLE_EVICT_MS) {
+                    sys.closeFd(inb.fd);
+                    inb.buf.deinit(self.alloc);
+                    _ = self.inbounds.swapRemove(idx);
+                    continue;
+                }
+                const revents: i16 = if (inb.pfd_idx) |pi| pollfds[pi].revents else 0;
+                if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0 and
+                    (revents & posix.POLL.IN) == 0)
+                {
+                    sys.closeFd(inb.fd);
+                    inb.buf.deinit(self.alloc);
+                    _ = self.inbounds.swapRemove(idx);
+                    continue;
+                }
+                if ((revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP)) == 0) {
+                    idx += 1;
+                    continue;
+                }
                 const prev_rx = inb.buf.rx.items.len;
                 if (!inb.buf.readFromFd(self.alloc, inb.fd)) {
                     sys.closeFd(inb.fd);

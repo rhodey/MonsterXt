@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 
 pub const DEFAULT_ADDR = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = 49000 };
+pub const DEFAULT_LOCAL_BIND = sys.SockAddrV4{ .ip = .{ 0, 0, 0, 0 }, .port = 49302 };
 
 pub const WeatherPreset = enum {
     keep,
@@ -252,8 +253,8 @@ pub const XPlaneUdp = struct {
     fd: sys.fd_t,
     target: sys.SockAddrV4,
 
-    pub fn open(target: sys.SockAddrV4) !XPlaneUdp {
-        const fd = try sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = 0 });
+    pub fn open(target: sys.SockAddrV4, local_bind: sys.SockAddrV4) !XPlaneUdp {
+        const fd = try sys.udpBind(local_bind);
         return .{ .fd = fd, .target = target };
     }
 
@@ -649,4 +650,24 @@ test "recvInto returns null when empty and 0 on non-RREF packet before decoding 
     try std.testing.expectEqual(@as(?usize, 1), xp.recvInto(&st));
     try std.testing.expectEqual(@as(?usize, null), xp.recvInto(&st));
     try std.testing.expectApproxEqAbs(@as(f32, 355.0), st.ias_kt, 0.01);
+}
+
+test "XPlaneUdp.open binds explicit local port and ephemeral port" {
+    var xp_eph = try XPlaneUdp.open(DEFAULT_ADDR, .{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer xp_eph.close();
+
+    var sa: std.posix.sockaddr.in = undefined;
+    var slen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(xp_eph.fd, @ptrCast(&sa), &slen));
+    const port = std.mem.bigToNative(u16, sa.port);
+    try std.testing.expect(port > 0);
+    xp_eph.close();
+    xp_eph.fd = -1;
+
+    var xp_fixed = try XPlaneUdp.open(DEFAULT_ADDR, .{ .ip = .{ 127, 0, 0, 1 }, .port = port });
+    defer xp_fixed.close();
+    var sa2: std.posix.sockaddr.in = undefined;
+    var slen2: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(xp_fixed.fd, @ptrCast(&sa2), &slen2));
+    try std.testing.expectEqual(port, std.mem.bigToNative(u16, sa2.port));
 }

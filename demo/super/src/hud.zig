@@ -4,7 +4,7 @@ const sys = @import("sys.zig");
 pub const HUD_HTML: []const u8 = @embedFile("hud.html");
 pub const DEFAULT_PORT: u16 = 49400;
 
-const MAX_CLIENTS: usize = 8;
+const MAX_CLIENTS: usize = 16;
 const SSE_BUF_CAP: usize = 16384;
 const STATE_BUF_CAP: usize = 8192;
 
@@ -246,7 +246,13 @@ pub const HudServer = struct {
                     }
                     self.serviceWriteSmall(cl);
                 },
-                .sse => self.serviceSse(cl),
+                .sse => {
+                    if (cl.out_len > 0 and (now -| cl.last_io_ms) >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceSse(cl);
+                },
             }
         }
     }
@@ -445,9 +451,11 @@ pub const HudServer = struct {
             std.mem.copyForwards(u8, cl.out_buf[0..rem], cl.out_buf[cl.out_off..cl.out_len]);
             cl.out_len = rem;
             cl.out_off = 0;
+        } else if (cl.out_off == cl.out_len) {
+            cl.out_len = 0;
+            cl.out_off = 0;
         }
-        // If slow client has unsent frames and can't fit the newest frame, drop stale queued
-        // frames (only if HTTP response header already flushed — i.e., out_off == 0 and we're past header).
+        const was_empty = cl.out_len == 0;
         // If buffer is completely full on a stalled socket, close cleanly.
         if (cl.out_len + needed > cl.out_buf.len) {
             cl.close();
@@ -459,6 +467,9 @@ pub const HudServer = struct {
         cl.out_len += json.len;
         @memcpy(cl.out_buf[cl.out_len .. cl.out_len + 2], "\n\n");
         cl.out_len += 2;
+        if (was_empty) {
+            cl.last_io_ms = sys.nowMs();
+        }
     }
 };
 
@@ -541,4 +552,53 @@ test "hud server accepts large headers and closes idle half-open clients" {
     }
     try std.testing.expect(std.mem.startsWith(u8, resp_buf[0..resp_len], "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..resp_len], "{\"ok\":true}") != null);
+}
+
+test "hud server evicts stalled sse client with pending out_buf and keeps idle drained sse client" {
+    var srv = HudServer.init(0);
+    const lfd = try sys.tcpListen(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    srv.listen_fd = lfd;
+    defer srv.deinit();
+
+    var sa: std.posix.sockaddr.in = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&sa), &len));
+    const port = std.mem.bigToNative(u16, sa.port);
+
+    const c_sse = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+    defer sys.closeFd(c_sse.fd);
+    for (0..50) |_| {
+        srv.tick();
+        if (srv.clients[0].mode == .reading_req) break;
+        sys.sleepMs(1);
+    }
+    const req = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    var sent: usize = 0;
+    while (sent < req.len) {
+        switch (sys.fdWrite(c_sse.fd, req[sent..])) {
+            .bytes => |n| sent += n,
+            .would_block => sys.sleepMs(1),
+            .err => return error.WriteFailed,
+        }
+    }
+    for (0..50) |_| {
+        srv.tick();
+        if (srv.clients[0].mode == .sse and srv.clients[0].out_len == 0) break;
+        sys.sleepMs(1);
+    }
+    try std.testing.expectEqual(ClientMode.sse, srv.clients[0].mode);
+    try std.testing.expectEqual(@as(usize, 0), srv.clients[0].out_len);
+
+    // Idle drained SSE client stays connected even when last_io_ms is old.
+    srv.clients[0].last_io_ms = sys.nowMs() -| (CLIENT_IDLE_TIMEOUT_MS + 100);
+    srv.tick();
+    try std.testing.expectEqual(ClientMode.sse, srv.clients[0].mode);
+
+    // Stalled SSE client with unsent out_buf past CLIENT_IDLE_TIMEOUT_MS is closed cleanly.
+    srv.clients[0].out_buf[0] = 'x';
+    srv.clients[0].out_len = 1;
+    srv.clients[0].out_off = 0;
+    srv.clients[0].last_io_ms = sys.nowMs() -| (CLIENT_IDLE_TIMEOUT_MS + 100);
+    srv.tick();
+    try std.testing.expectEqual(ClientMode.free, srv.clients[0].mode);
 }

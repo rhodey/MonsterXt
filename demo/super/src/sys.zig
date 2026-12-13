@@ -163,6 +163,21 @@ pub fn setTcpNoDelay(fd: fd_t) void {
 pub fn setTcpKeepAlive(fd: fd_t) void {
     const one: c_int = 1;
     posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
+    const idle_sec: c_int = 10;
+    const intvl_sec: c_int = 3;
+    const cnt: c_int = 3;
+    if (builtin.os.tag == .macos) {
+        const TCP_KEEPALIVE: u32 = 0x10;
+        const TCP_KEEPINTVL: u32 = 0x101;
+        const TCP_KEEPCNT: u32 = 0x102;
+        posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_KEEPALIVE, std.mem.asBytes(&idle_sec)) catch {};
+        posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_KEEPINTVL, std.mem.asBytes(&intvl_sec)) catch {};
+        posix.setsockopt(fd, posix.IPPROTO.TCP, TCP_KEEPCNT, std.mem.asBytes(&cnt)) catch {};
+    } else if (builtin.os.tag == .linux) {
+        posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.KEEPIDLE, std.mem.asBytes(&idle_sec)) catch {};
+        posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.KEEPINTVL, std.mem.asBytes(&intvl_sec)) catch {};
+        posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.KEEPCNT, std.mem.asBytes(&cnt)) catch {};
+    }
 }
 
 pub fn closeFd(fd: fd_t) void {
@@ -568,20 +583,39 @@ pub fn cleanupShmPrefix(io: std.Io, prefix: []const u8) void {
         {
             continue;
         }
+        var should_delete = false;
         if (tmp.openFile(io, entry.name, .{})) |file| {
             defer file.close(io);
             var buf: [33]u8 = @splat(0);
-            const n_raw = c.read(file.handle, &buf, buf.len);
-            if (n_raw > 0) {
-                const n: usize = @intCast(n_raw);
-                const nul = std.mem.indexOfScalar(u8, buf[0..n], 0) orelse @min(n, 32);
-                if (nul > 0) {
-                    buf[nul] = 0;
-                    _ = shm_unlink(@ptrCast(&buf));
+            var n: usize = 0;
+            var read_ok = true;
+            while (n < buf.len) {
+                const n_raw = c.read(file.handle, buf[n..].ptr, buf.len - n);
+                if (n_raw > 0) {
+                    n += @intCast(n_raw);
+                    continue;
                 }
+                if (n_raw == 0) break;
+                if (c.errno(n_raw) == .INTR) continue;
+                read_ok = false;
+                break;
             }
-        } else |_| {}
-        tmp.deleteFile(io, entry.name) catch {};
+            if (read_ok) {
+                if (n > 0) {
+                    const nul = std.mem.indexOfScalar(u8, buf[0..n], 0) orelse @min(n, 32);
+                    if (nul > 0) {
+                        buf[nul] = 0;
+                        _ = shm_unlink(@ptrCast(&buf));
+                    }
+                }
+                should_delete = true;
+            }
+        } else |err| {
+            if (err == error.FileNotFound) should_delete = false;
+        }
+        if (should_delete) {
+            tmp.deleteFile(io, entry.name) catch {};
+        }
     }
 }
 
@@ -677,6 +711,17 @@ test "udpBind, tcpListen, tcpAccept, tcpConnectNonBlock set FD_CLOEXEC" {
     const acc = accepted_fd orelse return error.AcceptFailed;
     defer closeFd(acc);
     try std.testing.expect((c.fcntl(acc, posix.F.GETFD) & @as(c_int, posix.FD_CLOEXEC)) != 0);
+
+    var ka: c_int = 0;
+    var ka_len: posix.socklen_t = @sizeOf(c_int);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(acc, posix.SOL.SOCKET, posix.SO.KEEPALIVE, &ka, &ka_len));
+    try std.testing.expect(ka != 0);
+    if (builtin.os.tag == .macos) {
+        var idle: c_int = 0;
+        var idle_len: posix.socklen_t = @sizeOf(c_int);
+        try std.testing.expectEqual(@as(c_int, 0), c.getsockopt(acc, posix.IPPROTO.TCP, 0x10, &idle, &idle_len));
+        try std.testing.expectEqual(@as(c_int, 10), idle);
+    }
 }
 
 test "reapNonBlock handles invalid pid and ECHILD safely" {

@@ -975,36 +975,6 @@ fn state_str(s: &State) -> &'static str {
     }
 }
 
-fn submit_ft_command(gate: Gate, payload: Bytes, sink: EventSink, node: String) {
-    if !gate.is_open() || gate.status().state != State::Leader {
-        return;
-    }
-    tokio::task::spawn_local(async move {
-        match gate.append(payload).await {
-            Ok((ft_seq, val)) => {
-                if let Some(text) = val.as_str()
-                    && let Ok(parsed) = serde_json::from_str::<DbResult>(text)
-                    && let DbResult::Stats {
-                        missions,
-                        black_box_rows,
-                        faults,
-                    } = parsed
-                {
-                    sink.emit(&FtToSim::BlackBoxStats {
-                        from: node,
-                        ft_seq,
-                        missions,
-                        black_box_rows,
-                        faults,
-                    });
-                }
-            }
-            Err(err) if matches!(err.code, Some(Code::NotLeader | Code::NodeNotOpen)) => {}
-            Err(err) => eprintln!("[ft-{node}/append] {err}"),
-        }
-    });
-}
-
 async fn run_parent(args: &[String]) -> Result<()> {
     let mut id = String::new();
     let mut data_dir = PathBuf::new();
@@ -1302,10 +1272,46 @@ async fn run_parent(args: &[String]) -> Result<()> {
         return open_driver_err.map_or(Ok(()), Err);
     }
 
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Bytes>(64);
+    let app_gate = active_gate.clone();
+    let app_sink = sink.clone();
+    let app_id = id.clone();
+    let mut append_task = tokio::task::spawn_local(async move {
+        while let Some(payload) = cmd_rx.recv().await {
+            let Some(gate) = app_gate.borrow().clone() else {
+                continue;
+            };
+            if !gate.is_open() || gate.status().state != State::Leader {
+                continue;
+            }
+            match gate.append(payload).await {
+                Ok((ft_seq, val)) => {
+                    if let Some(text) = val.as_str()
+                        && let Ok(parsed) = serde_json::from_str::<DbResult>(text)
+                        && let DbResult::Stats {
+                            missions,
+                            black_box_rows,
+                            faults,
+                        } = parsed
+                    {
+                        app_sink.emit(&FtToSim::BlackBoxStats {
+                            from: app_id.clone(),
+                            ft_seq,
+                            missions,
+                            black_box_rows,
+                            faults,
+                        });
+                    }
+                }
+                Err(err) if matches!(err.code, Some(Code::NotLeader | Code::NodeNotOpen)) => {}
+                Err(err) => eprintln!("[ft-{app_id}/append] {err}"),
+            }
+        }
+    });
+
     let mut udp_task = udp_rx_opt.map(|rx_sock| {
         let rx_gate = active_gate.clone();
-        let rx_sink = sink.clone();
-        let rx_id = id.clone();
+        let rx_tx = cmd_tx.clone();
         tokio::task::spawn_local(async move {
             let mut buf = [0u8; 4096];
             loop {
@@ -1319,10 +1325,12 @@ async fn run_parent(args: &[String]) -> Result<()> {
                 let Ok(cmd) = serde_json::from_slice::<SimToFt>(&buf[..n]) else {
                     continue;
                 };
-                if let Ok(bytes) = serde_json::to_vec(&cmd)
-                    && let Some(gate) = rx_gate.borrow().clone()
+                if let Some(gate) = rx_gate.borrow().as_ref()
+                    && gate.is_open()
+                    && gate.status().state == State::Leader
+                    && let Ok(bytes) = serde_json::to_vec(&cmd)
                 {
-                    submit_ft_command(gate, Bytes::from(bytes), rx_sink.clone(), rx_id.clone());
+                    let _ = rx_tx.try_send(Bytes::from(bytes));
                 }
             }
         })
@@ -1330,7 +1338,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
     let mut poll_task = super_link_opt.clone().map(|link| {
         let p_gate = active_gate.clone();
-        let p_sink = sink.clone();
+        let p_tx = cmd_tx.clone();
         let p_id = id.clone();
         tokio::task::spawn_local(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(50));
@@ -1354,22 +1362,18 @@ async fn run_parent(args: &[String]) -> Result<()> {
                         break;
                     }
                 };
-                if reply.cmds.is_empty() {
+                if reply.cmds.is_empty() || gate.status().state != State::Leader {
                     continue;
                 }
                 for cmd in reply.cmds {
                     if let Ok(bytes) = serde_json::to_vec(&cmd) {
-                        submit_ft_command(
-                            gate.clone(),
-                            Bytes::from(bytes),
-                            p_sink.clone(),
-                            p_id.clone(),
-                        );
+                        let _ = p_tx.try_send(Bytes::from(bytes));
                     }
                 }
             }
         })
     });
+    drop(cmd_tx);
 
     // Periodic leader status heartbeat (2s) so Director knows Ft cluster is healthy during pauses.
     let hb_gate = active_gate.clone();
@@ -1441,6 +1445,10 @@ async fn run_parent(args: &[String]) -> Result<()> {
             eprintln!("[ft-{id}] heartbeat_task exited unexpectedly: {res:?}");
             task_exited_err = Some(error("heartbeat_task exited unexpectedly"));
         }
+        res = &mut append_task => {
+            eprintln!("[ft-{id}] append_task exited unexpectedly: {res:?}");
+            task_exited_err = Some(error("append_task exited unexpectedly"));
+        }
         res = &mut health_task => {
             health_done = true;
             task_exited_err = Some(match res {
@@ -1463,6 +1471,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
     if let Some(t) = poll_task {
         t.abort();
     }
+    append_task.abort();
     heartbeat_task.abort();
     if !health_done {
         health_task.abort();

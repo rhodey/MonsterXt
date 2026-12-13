@@ -927,7 +927,7 @@
   let seenVersion = null;
   let activeEs = null;
   let reconnectTimer = null;
-  let lastMsgAt = Date.now();
+  let lastMsgAt = performance.now();
 
   function scheduleReconnect(delayMs) {
     if (reconnectTimer !== null) return;
@@ -948,15 +948,15 @@
     }
     const es = new EventSource('/events');
     activeEs = es;
-    lastMsgAt = Date.now();
+    lastMsgAt = performance.now();
 
     es.onopen = () => {
       if (activeEs !== es) return;
-      lastMsgAt = Date.now();
+      lastMsgAt = performance.now();
     };
     es.addEventListener('version', (ev) => {
       if (activeEs !== es) return;
-      lastMsgAt = Date.now();
+      lastMsgAt = performance.now();
       if (seenVersion !== null && ev.data !== seenVersion) {
         activeEs = null;
         es.close();
@@ -967,7 +967,7 @@
     });
     es.onmessage = (ev) => {
       if (activeEs !== es) return;
-      lastMsgAt = Date.now();
+      lastMsgAt = performance.now();
       try {
         applyState(JSON.parse(ev.data));
       } catch (_) {}
@@ -980,14 +980,25 @@
     };
   }
 
-  setInterval(() => {
-    if (activeEs !== null && Date.now() - lastMsgAt > 5000) {
+  const stalenessTimer = setInterval(() => {
+    if (activeEs !== null && performance.now() - lastMsgAt > 5000) {
       const stale = activeEs;
       activeEs = null;
       stale.close();
       scheduleReconnect(200);
     }
   }, 1000);
+  window.addEventListener('pagehide', () => {
+    clearInterval(stalenessTimer);
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeEs !== null) {
+      activeEs.close();
+      activeEs = null;
+    }
+  });
   connect();
 })();
 </script>

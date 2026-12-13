@@ -23,6 +23,8 @@ const Config = struct {
     physics_visual: ?u32 = null,
     xt_bind: sys.SockAddrV4 = .{ .ip = .{ 0, 0, 0, 0 }, .port = 49100 },
     ctrl_bind: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49301 },
+    xp_bind: sys.SockAddrV4 = xplane.DEFAULT_LOCAL_BIND,
+    xp_bind_explicit: bool = false,
     director_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49300 },
     xt_addrs: [3]sys.SockAddrV4 = .{
         .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
@@ -93,6 +95,7 @@ fn usage() noreturn {
         \\  --hz N                  RREF sim dataref frequency in Hz (default 30)
         \\  --xt-bind IP:PORT       UDP bind for Xt super-node events (default 0.0.0.0:49100)
         \\  --ctrl-bind IP:PORT     UDP bind for demo commands like corrupt_imu (default 127.0.0.1:49301)
+        \\  --xp-bind IP:PORT       Local UDP bind for X-Plane RREF/DREF socket (default 0.0.0.0:49302)
         \\  --director-addr IP:PORT UDP target of demo director for mirrored events (default 127.0.0.1:49300)
         \\  --xt SPEC               Xt super-node UDP map (default 1=127.0.0.1:49101,...)
         \\  --no-teleport           Skip initial SF Bay PREL teleport
@@ -141,6 +144,9 @@ pub fn main(init: std.process.Init) !void {
             cfg.xt_bind = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--ctrl-bind")) {
             cfg.ctrl_bind = try sys.SockAddrV4.parse(next(args, &i));
+        } else if (std.mem.eql(u8, a, "--xp-bind")) {
+            cfg.xp_bind = try sys.SockAddrV4.parse(next(args, &i));
+            cfg.xp_bind_explicit = true;
         } else if (std.mem.eql(u8, a, "--director-addr")) {
             cfg.director_addr = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--xt")) {
@@ -172,7 +178,13 @@ pub fn main(init: std.process.Init) !void {
     defer sys.closeFd(ctrl_udp);
 
     var state: xplane.FlightState = .{};
-    var xp = try xplane.XPlaneUdp.open(cfg.xplane_addr);
+    var xp = xplane.XPlaneUdp.open(cfg.xplane_addr, cfg.xp_bind) catch |err| blk: {
+        if (err == error.BindFailed and !cfg.xp_bind_explicit) {
+            std.debug.print("[BRIDGE] warning: default --xp-bind port {d} busy, falling back to ephemeral port\n", .{cfg.xp_bind.port});
+            break :blk try xplane.XPlaneUdp.open(cfg.xplane_addr, .{ .ip = .{ 0, 0, 0, 0 }, .port = 0 });
+        }
+        return err;
+    };
     defer {
         if (sys.stop_requested.load(.acquire) and state.hasPauseState() and !state.paused) {
             xp.togglePause();

@@ -91,7 +91,8 @@ pub const StreamBuf = struct {
         self.tx.deinit(alloc);
     }
 
-pub const SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
+    pub const SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
+    pub const SHRINK_TAIL_LIMIT_BYTES: usize = 4096;
 
     pub fn clear(self: *StreamBuf) void {
         self.rx.clearRetainingCapacity();
@@ -99,11 +100,11 @@ pub const SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
     }
 
     pub fn maybeShrink(self: *StreamBuf, alloc: std.mem.Allocator) void {
-        if (self.rx.items.len == 0 and self.rx.capacity > SHRINK_THRESHOLD_BYTES) {
-            self.rx.shrinkAndFree(alloc, 0);
+        if (self.rx.items.len <= SHRINK_TAIL_LIMIT_BYTES and self.rx.capacity > SHRINK_THRESHOLD_BYTES) {
+            self.rx.shrinkAndFree(alloc, self.rx.items.len);
         }
-        if (self.tx.items.len == 0 and self.tx.capacity > SHRINK_THRESHOLD_BYTES) {
-            self.tx.shrinkAndFree(alloc, 0);
+        if (self.tx.items.len <= SHRINK_TAIL_LIMIT_BYTES and self.tx.capacity > SHRINK_THRESHOLD_BYTES) {
+            self.tx.shrinkAndFree(alloc, self.tx.items.len);
         }
     }
 
@@ -337,7 +338,7 @@ test "pushSuperFrame, pushLenFrame, and cobsEncodeAppend are atomic on OOM" {
     try std.testing.expectEqual(initial_len, buf.tx.items.len);
 }
 
-test "maybeShrink releases oversized empty buffers and retains active ones" {
+test "maybeShrink releases oversized empty or small-tail buffers and retains large active ones" {
     const gpa = std.testing.allocator;
     var buf: StreamBuf = .{};
     defer buf.deinit(gpa);
@@ -346,9 +347,17 @@ test "maybeShrink releases oversized empty buffers and retains active ones" {
     try buf.tx.ensureTotalCapacity(gpa, StreamBuf.SHRINK_THRESHOLD_BYTES + 4096);
     try buf.rx.appendSlice(gpa, "keep");
 
+    // Small tail (<= 4096 bytes) shrinks capacity while preserving data.
+    buf.maybeShrink(gpa);
+    try std.testing.expect(buf.rx.capacity <= StreamBuf.SHRINK_TAIL_LIMIT_BYTES);
+    try std.testing.expectEqualStrings("keep", buf.rx.items);
+    try std.testing.expectEqual(@as(usize, 0), buf.tx.capacity);
+
+    // Large active buffer (> 4096 bytes) retains capacity until drained.
+    try buf.rx.ensureTotalCapacity(gpa, StreamBuf.SHRINK_THRESHOLD_BYTES + 8192);
+    try buf.rx.appendNTimes(gpa, 'A', StreamBuf.SHRINK_TAIL_LIMIT_BYTES + 16);
     buf.maybeShrink(gpa);
     try std.testing.expect(buf.rx.capacity > StreamBuf.SHRINK_THRESHOLD_BYTES);
-    try std.testing.expectEqual(@as(usize, 0), buf.tx.capacity);
 
     buf.rx.clearRetainingCapacity();
     buf.maybeShrink(gpa);

@@ -1030,10 +1030,14 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
         let s = open_sink.clone();
         let node = open_id.clone();
-        let g = gate.clone();
+        let g_slot = open_gate_slot.clone();
         if let Ok(lid) = gate.on(EventKind::Change, move |event| {
             if let GateEvent::Change(status) = event {
-                let clock_ready = g.now().ok().flatten().is_some();
+                let clock_ready = g_slot
+                    .borrow()
+                    .as_ref()
+                    .and_then(|g| g.now().ok().flatten())
+                    .is_some();
                 s.emit(&NodeToSim::Status {
                     from: node.clone(),
                     state: state_str(&status.state).into(),
@@ -1050,9 +1054,11 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
         let s = open_sink.clone();
         let node = open_id.clone();
-        let g = gate.clone();
+        let g_slot = open_gate_slot.clone();
         if let Ok(lid) = gate.on(EventKind::Clock, move |_| {
-            let status = g.status();
+            let Some(status) = g_slot.borrow().as_ref().map(Gate::status) else {
+                return;
+            };
             s.emit(&NodeToSim::Status {
                 from: node.clone(),
                 state: state_str(&status.state).into(),
@@ -1068,7 +1074,7 @@ async fn run_parent(args: &[String]) -> Result<()> {
 
         let s = open_sink.clone();
         let node = open_id.clone();
-        let g = gate.clone();
+        let g_slot = open_gate_slot.clone();
         let meta = open_tick_meta.clone();
         if let Ok(lid) = gate.on(EventKind::Sync, move |event| {
             if let GateEvent::Sync {
@@ -1090,7 +1096,11 @@ async fn run_parent(args: &[String]) -> Result<()> {
                     });
                 }
                 if let Some(vals) = values {
-                    let run = g.status().run.unwrap_or_default();
+                    let run = g_slot
+                        .borrow()
+                        .as_ref()
+                        .and_then(|g| g.status().run)
+                        .unwrap_or_default();
                     let (latency_us, sample_count) = {
                         let mut map = meta.borrow_mut();
                         let entry = map.remove(cmd_seq).or_else(|| map.remove(&(*cmd_seq - 1)));
