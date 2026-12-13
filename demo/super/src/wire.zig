@@ -1,14 +1,14 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 
-/// Local TCP protocol between Rust `xt-node` / `ft-node` and its Zig `super-node`.
+/// Local Unix socketpair protocol between Rust `xt-node` / `ft-node` and its Zig `super-node`.
 /// Frame format: [4-byte big-endian length][1-byte tag][payload...]
 pub const TAG_PEER_SEND: u8 = 0x01; // payload: [to_len: u8][to: bytes][cluster_frame...]
 pub const TAG_PEER_RECV: u8 = 0x02; // payload: [cluster_frame...]
 pub const TAG_POLL_REQ: u8 = 0x03; // payload: empty
 pub const TAG_POLL_RES: u8 = 0x04; // payload: JSON (PollXtReply or PollFtReply)
 pub const TAG_OUT_SEND: u8 = 0x05; // payload: JSON forwarded to --out-addr over UDP
-pub const TAG_WORKER_PIDS: u8 = 0x06; // payload: JSON (WorkerPids)
+pub const TAG_FAULT_INJECT: u8 = 0x06; // payload: JSON (FaultInject, super-node -> child)
 pub const TAG_PING: u8 = 0x07; // payload: [gate_open: u8] (1s child keepalive)
 pub const TAG_PONG: u8 = 0x08; // payload: empty (super-node keepalive reply)
 

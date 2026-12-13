@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UnixStream},
+    net::UnixStream,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
@@ -20,7 +20,7 @@ pub const TAG_PEER_RECV: u8 = 0x02;
 pub const TAG_POLL_REQ: u8 = 0x03;
 pub const TAG_POLL_RES: u8 = 0x04;
 pub const TAG_OUT_SEND: u8 = 0x05;
-pub const TAG_WORKER_PIDS: u8 = 0x06;
+pub const TAG_FAULT_INJECT: u8 = 0x06;
 pub const TAG_PING: u8 = 0x07;
 pub const TAG_PONG: u8 = 0x08;
 
@@ -29,17 +29,43 @@ const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_MAX_MISSED_PINGS: u32 = 8;
 
 type PeerCallback = Rc<RefCell<Option<Box<dyn FnMut(Bytes)>>>>;
+type FaultCallback = Rc<RefCell<Option<Box<dyn FnMut(Vec<u8>)>>>>;
 
-/// Localhost TCP or inherited Unix socketpair client connecting a Rust `xt-node` or `ft-node`
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisconnectReason {
+    PeerClosed,
+    PollTimeout,
+    HealthTimeout,
+    ProtocolError,
+    IoError,
+    LocalShutdown,
+}
+
+impl DisconnectReason {
+    pub fn is_clean_peer_close(self) -> bool {
+        matches!(self, Self::PeerClosed | Self::LocalShutdown)
+    }
+}
+
+fn record_reason_once(slot: &Cell<Option<DisconnectReason>>, reason: DisconnectReason) {
+    if slot.get().is_none() {
+        slot.set(Some(reason));
+    }
+}
+
+/// Inherited Unix socketpair client connecting a Rust `xt-node` or `ft-node`
 /// to its managing Zig `super-node`.
-/// Carries cluster `send`/`recv` frames, peripheral `poll` requests, event pushes, and worker PIDs.
+/// Carries cluster `send`/`recv` frames, peripheral `poll` requests, event pushes,
+/// in-band worker fault injection, and keepalive pings.
 #[derive(Clone)]
 pub struct SuperLink {
     tx: mpsc::Sender<Vec<u8>>,
     prio_tx: mpsc::Sender<Vec<u8>>,
     peer_cb: PeerCallback,
+    fault_cb: FaultCallback,
     pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>>,
     closed: Rc<Cell<bool>>,
+    disconnect_reason: Rc<Cell<Option<DisconnectReason>>>,
     rx_seq: Rc<Cell<u64>>,
     last_ping_rx_seq: Rc<Cell<u64>>,
     missed_pings: Rc<Cell<u32>>,
@@ -50,14 +76,18 @@ pub struct SuperLink {
 pub struct SuperLinkTasks {
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
+    disconnect_reason: Rc<Cell<Option<DisconnectReason>>>,
 }
 
 impl SuperLinkTasks {
-    pub async fn wait_disconnected(&mut self) {
+    pub async fn wait_disconnected(&mut self) -> DisconnectReason {
         tokio::select! {
             _ = &mut self.reader => {}
             _ = &mut self.writer => {}
         }
+        self.disconnect_reason
+            .get()
+            .unwrap_or(DisconnectReason::PeerClosed)
     }
 
     pub fn abort(self) {
@@ -75,7 +105,12 @@ fn build_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn set_fd_flag(fd: RawFd, get_cmd: libc::c_int, set_cmd: libc::c_int, flag: libc::c_int) -> io::Result<()> {
+fn set_fd_flag(
+    fd: RawFd,
+    get_cmd: libc::c_int,
+    set_cmd: libc::c_int,
+    flag: libc::c_int,
+) -> io::Result<()> {
     // SAFETY: Caller keeps `fd` valid for this call.
     let flags = unsafe { libc::fcntl(fd, get_cmd) };
     if flags < 0 {
@@ -88,13 +123,6 @@ fn set_fd_flag(fd: RawFd, get_cmd: libc::c_int, set_cmd: libc::c_int, flag: libc
 }
 
 impl SuperLink {
-    pub async fn connect(addr: &str) -> io::Result<(Self, SuperLinkTasks)> {
-        let stream = TcpStream::connect(addr).await?;
-        stream.set_nodelay(true)?;
-        let (rd, wr) = stream.into_split();
-        Ok(Self::spawn_io(rd, wr))
-    }
-
     /// Adopt an inherited Unix `socketpair` descriptor passed by `super-node`.
     /// Immediately sets `FD_CLOEXEC` and `O_NONBLOCK` so child workers never inherit it.
     pub fn from_fd(fd: RawFd) -> io::Result<(Self, SuperLinkTasks)> {
@@ -123,9 +151,11 @@ impl SuperLink {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
         let (prio_tx, mut prio_rx) = mpsc::channel::<Vec<u8>>(64);
         let peer_cb: PeerCallback = Rc::new(RefCell::new(None));
+        let fault_cb: FaultCallback = Rc::new(RefCell::new(None));
         let pending_poll: Rc<RefCell<Option<oneshot::Sender<Vec<u8>>>>> =
             Rc::new(RefCell::new(None));
         let closed = Rc::new(Cell::new(false));
+        let disconnect_reason = Rc::new(Cell::new(None));
         let rx_seq = Rc::new(Cell::new(0u64));
         let last_ping_rx_seq = Rc::new(Cell::new(0u64));
         let missed_pings = Rc::new(Cell::new(0u32));
@@ -134,6 +164,7 @@ impl SuperLink {
         let mut shutdown_rd = shutdown_tx.subscribe();
 
         let closed_wr = closed.clone();
+        let reason_wr = disconnect_reason.clone();
         let shutdown_tx_wr = shutdown_tx.clone();
         let writer = tokio::task::spawn_local(async move {
             let mut write_failed = false;
@@ -162,8 +193,15 @@ impl SuperLink {
                     }
                     res = wr.write_all(&buf) => res,
                 };
-                if write_res.is_err() {
+                if let Err(err) = write_res {
                     write_failed = true;
+                    let reason = match err.kind() {
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+                            DisconnectReason::PeerClosed
+                        }
+                        _ => DisconnectReason::IoError,
+                    };
+                    record_reason_once(&reason_wr, reason);
                     break;
                 }
             }
@@ -195,8 +233,10 @@ impl SuperLink {
         });
 
         let cb_slot = peer_cb.clone();
+        let fault_slot = fault_cb.clone();
         let poll_slot = pending_poll.clone();
         let closed_rd = closed.clone();
+        let reason_rd = disconnect_reason.clone();
         let rx_seq_rd = rx_seq.clone();
         let shutdown_tx_rd = shutdown_tx.clone();
         let reader = tokio::task::spawn_local(async move {
@@ -210,11 +250,19 @@ impl SuperLink {
                     _ = shutdown_rd.wait_for(|&v| v) => break,
                     res = rd.read_exact(&mut len_buf) => res,
                 };
-                if rd_res.is_err() {
+                if let Err(err) = rd_res {
+                    let reason = match err.kind() {
+                        io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe => DisconnectReason::PeerClosed,
+                        _ => DisconnectReason::IoError,
+                    };
+                    record_reason_once(&reason_rd, reason);
                     break;
                 }
                 let len = u32::from_be_bytes(len_buf) as usize;
                 if len == 0 || len > MAX_FRAME_LEN {
+                    record_reason_once(&reason_rd, DisconnectReason::ProtocolError);
                     break;
                 }
                 let mut body = vec![0u8; len];
@@ -223,7 +271,14 @@ impl SuperLink {
                     _ = shutdown_rd.wait_for(|&v| v) => break,
                     res = rd.read_exact(&mut body) => res,
                 };
-                if body_res.is_err() {
+                if let Err(err) = body_res {
+                    let reason = match err.kind() {
+                        io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe => DisconnectReason::PeerClosed,
+                        _ => DisconnectReason::IoError,
+                    };
+                    record_reason_once(&reason_rd, reason);
                     break;
                 }
                 let tag = body[0];
@@ -241,6 +296,12 @@ impl SuperLink {
                             let _ = reply.send(payload.to_vec());
                         }
                     }
+                    TAG_FAULT_INJECT => {
+                        rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
+                        if let Some(cb) = fault_slot.borrow_mut().as_mut() {
+                            cb(payload.to_vec());
+                        }
+                    }
                     TAG_PONG => {
                         rx_seq_rd.set(rx_seq_rd.get().wrapping_add(1));
                     }
@@ -253,40 +314,57 @@ impl SuperLink {
             let _ = shutdown_tx_rd.send(true);
         });
 
+        let tasks_reason = disconnect_reason.clone();
         (
             Self {
                 tx,
                 prio_tx,
                 peer_cb,
+                fault_cb,
                 pending_poll,
                 closed,
+                disconnect_reason,
                 rx_seq,
                 last_ping_rx_seq,
                 missed_pings,
                 drain_tx,
                 shutdown_tx,
             },
-            SuperLinkTasks { reader, writer },
+            SuperLinkTasks {
+                reader,
+                writer,
+                disconnect_reason: tasks_reason,
+            },
         )
     }
 
     pub async fn shutdown_graceful(&self, mut tasks: SuperLinkTasks, timeout: Duration) {
         self.closed.set(true);
+        record_reason_once(&self.disconnect_reason, DisconnectReason::LocalShutdown);
         let _ = self.pending_poll.borrow_mut().take();
         let _ = self.drain_tx.send(true);
         let _ = tokio::time::timeout(timeout, &mut tasks.writer).await;
-        self.shutdown();
+        self.shutdown_with_reason(DisconnectReason::LocalShutdown);
         tasks.abort();
     }
 
     pub fn shutdown(&self) {
+        self.shutdown_with_reason(DisconnectReason::LocalShutdown);
+    }
+
+    fn shutdown_with_reason(&self, reason: DisconnectReason) {
         self.closed.set(true);
+        record_reason_once(&self.disconnect_reason, reason);
         let _ = self.pending_poll.borrow_mut().take();
         let _ = self.shutdown_tx.send(true);
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.get()
+    }
+
+    pub fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.disconnect_reason.get()
     }
 
     pub fn set_peer_handler<F>(&self, handler: F)
@@ -298,6 +376,17 @@ impl SuperLink {
 
     pub fn clear_peer_handler(&self) {
         *self.peer_cb.borrow_mut() = None;
+    }
+
+    pub fn set_fault_handler<F>(&self, handler: F)
+    where
+        F: FnMut(Vec<u8>) + 'static,
+    {
+        *self.fault_cb.borrow_mut() = Some(Box::new(handler));
+    }
+
+    pub fn clear_fault_handler(&self) {
+        *self.fault_cb.borrow_mut() = None;
     }
 
     /// Forward an opaque cluster RPC frame to `super-node` for delivery over UART or TCP.
@@ -363,19 +452,6 @@ impl SuperLink {
         }
     }
 
-    pub fn publish_worker_pids<T: Serialize>(&self, pids: &T) {
-        if self.closed.get() {
-            return;
-        }
-        if let Ok(json) = serde_json::to_vec(pids)
-            && json.len() < MAX_FRAME_LEN
-        {
-            let _ = self
-                .prio_tx
-                .try_send(build_frame(TAG_WORKER_PIDS, &json));
-        }
-    }
-
     pub fn send_health(&self, gate_open: bool) -> bool {
         self.send_health_with_limit(gate_open, DEFAULT_MAX_MISSED_PINGS)
     }
@@ -392,7 +468,7 @@ impl SuperLink {
             let missed = self.missed_pings.get().saturating_add(1);
             self.missed_pings.set(missed);
             if missed >= max_missed_pings {
-                self.shutdown();
+                self.shutdown_with_reason(DisconnectReason::HealthTimeout);
                 return false;
             }
         }
@@ -401,7 +477,7 @@ impl SuperLink {
             .try_send(build_frame(TAG_PING, &[u8::from(gate_open)]))
             .is_err()
         {
-            self.shutdown();
+            self.shutdown_with_reason(DisconnectReason::HealthTimeout);
             return false;
         }
         true
@@ -428,7 +504,7 @@ impl SuperLink {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 let _ = self.pending_poll.borrow_mut().take();
-                self.shutdown();
+                self.shutdown_with_reason(DisconnectReason::PeerClosed);
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "super-node disconnected",
@@ -436,7 +512,7 @@ impl SuperLink {
             }
             Err(_) => {
                 let _ = self.pending_poll.borrow_mut().take();
-                self.shutdown();
+                self.shutdown_with_reason(DisconnectReason::PollTimeout);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "super-node poll request send timed out",
@@ -468,7 +544,7 @@ impl SuperLink {
                 Ok(Ok(bytes)) => break bytes,
                 Ok(Err(_)) => {
                     let _ = self.pending_poll.borrow_mut().take();
-                    self.shutdown();
+                    self.shutdown_with_reason(DisconnectReason::PeerClosed);
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "super-node poll cancelled",
@@ -488,7 +564,7 @@ impl SuperLink {
                     expired_slices += 1;
                     if expired_slices >= total_slices {
                         let _ = self.pending_poll.borrow_mut().take();
-                        self.shutdown();
+                        self.shutdown_with_reason(DisconnectReason::PollTimeout);
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "super-node poll timed out",
@@ -505,59 +581,57 @@ impl SuperLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use std::os::fd::IntoRawFd;
 
     #[tokio::test(flavor = "current_thread")]
-    async fn poll_timeout_closes_link_and_send_peer_reports_broken_pipe() {
+    async fn poll_timeout_records_reason_and_priority_frames_preempt_normal_queue() {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
+                let (parent_std, child_std) = StdUnixStream::pair().unwrap();
+                parent_std.set_nonblocking(true).unwrap();
+                let mut parent = UnixStream::from_std(parent_std).unwrap();
 
                 let server = tokio::task::spawn_local(async move {
-                    let (mut sock, _) = listener.accept().await.unwrap();
                     let mut received = Vec::new();
                     let mut buf = [0u8; 256];
-                    // Read queued priority frames (send_health + TAG_WORKER_PIDS + TAG_POLL_REQ) without replying to poll.
                     let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
                     loop {
-                        match tokio::time::timeout_at(deadline, sock.read(&mut buf)).await {
+                        match tokio::time::timeout_at(deadline, parent.read(&mut buf)).await {
                             Ok(Ok(0)) | Err(_) => break,
                             Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
                             Ok(Err(_)) => break,
                         }
                     }
-                    // Priority frames must appear ahead of the 512 saturated normal frames and include both health states.
                     assert!(received.windows(6).any(|w| w == [0, 0, 0, 2, TAG_PING, 0]));
                     assert!(received.windows(6).any(|w| w == [0, 0, 0, 2, TAG_PING, 1]));
+                    assert!(received.windows(5).any(|w| w == [0, 0, 0, 1, TAG_POLL_REQ]));
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 });
 
-                let (link, mut tasks) = SuperLink::connect(&addr.to_string()).await.unwrap();
-                // Saturate normal queue first, then ensure priority health + worker pids + poll still send.
+                let (link, mut tasks) = SuperLink::from_fd(child_std.into_raw_fd()).unwrap();
                 for _ in 0..512 {
                     link.send_peer("2", Bytes::from_static(b"fill"))
                         .expect("queue accept");
                 }
                 link.send_health(false);
                 link.send_health(true);
-                link.publish_worker_pids(&serde_json::json!({"node_pid": 42}));
 
-                // Oversized frame is rejected.
                 let huge = Bytes::from(vec![0u8; MAX_FRAME_LEN + 1]);
                 let err = link.send_peer("2", huge).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-                // Poll timeout tears down the link instead of reusing a desynced stream.
                 let poll_err = link
                     .poll_with_timeout::<serde_json::Value>(Duration::from_millis(50))
                     .await
                     .unwrap_err();
                 assert_eq!(poll_err.kind(), io::ErrorKind::TimedOut);
                 assert!(link.is_closed());
+                assert_eq!(
+                    tasks.wait_disconnected().await,
+                    DisconnectReason::PollTimeout
+                );
 
-                tasks.wait_disconnected().await;
                 let after = link.send_peer("2", Bytes::from_static(b"x")).unwrap_err();
                 assert_eq!(after.kind(), io::ErrorKind::BrokenPipe);
 
@@ -567,15 +641,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn unix_socketpair_from_fd_sets_cloexec_flushes_priority_fault_and_detects_parent_close() {
-        use std::os::fd::IntoRawFd;
-
+    async fn unix_socketpair_dispatches_fault_inject_flushes_priority_and_detects_peer_close() {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
                 let (parent_std, child_std) = StdUnixStream::pair().unwrap();
                 let child_raw = child_std.into_raw_fd();
-                // Ensure from_fd sets FD_CLOEXEC even if caller left it cleared.
                 unsafe {
                     let fl = libc::fcntl(child_raw, libc::F_GETFD);
                     assert!(fl >= 0);
@@ -586,8 +657,22 @@ mod tests {
                 let fd_flags = unsafe { libc::fcntl(child_raw, libc::F_GETFD) };
                 assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
 
+                let seen_fault = Rc::new(RefCell::new(Vec::<u8>::new()));
+                let seen_clone = seen_fault.clone();
+                link.set_fault_handler(move |payload| {
+                    *seen_clone.borrow_mut() = payload;
+                });
+
                 parent_std.set_nonblocking(true).unwrap();
                 let mut parent = UnixStream::from_std(parent_std).unwrap();
+
+                let fault_json = br#"{"type":"inject_bitflip"}"#;
+                parent
+                    .write_all(&build_frame(TAG_FAULT_INJECT, fault_json))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(seen_fault.borrow().as_slice(), fault_json);
 
                 link.send_out_priority(&serde_json::json!({"kind": "supervisor_fatal"}));
                 link.shutdown_graceful(tasks, Duration::from_millis(200)).await;
@@ -600,13 +685,17 @@ mod tests {
                 assert!(payload.contains("supervisor_fatal"));
                 drop(parent);
 
-                // Second pair: closing parent end notifies SuperLinkTasks immediately.
+                // Peer closing parent end delivers DisconnectReason::PeerClosed.
                 let (parent2_std, child2_std) = StdUnixStream::pair().unwrap();
                 let (link2, mut tasks2) = SuperLink::from_fd(child2_std.into_raw_fd()).unwrap();
                 drop(parent2_std);
-                tokio::time::timeout(Duration::from_millis(200), tasks2.wait_disconnected())
-                    .await
-                    .expect("wait_disconnected after parent close");
+                let reason = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    tasks2.wait_disconnected(),
+                )
+                .await
+                .expect("wait_disconnected after parent close");
+                assert_eq!(reason, DisconnectReason::PeerClosed);
                 assert!(link2.is_closed());
             })
             .await;
@@ -614,8 +703,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn send_health_detects_silent_or_backpressured_peer() {
-        use std::os::fd::IntoRawFd;
-
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
@@ -624,7 +711,6 @@ mod tests {
                 let mut parent = UnixStream::from_std(parent_std).unwrap();
                 let (link, mut tasks) = SuperLink::from_fd(child_std.into_raw_fd()).unwrap();
 
-                // Peer responds with TAG_PONG -> keeps link healthy across ticks.
                 assert!(link.send_health_with_limit(true, 3));
                 let mut hdr = [0u8; 4];
                 parent.read_exact(&mut hdr).await.unwrap();
@@ -633,20 +719,20 @@ mod tests {
                 parent.read_exact(&mut body).await.unwrap();
                 assert_eq!(body, [TAG_PING, 1]);
 
-                // One silent tick does not trip limit=3, and a PONG resets missed count to 0.
                 assert!(link.send_health_with_limit(true, 3));
                 parent.write_all(&build_frame(TAG_PONG, &[])).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 assert!(link.send_health_with_limit(true, 3));
 
-                // 3 consecutive silent health ticks shut down the link.
                 assert!(link.send_health_with_limit(true, 3));
                 assert!(link.send_health_with_limit(true, 3));
                 assert!(!link.send_health_with_limit(true, 3));
                 assert!(link.is_closed());
-                tasks.wait_disconnected().await;
+                assert_eq!(
+                    tasks.wait_disconnected().await,
+                    DisconnectReason::HealthTimeout
+                );
 
-                // Backpressured prio_tx (64 capacity) also shuts down on Full.
                 let (parent2_std, child2_std) = StdUnixStream::pair().unwrap();
                 parent2_std.set_nonblocking(true).unwrap();
                 let _parent2 = UnixStream::from_std(parent2_std).unwrap();
@@ -661,6 +747,7 @@ mod tests {
                 }
                 assert!(ok_count < 80);
                 assert!(link2.is_closed());
+                assert_eq!(link2.disconnect_reason(), Some(DisconnectReason::HealthTimeout));
                 tasks2.abort();
             })
             .await;
@@ -668,14 +755,11 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn poll_reports_broken_pipe_immediately_when_writer_closed() {
-        use std::os::fd::IntoRawFd;
-
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
                 let (parent_std, child_std) = StdUnixStream::pair().unwrap();
                 let (link, tasks) = SuperLink::from_fd(child_std.into_raw_fd()).unwrap();
-                // Drop parent and abort writer so prio_tx.send fails with Closed before poll waits.
                 drop(parent_std);
                 tasks.abort();
                 tokio::task::yield_now().await;

@@ -72,24 +72,37 @@ pub fn decode_sample_wire(buf: &[u8]) -> Option<SamplePayload> {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// In-band worker fault commands forwarded from Zig `super-node` to its Rust child over SuperLink.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum SimToNode {
-    Imu {
-        tick: u64,
-        dt_s: f32,
-        sample: ImuSample,
-    },
-    Command {
-        mode: u32,
-        mission_seq: u64,
-        target_alt_ft: f32,
-        target_ias_kt: f32,
-        param_deg: f32,
-        #[serde(default)]
-        crc32: u32,
-    },
+pub enum FaultInject {
     InjectBitflip,
+    CorruptProc {
+        #[serde(default = "default_proc_a")]
+        role: String,
+    },
+    KillWorker {
+        #[serde(default = "default_proc_b")]
+        role: String,
+    },
+    FreezeWorker {
+        #[serde(default = "default_proc_b")]
+        role: String,
+        #[serde(default = "default_freeze_ms")]
+        duration_ms: u64,
+    },
+}
+
+fn default_proc_a() -> String {
+    "procA".to_owned()
+}
+
+fn default_proc_b() -> String {
+    "procB".to_owned()
+}
+
+fn default_freeze_ms() -> u64 {
+    1500
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,15 +237,6 @@ pub struct PollFtReply {
     pub cmds: Vec<SimToFt>,
 }
 
-/// Worker PID map published by `xt-node` / `ft-node` to its local `super-node` on each attempt.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkerPids {
-    pub node_pid: u32,
-    pub ipc_dir: String,
-    pub ipc_prefix: String,
-    pub workers: std::collections::BTreeMap<String, u32>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +255,39 @@ mod tests {
         assert_eq!(reply.rf_cmds.len(), 1);
         assert_eq!(reply.rf_cmds[0].mission_seq, 7);
         assert_eq!(reply.rf_cmds[0].crc32, 123);
+    }
+
+    #[test]
+    fn fault_inject_decodes_switchboard_json_with_defaults() {
+        let bitflip: FaultInject = serde_json::from_str(r#"{"type":"inject_bitflip"}"#).unwrap();
+        assert_eq!(bitflip, FaultInject::InjectBitflip);
+
+        let corrupt: FaultInject = serde_json::from_str(r#"{"type":"corrupt_proc"}"#).unwrap();
+        assert_eq!(
+            corrupt,
+            FaultInject::CorruptProc {
+                role: "procA".into()
+            }
+        );
+
+        let kill: FaultInject =
+            serde_json::from_str(r#"{"type":"kill_worker","role":"procB"}"#).unwrap();
+        assert_eq!(
+            kill,
+            FaultInject::KillWorker {
+                role: "procB".into()
+            }
+        );
+
+        let freeze: FaultInject =
+            serde_json::from_str(r#"{"type":"freeze_worker","role":"procB","duration_ms":1800}"#)
+                .unwrap();
+        assert_eq!(
+            freeze,
+            FaultInject::FreezeWorker {
+                role: "procB".into(),
+                duration_ms: 1800
+            }
+        );
     }
 }

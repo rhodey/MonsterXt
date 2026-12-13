@@ -36,7 +36,7 @@ Demonstrate **MonsterXt** (deterministic WASM state machine replication) and **M
 | Hop | Transport | Framing / Protocol |
 | --- | --- | --- |
 | `xt-node` / `ft-node` internal workers (`gate`, `proc*`, `apply`) | Shared memory (`iceoryx2` / `shmem-ipc`) | Native MonsterXt / MonsterFt local RPC (zero proxy overhead) |
-| Rust node <-> local Zig `super-node` | Unix socketpair (`--super-fd`) | `[u32 BE len][u8 tag][payload]` (`PEER_SEND`, `PEER_RECV`, `POLL_REQ`, `POLL_RES`, `OUT_SEND`, `WORKER_PIDS`, `PING`, `PONG`) |
+| Rust node <-> local Zig `super-node` | Unix socketpair (`--super-fd`) | `[u32 BE len][u8 tag][payload]` (`PEER_SEND`, `PEER_RECV`, `POLL_REQ`, `POLL_RES`, `OUT_SEND`, `FAULT_INJECT`, `PING`, `PONG`) |
 | `super-node` <-> `super-node` (mac2 local) | TCP | `[u32 BE len][from_len][from_id][cluster_frame]` |
 | `super-node` <-> `super-node` (3× Pi Zero 2 W) | UART (`/dev/ttySC0`, `/dev/ttySC1`) | **COBS** + `0x00` delimiter (raw 8N1, up to 921600 baud) |
 | `flight-bridge` <-> `super-node`s (Xt) | UDP (localhost or LAN/WiFi) | JSON (3× IMU fan-out, 3× `Control` streams voted 2-of-3 before moving flight surfaces) |
