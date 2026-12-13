@@ -398,7 +398,7 @@ fn formatErrorLine(buf: *[512]u8, comptime fmt: []const u8, args: anytype) []con
     if (fbs.print(fmt, args)) |_| {
         len = fbs.end;
     } else |_| {
-        const cap = @min(fbs.end, buf.len - 4);
+        const cap: usize = @min(fbs.end, buf.len - 4);
         @memcpy(buf[cap .. cap + 3], "...");
         len = cap + 3;
     }
@@ -443,18 +443,31 @@ fn setFollowerMask(mask: *[3]bool, list: []const []const u8) void {
     }
 }
 
-fn logLine(comptime fmt: []const u8, args: anytype) void {
+fn formatLogLine(buf: *[512]u8, comptime fmt: []const u8, args: anytype) []const u8 {
     var ts: [11]u8 = undefined;
+    var w: std.Io.Writer = .fixed(buf);
+    w.print("{s} ", .{sys.formatUtcTime(&ts)}) catch {};
+    var len = w.end;
+    if (w.print(fmt, args)) |_| {
+        len = w.end;
+    } else |_| {
+        const cap: usize = @min(w.end, buf.len - 3);
+        @memcpy(buf[cap .. cap + 3], "...");
+        len = cap + 3;
+    }
+    return buf[0..len];
+}
+
+fn logLine(comptime fmt: []const u8, args: anytype) void {
     var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "{s} " ++ fmt, .{sys.formatUtcTime(&ts)} ++ args) catch return;
+    const line = formatLogLine(&buf, fmt, args);
     hud_logs.push(line);
     std.debug.print("{s}\n", .{line});
 }
 
 fn logCallout(comptime fmt: []const u8, args: anytype) void {
-    var ts: [11]u8 = undefined;
     var buf: [512]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "{s} " ++ fmt, .{sys.formatUtcTime(&ts)} ++ args) catch return;
+    const line = formatLogLine(&buf, fmt, args);
     hud_logs.push(line);
     std.debug.print("\n{s}\n\n", .{line});
 }
@@ -1035,6 +1048,7 @@ fn usage() noreturn {
         \\  --cluster-bin-dir PATH  Directory containing xt-node and ft-node
         \\  --log-file PATH         Rotate main stdout/stderr log file at 100 MiB (.1 backup)
         \\  --cleanup-tmp           Clean stale unlocked /tmp demo dirs & macOS SHM trampolines and exit
+        \\  --check-args            Validate CLI arguments and exit 0 without starting the demo
         \\
     , .{});
     std.process.exit(2);
@@ -1054,6 +1068,7 @@ pub fn main(init: std.process.Init) !void {
 
     var cfg: Config = .{};
     var cleanup_tmp = false;
+    var check_args = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -1066,7 +1081,12 @@ pub fn main(init: std.process.Init) !void {
         }.f;
 
         if (std.mem.eql(u8, a, "--addr")) {
-            cfg.xplane_addr = next(args, &i);
+            const addr_str = next(args, &i);
+            _ = sys.SockAddrV4.parse(addr_str) catch {
+                std.debug.print("invalid --addr '{s}': expected IPv4:PORT (or localhost:PORT)\n", .{addr_str});
+                return error.InvalidAddress;
+            };
+            cfg.xplane_addr = addr_str;
         } else if (std.mem.eql(u8, a, "--hz")) {
             const hz = try std.fmt.parseInt(i32, next(args, &i), 10);
             if (hz < 1 or hz > 120) {
@@ -1099,9 +1119,16 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--cluster-bin-dir")) {
             cfg.cluster_bin_dir = next(args, &i);
         } else if (std.mem.eql(u8, a, "--log-file")) {
-            cfg.log_file = next(args, &i);
+            const lf = next(args, &i);
+            if (lf.len == 0 or lf.len > 4090) {
+                std.debug.print("invalid --log-file: length must be 1..4090 bytes\n", .{});
+                return error.InvalidLogFile;
+            }
+            cfg.log_file = lf;
         } else if (std.mem.eql(u8, a, "--cleanup-tmp")) {
             cleanup_tmp = true;
+        } else if (std.mem.eql(u8, a, "--check-args")) {
+            check_args = true;
         } else if (std.mem.eql(u8, a, "--external-xt")) {
             const spec = next(args, &i);
             cfg.external_xt_spec = spec;
@@ -1113,6 +1140,8 @@ pub fn main(init: std.process.Init) !void {
             usage();
         }
     }
+
+    if (check_args) return;
 
     if (cleanup_tmp) {
         cleanupDemoTmpDirs(io);
@@ -3177,4 +3206,20 @@ test "rotateLogsIfNeeded flags missing when tracked log file is unlinked" {
     _ = std.c.unlink(path_z.ptr);
     const gone_res = rotateLogsIfNeeded(p_s);
     try std.testing.expect(gone_res.missing);
+}
+
+test "formatLogLine and formatErrorLine truncate long messages with ellipsis instead of dropping" {
+    var long_msg: [700]u8 = undefined;
+    @memset(&long_msg, 'x');
+    var buf: [512]u8 = undefined;
+    const out = formatLogLine(&buf, "LONG {s}", .{&long_msg});
+    try std.testing.expectEqual(@as(usize, 512), out.len);
+    try std.testing.expect(std.mem.endsWith(u8, out, "..."));
+    try std.testing.expect(std.mem.indexOf(u8, out, "LONG xxx") != null);
+
+    var err_buf: [512]u8 = undefined;
+    const err_out = formatErrorLine(&err_buf, "ERR {s}", .{&long_msg});
+    try std.testing.expectEqual(@as(usize, 512), err_out.len);
+    try std.testing.expect(std.mem.endsWith(u8, err_out, "...\n"));
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "ERR xxx") != null);
 }

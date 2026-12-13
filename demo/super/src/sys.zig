@@ -561,7 +561,37 @@ pub fn getFileSize(path: [:0]const u8) ?u64 {
     return @intCast(st.size);
 }
 
-fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
+fn fsyncFd(fd: fd_t) bool {
+    while (true) {
+        const rc = c.fsync(fd);
+        if (rc == 0) return true;
+        const e = c.errno(rc);
+        if (e == .INTR) continue;
+        if (e == .INVAL or e == .ROFS) return true;
+        return false;
+    }
+}
+
+fn fsyncParentDir(path: [:0]const u8) void {
+    var dir_buf: [4096]u8 = undefined;
+    const dir_path: [:0]const u8 = blk: {
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse break :blk ".";
+        if (slash == 0) break :blk "/";
+        if (slash >= dir_buf.len) return;
+        @memcpy(dir_buf[0..slash], path[0..slash]);
+        dir_buf[slash] = 0;
+        break :blk dir_buf[0..slash :0];
+    };
+    const dir_fd = posix.openat(posix.AT.FDCWD, dir_path, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+    }, 0) catch return;
+    defer closeFd(dir_fd);
+    _ = fsyncFd(dir_fd);
+}
+
+fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8, max_copy_bytes: u64) bool {
     const src_fd = posix.openat(posix.AT.FDCWD, src_path, .{
         .ACCMODE = .RDONLY,
         .CLOEXEC = true,
@@ -579,24 +609,16 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
     if (builtin.os.tag == .linux) {
         const FICLONE: u32 = 0x40049409;
         if (std.os.linux.ioctl(dst_fd, FICLONE, @as(usize, @intCast(src_fd))) == 0) {
-            return true;
+            return fsyncFd(dst_fd);
         }
     }
 
     var buf: [65536]u8 = undefined;
-    while (true) {
-        const n = c.read(src_fd, &buf, buf.len);
-        if (n == 0) {
-            while (true) {
-                const rc = c.fsync(dst_fd);
-                if (rc == 0) break;
-                const e = c.errno(rc);
-                if (e == .INTR) continue;
-                if (e == .INVAL or e == .ROFS) break;
-                return false;
-            }
-            return true;
-        }
+    var remaining: u64 = max_copy_bytes;
+    while (remaining > 0) {
+        const to_read: usize = @intCast(@min(remaining, buf.len));
+        const n = c.read(src_fd, &buf, to_read);
+        if (n == 0) break;
         if (n < 0) {
             if (c.errno(n) == .INTR) continue;
             return false;
@@ -612,7 +634,9 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
             if (w == 0) return false;
             off += @intCast(w);
         }
+        remaining -= @as(u64, @intCast(limit));
     }
+    return fsyncFd(dst_fd);
 }
 
 pub fn fdMatchesPath(fd: fd_t, path: [:0]const u8) bool {
@@ -667,7 +691,7 @@ pub fn rotateFileInPlace(
     _ = c.unlink(tmp_path.ptr);
     const cloned = if (builtin.os.tag == .macos) clonefile(path.ptr, tmp_path.ptr, 0) == 0 else false;
     if (!cloned) {
-        if (!copyFileFallback(path, tmp_path)) {
+        if (!copyFileFallback(path, tmp_path, size)) {
             _ = c.unlink(tmp_path.ptr);
             return .failed;
         }
@@ -676,6 +700,7 @@ pub fn rotateFileInPlace(
         _ = c.unlink(tmp_path.ptr);
         return .failed;
     }
+    fsyncParentDir(backup_path);
 
     const fd = posix.openat(posix.AT.FDCWD, path, .{
         .ACCMODE = .WRONLY,
@@ -979,6 +1004,34 @@ test "rotateFileInPlace clones backup, truncates in place, and keeps O_APPEND wr
     // Subsequent write through the original fd must start at 0 (no sparse hole).
     try std.testing.expectEqual(@as(isize, 3), c.write(fd, "xyz", 3));
     try std.testing.expectEqual(@as(?u64, 3), getFileSize(path));
+}
+
+test "copyFileFallback caps bytes copied to snapshot limit" {
+    const pid = c.getpid();
+    var s_buf: [96]u8 = @splat(0);
+    var d_buf: [96]u8 = @splat(0);
+    const s_s = try std.fmt.bufPrint(s_buf[0 .. s_buf.len - 1], "/tmp/mxt_copy_src_{d}.log", .{pid});
+    s_buf[s_s.len] = 0;
+    const src: [:0]const u8 = s_buf[0..s_s.len :0];
+    const d_s = try std.fmt.bufPrint(d_buf[0 .. d_buf.len - 1], "/tmp/mxt_copy_dst_{d}.log", .{pid});
+    d_buf[d_s.len] = 0;
+    const dst: [:0]const u8 = d_buf[0..d_s.len :0];
+    defer _ = c.unlink(src.ptr);
+    defer _ = c.unlink(dst.ptr);
+
+    const fd = try posix.openat(posix.AT.FDCWD, src, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    var data: [100]u8 = undefined;
+    @memset(&data, 'A');
+    try std.testing.expectEqual(@as(isize, 100), c.write(fd, &data, data.len));
+    closeFd(fd);
+
+    try std.testing.expect(copyFileFallback(src, dst, 40));
+    try std.testing.expectEqual(@as(?u64, 40), getFileSize(dst));
 }
 
 test "rotateFileInPlace skips missing file without clobbering existing backup" {
