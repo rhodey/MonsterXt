@@ -311,6 +311,20 @@ fn openErrorLog() ?sys.fd_t {
     };
 }
 
+fn ensureLogFileAppend(log_file: ?[]const u8) void {
+    const lf = log_file orelse return;
+    if (lf.len == 0 or lf.len > 4090) return;
+    var p_buf: [4096]u8 = @splat(0);
+    @memcpy(p_buf[0..lf.len], lf);
+    const path: [:0]const u8 = p_buf[0..lf.len :0];
+    if (sys.fdMatchesPath(posix.STDERR_FILENO, path)) {
+        sys.ensureAppendMode(posix.STDERR_FILENO);
+    }
+    if (sys.fdMatchesPath(posix.STDOUT_FILENO, path)) {
+        sys.ensureAppendMode(posix.STDOUT_FILENO);
+    }
+}
+
 fn rotateLogsIfNeeded(log_file: ?[]const u8) bool {
     if (error_log_fd) |efd| {
         if (!sys.fdMatchesPath(efd, "error.txt")) {
@@ -327,17 +341,38 @@ fn rotateLogsIfNeeded(log_file: ?[]const u8) bool {
         }
     }
     if (log_file) |lf| {
-        if (lf.len > 0 and lf.len <= 240) {
-            var p_buf: [256]u8 = @splat(0);
-            var b_buf: [260]u8 = @splat(0);
+        if (lf.len > 0 and lf.len <= 4090) {
+            var p_buf: [4096]u8 = @splat(0);
+            var b_buf: [4098]u8 = @splat(0);
             @memcpy(p_buf[0..lf.len], lf);
             const path: [:0]const u8 = p_buf[0..lf.len :0];
             @memcpy(b_buf[0..lf.len], lf);
             b_buf[lf.len] = '.';
             b_buf[lf.len + 1] = '1';
             const backup: [:0]const u8 = b_buf[0 .. lf.len + 2 :0];
-            if ((sys.getFileSize(path, null) orelse 0) >= LOG_ROTATE_BYTES) {
-                if (!sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, posix.STDERR_FILENO)) {
+            if (error_log_fd) |efd| {
+                if (sys.fdMatchesPath(efd, path)) return ok;
+            }
+            if (sys.fdMatchesPath(posix.STDOUT_FILENO, path)) {
+                sys.ensureAppendMode(posix.STDOUT_FILENO);
+            }
+            if (sys.fdMatchesPath(posix.STDERR_FILENO, path)) {
+                if ((sys.getFileSize(path, posix.STDERR_FILENO) orelse 0) >= LOG_ROTATE_BYTES) {
+                    if (!sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, posix.STDERR_FILENO)) {
+                        ok = false;
+                    }
+                }
+            } else if (sys.getFileSize(path, null)) |size| {
+                if (size >= LOG_ROTATE_BYTES) {
+                    if (!sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, null)) {
+                        ok = false;
+                    }
+                }
+            } else if (sys.isRegularFile(posix.STDERR_FILENO) and
+                (sys.getFileSize(path, posix.STDERR_FILENO) orelse 0) >= LOG_ROTATE_BYTES)
+            {
+                // If log_file was externally unlinked, keep the still-open stderr regular inode bounded.
+                if (!sys.truncateFdInPlace(posix.STDERR_FILENO)) {
                     ok = false;
                 }
             }
@@ -917,6 +952,7 @@ pub fn main(init: std.process.Init) !void {
         sys.closeFd(efd);
         error_log_fd = null;
     };
+    ensureLogFileAppend(cfg.log_file);
 
     // Remove stale SQLite/IPC temp dirs from earlier runs before spawning nodes,
     // and clean up our own temp dirs after stopping all children on exit.
@@ -1139,7 +1175,7 @@ pub fn main(init: std.process.Init) !void {
     var last_sim_state_ms: u64 = 0;
     var unpaused_since_ms: ?u64 = null;
     var last_loop_ms: u64 = sys.nowMs();
-    var next_rotate_check_ms: u64 = sys.nowMs() + 5000;
+    var next_rotate_check_ms: u64 = start_ms;
     var blackout_alerted = false;
     var blackout_since_ms: u64 = 0;
     var last_xt_recovery_ms: u64 = 0;
@@ -1173,6 +1209,7 @@ pub fn main(init: std.process.Init) !void {
             if (rotateLogsIfNeeded(cfg.log_file)) {
                 next_rotate_check_ms = t +| 5000;
             } else {
+                std.debug.print("[demo] warning: log rotation failed; retrying in 60s\n", .{});
                 next_rotate_check_ms = t +| 60_000;
             }
         }

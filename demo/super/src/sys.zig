@@ -457,7 +457,17 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
     var buf: [65536]u8 = undefined;
     while (true) {
         const n = c.read(src_fd, &buf, buf.len);
-        if (n == 0) return true;
+        if (n == 0) {
+            while (true) {
+                const rc = c.fsync(dst_fd);
+                if (rc == 0) break;
+                const e = c.errno(rc);
+                if (e == .INTR) continue;
+                if (e == .INVAL or e == .ROFS) break;
+                return false;
+            }
+            return true;
+        }
         if (n < 0) {
             if (c.errno(n) == .INTR) continue;
             return false;
@@ -494,6 +504,38 @@ pub fn fdMatchesPath(fd: fd_t, path: [:0]const u8) bool {
     return st_fd.dev == st_path.dev and st_fd.ino == st_path.ino;
 }
 
+pub fn ensureAppendMode(fd: fd_t) void {
+    const flags = c.fcntl(fd, posix.F.GETFL);
+    if (flags < 0) return;
+    const append_bit: c_int = @bitCast(posix.O{ .APPEND = true });
+    if ((flags & append_bit) == 0) {
+        _ = c.fcntl(fd, posix.F.SETFL, flags | append_bit);
+    }
+}
+
+pub fn isRegularFile(fd: fd_t) bool {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx: linux.Statx = undefined;
+        if (c.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx) != 0) return false;
+        return (stx.mode & linux.S.IFMT) == linux.S.IFREG;
+    }
+    var st: c.Stat = undefined;
+    if (c.fstat(fd, &st) != 0) return false;
+    return (st.mode & posix.S.IFMT) == posix.S.IFREG;
+}
+
+pub fn truncateFdInPlace(fd: fd_t) bool {
+    ensureAppendMode(fd);
+    while (true) {
+        const rc = c.ftruncate(fd, 0);
+        if (rc == 0) break;
+        if (c.errno(rc) != .INTR) return false;
+    }
+    _ = c.lseek(fd, 0, 0);
+    return true;
+}
+
 /// Rotate `path` to `backup_path` in place when size >= `max_bytes`, keeping inherited O_APPEND fds valid.
 /// Returns true if rotation occurred.
 pub fn rotateFileInPlace(
@@ -527,12 +569,7 @@ pub fn rotateFileInPlace(
     }
 
     if (use_fd) |fd| {
-        while (true) {
-            const rc = c.ftruncate(fd, 0);
-            if (rc == 0) break;
-            if (c.errno(rc) != .INTR) return false;
-        }
-        _ = c.lseek(fd, 0, 0);
+        if (!truncateFdInPlace(fd)) return false;
     } else {
         const fd = posix.openat(posix.AT.FDCWD, path, .{
             .ACCMODE = .WRONLY,
@@ -931,4 +968,43 @@ test "decodeWaitStatus formats exit/signal and fdMatchesPath detects unlinked re
     defer closeFd(fd2);
     try std.testing.expect(!fdMatchesPath(fd1, path));
     try std.testing.expect(fdMatchesPath(fd2, path));
+}
+
+test "rotateFileInPlace enforces O_APPEND so subsequent writes avoid sparse holes" {
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    var b_buf: [96]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_rot_noappend_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+    const b_s = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "/tmp/mxt_rot_noappend_{d}.log.1", .{pid});
+    b_buf[b_s.len] = 0;
+    const backup: [:0]const u8 = b_buf[0..b_s.len :0];
+    _ = c.unlink(path.ptr);
+    _ = c.unlink(backup.ptr);
+    defer _ = c.unlink(path.ptr);
+    defer _ = c.unlink(backup.ptr);
+
+    // Open WITHOUT O_APPEND (simulates shell `> log.txt`) and open a second dup without O_APPEND.
+    const fd_err = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer closeFd(fd_err);
+    const fd_out = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer closeFd(fd_out);
+    try std.testing.expect(isRegularFile(fd_err));
+
+    const payload = "0123456789abcdef";
+    try std.testing.expectEqual(@as(isize, payload.len), c.write(fd_out, payload.ptr, payload.len));
+
+    ensureAppendMode(fd_out);
+    try std.testing.expect(rotateFileInPlace(path, backup, payload.len, fd_err));
+    try std.testing.expectEqual(@as(isize, 3), c.write(fd_out, "xyz", 3));
+    try std.testing.expectEqual(@as(?u64, 3), getFileSize(path, null));
 }
