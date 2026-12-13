@@ -154,6 +154,7 @@ const Config = struct {
     wasm_path: ?[]const u8 = null,
     cluster_bin_dir: ?[]const u8 = null,
     external_xt_spec: ?[]const u8 = null,
+    log_file: ?[]const u8 = null,
     xt_addrs: [3]sys.SockAddrV4 = .{
         .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
         .{ .ip = .{ 127, 0, 0, 1 }, .port = 49102 },
@@ -206,13 +207,18 @@ const BayNav = struct {
 };
 
 fn wrap180(deg: f32) f32 {
-    var d = deg;
-    while (d > 180.0) d -= 360.0;
-    while (d < -180.0) d += 360.0;
-    return d;
+    if (!std.math.isFinite(deg)) return 0.0;
+    return @mod(deg + 180.0, 360.0) - 180.0;
 }
 
 fn sfBayNav(sim: SimState) ?BayNav {
+    if (!std.math.isFinite(sim.lat_deg) or
+        !std.math.isFinite(sim.lon_deg) or
+        !std.math.isFinite(sim.heading_deg) or
+        !std.math.isFinite(sim.roll_deg))
+    {
+        return null;
+    }
     if (@abs(sim.lat_deg) < 0.01 and @abs(sim.lon_deg) < 0.01) return null;
     const north_nm = (sim.lat_deg - SF_HOME_LAT_DEG) * 60.0;
     const east_nm = (sim.lon_deg - SF_HOME_LON_DEG) * 60.0 * SF_HOME_COS_LAT;
@@ -284,6 +290,8 @@ fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
     }
 }
 
+const LOG_ROTATE_BYTES: u64 = 100 * 1024 * 1024;
+
 var hud_logs: hud_mod.LogRing = .{};
 var error_log_fd: ?sys.fd_t = null;
 
@@ -292,11 +300,28 @@ fn openErrorLog() ?sys.fd_t {
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .TRUNC = true,
+        .APPEND = true,
         .CLOEXEC = true,
     }, 0o644) catch |err| {
         std.debug.print("[demo] warning: could not open error.txt: {any}\n", .{err});
         return null;
     };
+}
+
+fn rotateLogsIfNeeded(log_file: ?[]const u8) void {
+    _ = sys.rotateFileInPlace("error.txt", "error.txt.1", LOG_ROTATE_BYTES, error_log_fd);
+    if (log_file) |lf| {
+        if (lf.len == 0 or lf.len > 240) return;
+        var p_buf: [256]u8 = @splat(0);
+        var b_buf: [260]u8 = @splat(0);
+        @memcpy(p_buf[0..lf.len], lf);
+        const path: [:0]const u8 = p_buf[0..lf.len :0];
+        @memcpy(b_buf[0..lf.len], lf);
+        b_buf[lf.len] = '.';
+        b_buf[lf.len + 1] = '1';
+        const backup: [:0]const u8 = b_buf[0 .. lf.len + 2 :0];
+        _ = sys.rotateFileInPlace(path, backup, LOG_ROTATE_BYTES, posix.STDERR_FILENO);
+    }
 }
 
 fn logError(comptime fmt: []const u8, args: anytype) void {
@@ -509,13 +534,34 @@ fn sendFtRecordBlackBox(
 }
 
 fn sendFtRecordFault(fd: sys.fd_t, dest: sys.SockAddrV4, cluster: []const u8, node: []const u8, kind: []const u8, detail: []const u8) void {
-    sendJson(
-        fd,
-        dest,
-        "{{\"type\":\"record_fault\",\"cluster\":\"{s}\",\"node\":\"{s}\",\"kind\":\"{s}\",\"detail\":\"{s}\"}}",
-        .{ cluster, node, kind, detail },
-    );
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.writeAll("{\"type\":\"record_fault\",\"cluster\":") catch return;
+    hud_mod.writeJsonEscaped(&w, cluster) catch return;
+    w.writeAll(",\"node\":") catch return;
+    hud_mod.writeJsonEscaped(&w, node) catch return;
+    w.writeAll(",\"kind\":") catch return;
+    hud_mod.writeJsonEscaped(&w, kind) catch return;
+    w.writeAll(",\"detail\":") catch return;
+    hud_mod.writeJsonEscaped(&w, detail) catch return;
+    w.writeByte('}') catch return;
+    sys.udpSendTo(fd, w.buffered(), dest);
 }
+
+const SuperSlot = struct {
+    kind: []const u8,
+    id: []const u8,
+    idx: usize,
+    child_bin: []const u8,
+    extra_flag: []const u8,
+    extra_val: []const u8,
+    local_port: u16,
+    bridge_bind_port: u16,
+    out_target_port: u16,
+    tcp_base_port: u16,
+    spawned_idx: usize = 0,
+    next_spawn_ms: u64 = 0,
+};
 
 fn spawnSuperNode(
     alloc: std.mem.Allocator,
@@ -652,7 +698,7 @@ fn stopAll(pids: []sys.pid_t) void {
     for (pids) |pid| {
         if (pid > 0) sys.killPid(pid, .TERM);
     }
-    const deadline = sys.nowMs() + 2500;
+    const deadline = sys.nowMs() + 3500;
     while (sys.nowMs() < deadline) {
         var alive: usize = 0;
         for (pids) |*pid| {
@@ -669,7 +715,7 @@ fn stopAll(pids: []sys.pid_t) void {
     for (pids) |*pid| {
         if (pid.* > 0) {
             sys.killPid(pid.*, .KILL);
-            _ = sys.reapNonBlock(pid.*);
+            _ = sys.reapBlockingBounded(pid.*, 500);
             pid.* = 0;
         }
     }
@@ -692,6 +738,7 @@ fn usage() noreturn {
         \\  --no-xplane             Headless synthetic IMU smoke-test mode (no flight-bridge)
         \\  --wasm PATH             Path to step.wasm
         \\  --cluster-bin-dir PATH  Directory containing xt-node and ft-node
+        \\  --log-file PATH         Rotate main stdout/stderr log file at 100 MiB (.1 backup)
         \\
     , .{});
     std.process.exit(2);
@@ -749,6 +796,8 @@ pub fn main(init: std.process.Init) !void {
             cfg.wasm_path = next(args, &i);
         } else if (std.mem.eql(u8, a, "--cluster-bin-dir")) {
             cfg.cluster_bin_dir = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--log-file")) {
+            cfg.log_file = next(args, &i);
         } else if (std.mem.eql(u8, a, "--external-xt")) {
             const spec = next(args, &i);
             cfg.external_xt_spec = spec;
@@ -805,6 +854,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // 2. Spawn 3 local Xt super-nodes (unless talking to remote Raspberry Pis).
+    var super_slots: [6]SuperSlot = undefined;
+    var super_slot_count: usize = 0;
     const xt_push_port: u16 = if (cfg.no_xplane) DIRECTOR_UDP_PORT else BRIDGE_XT_PORT;
     if (cfg.external_xt_spec == null) {
         logLine(
@@ -812,23 +863,42 @@ pub fn main(init: std.process.Init) !void {
             .{if (cfg.laptop_timeouts) "laptop" else "strict"},
         );
         for (NODE_IDS, 0..) |id, idx| {
-            const pid = try spawnSuperNode(
+            var slot = SuperSlot{
+                .kind = "xt",
+                .id = id,
+                .idx = idx,
+                .child_bin = xt_bin,
+                .extra_flag = "--wasm",
+                .extra_val = wasm_path,
+                .local_port = @intCast(34101 + idx),
+                .bridge_bind_port = @intCast(49101 + idx),
+                .out_target_port = xt_push_port,
+                .tcp_base_port = 32401,
+            };
+            const pid: sys.pid_t = spawnSuperNode(
                 alloc,
                 io,
                 super_bin,
-                "xt",
-                id,
-                idx,
-                xt_bin,
-                "--wasm",
-                wasm_path,
-                @intCast(34101 + idx),
-                @intCast(49101 + idx),
-                xt_push_port,
-                32401,
+                slot.kind,
+                slot.id,
+                slot.idx,
+                slot.child_bin,
+                slot.extra_flag,
+                slot.extra_val,
+                slot.local_port,
+                slot.bridge_bind_port,
+                slot.out_target_port,
+                slot.tcp_base_port,
                 cfg.laptop_timeouts,
-            );
+            ) catch |err| blk: {
+                logError("SUPER_EXIT xt-{s} initial spawn failed: {any}", .{ id, err });
+                slot.next_spawn_ms = sys.nowMs() + 1000;
+                break :blk 0;
+            };
+            slot.spawned_idx = spawned.items.len;
             try spawned.append(alloc, pid);
+            super_slots[super_slot_count] = slot;
+            super_slot_count += 1;
         }
     } else {
         logLine("[demo] Using external Xt super-nodes ({s})", .{cfg.external_xt_spec.?});
@@ -836,29 +906,46 @@ pub fn main(init: std.process.Init) !void {
 
     // 3. Spawn 3 local Ft Ground Control super-nodes (5-proc SQLite cluster).
     {
-        var gcs_root_buf: [64]u8 = undefined;
-        const gcs_root = try std.fmt.bufPrint(&gcs_root_buf, "/tmp/mxt-gcs-{d}", .{sys.nowMs() % 1_000_000});
+        const gcs_root = try std.fmt.allocPrint(arena, "/tmp/mxt-gcs-{d}", .{sys.nowMs() % 1_000_000});
         logLine("[demo] Spawning 3 local Ft super-nodes (5-proc ft-node, SQLite at {s})...", .{gcs_root});
         for (NODE_IDS, 0..) |id, idx| {
-            var dir_buf: [96]u8 = undefined;
-            const data_dir = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ gcs_root, id });
-            const pid = try spawnSuperNode(
+            const data_dir = try std.fmt.allocPrint(arena, "{s}/{s}", .{ gcs_root, id });
+            var slot = SuperSlot{
+                .kind = "ft",
+                .id = id,
+                .idx = idx,
+                .child_bin = ft_bin,
+                .extra_flag = "--data-dir",
+                .extra_val = data_dir,
+                .local_port = @intCast(34201 + idx),
+                .bridge_bind_port = @intCast(49201 + idx),
+                .out_target_port = BRIDGE_FT_PORT,
+                .tcp_base_port = 33401,
+            };
+            const pid: sys.pid_t = spawnSuperNode(
                 alloc,
                 io,
                 super_bin,
-                "ft",
-                id,
-                idx,
-                ft_bin,
-                "--data-dir",
-                data_dir,
-                @intCast(34201 + idx),
-                @intCast(49201 + idx),
-                BRIDGE_FT_PORT,
-                33401,
+                slot.kind,
+                slot.id,
+                slot.idx,
+                slot.child_bin,
+                slot.extra_flag,
+                slot.extra_val,
+                slot.local_port,
+                slot.bridge_bind_port,
+                slot.out_target_port,
+                slot.tcp_base_port,
                 cfg.laptop_timeouts,
-            );
+            ) catch |err| blk: {
+                logError("SUPER_EXIT ft-{s} initial spawn failed: {any}", .{ id, err });
+                slot.next_spawn_ms = sys.nowMs() + 1000;
+                break :blk 0;
+            };
+            slot.spawned_idx = spawned.items.len;
             try spawned.append(alloc, pid);
+            super_slots[super_slot_count] = slot;
+            super_slot_count += 1;
         }
     }
 
@@ -922,6 +1009,7 @@ pub fn main(init: std.process.Init) !void {
     var ft_seq: i64 = 0;
     var last_ft_mission_seq: u64 = 0;
     var ft_maneuver_inflight_ms: ?u64 = null;
+    var last_ft_activity_ms: u64 = start_ms;
 
     var rf_up = true;
     var rf_restore_ms: ?u64 = null;
@@ -950,9 +1038,12 @@ pub fn main(init: std.process.Init) !void {
     var bridge_ready_sent = false;
     var last_ready_send_ms: u64 = 0;
     var next_bridge_spawn_ms: u64 = 0;
+    var last_sim_state_ms: u64 = 0;
     var last_loop_ms: u64 = sys.nowMs();
+    var last_rotate_check_ms: u64 = sys.nowMs();
     var blackout_alerted = false;
     var blackout_since_ms: u64 = 0;
+    var last_xt_recovery_ms: u64 = 0;
     var last_low_alt_alert_ms: u64 = 0;
 
     var udp_buf: [8192]u8 = undefined;
@@ -971,7 +1062,12 @@ pub fn main(init: std.process.Init) !void {
             nfds = 3;
         }
         _ = posix.poll(pollfds[0..nfds], 10) catch 0;
+        if (sys.stop_requested.load(.acquire)) break;
         const t = sys.nowMs();
+        if ((t -| last_rotate_check_ms) >= 5000) {
+            last_rotate_check_ms = t;
+            rotateLogsIfNeeded(cfg.log_file);
+        }
         const loop_gap_ms = t -| last_loop_ms;
         last_loop_ms = t;
         if (ever_unpaused and loop_gap_ms >= 300) {
@@ -983,8 +1079,7 @@ pub fn main(init: std.process.Init) !void {
         }
         hud.tick();
 
-        // 0. Supervise flight-bridge: if it ever exits unexpectedly, respawn immediately in --resume mode
-        //    so X-Plane never loses control or gets stuck with override_joystick=1.
+        // 0a. Supervise flight-bridge: kill hung bridges (>10s silent after unpause) & respawn with --resume.
         if (bridge_slot) |bslot| {
             const bpid = spawned.items[bslot];
             if (bpid > 0 and sys.reapNonBlock(bpid)) {
@@ -992,11 +1087,21 @@ pub fn main(init: std.process.Init) !void {
                 next_bridge_spawn_ms = t +| 250;
                 logError("BRIDGE_EXIT flight-bridge exited unexpectedly (pid={d}, alt={d:.0}ft)", .{ bpid, sim.alt_ft });
                 logCallout("[demo] flight-bridge exited unexpectedly (pid={d}) — respawning", .{bpid});
+            } else if (bpid > 0 and !cfg.no_xplane and ever_unpaused and last_sim_state_ms > 0 and (t -| last_sim_state_ms) >= 10_000) {
+                logError("BRIDGE_EXIT flight-bridge hung (>10s no sim_state, pid={d}) — killing & respawning", .{bpid});
+                logCallout("[demo] flight-bridge hung (pid={d}) — killing & respawning", .{bpid});
+                sys.killPid(bpid, .KILL);
+                if (sys.reapBlockingBounded(bpid, 200)) {
+                    spawned.items[bslot] = 0;
+                    next_bridge_spawn_ms = t +| 250;
+                }
+                last_sim_state_ms = t;
             }
             if (spawned.items[bslot] == 0 and t >= next_bridge_spawn_ms) {
-                const resume_live = ever_unpaused or bridge_ready_sent;
+                const resume_live = ever_unpaused;
                 if (spawnFlightBridge(alloc, io, bridge_bin, cfg, resume_live)) |new_pid| {
                     spawned.items[bslot] = new_pid;
+                    last_sim_state_ms = t;
                     logLine("[demo] flight-bridge respawned (pid={d}, resume={s})", .{
                         new_pid,
                         if (resume_live) "true" else "false",
@@ -1004,6 +1109,45 @@ pub fn main(init: std.process.Init) !void {
                 } else |err| {
                     next_bridge_spawn_ms = t +| 1000;
                     logLine("[demo] flight-bridge respawn failed: {any}", .{err});
+                }
+            }
+        }
+
+        // 0b. Supervise & respawn all local super-node processes (Xt & Ft).
+        for (super_slots[0..super_slot_count]) |*slot| {
+            const spid = spawned.items[slot.spawned_idx];
+            if (spid > 0 and sys.reapNonBlock(spid)) {
+                spawned.items[slot.spawned_idx] = 0;
+                slot.next_spawn_ms = t +| 250;
+                logError("SUPER_EXIT {s}-{s} exited unexpectedly (pid={d}, alt={d:.0}ft) — respawning", .{
+                    slot.kind, slot.id, spid, sim.alt_ft,
+                });
+                logCallout("[demo] {s}-{s} super-node exited unexpectedly (pid={d}) — respawning", .{
+                    slot.kind, slot.id, spid,
+                });
+            }
+            if (spawned.items[slot.spawned_idx] == 0 and t >= slot.next_spawn_ms) {
+                if (spawnSuperNode(
+                    alloc,
+                    io,
+                    super_bin,
+                    slot.kind,
+                    slot.id,
+                    slot.idx,
+                    slot.child_bin,
+                    slot.extra_flag,
+                    slot.extra_val,
+                    slot.local_port,
+                    slot.bridge_bind_port,
+                    slot.out_target_port,
+                    slot.tcp_base_port,
+                    cfg.laptop_timeouts,
+                )) |new_pid| {
+                    spawned.items[slot.spawned_idx] = new_pid;
+                    logLine("[demo] {s}-{s} super-node respawned (pid={d})", .{ slot.kind, slot.id, new_pid });
+                } else |err| {
+                    slot.next_spawn_ms = t +| 1000;
+                    logError("SUPER_EXIT {s}-{s} respawn failed: {any}", .{ slot.kind, slot.id, err });
                 }
             }
         }
@@ -1073,6 +1217,7 @@ pub fn main(init: std.process.Init) !void {
             defer parsed.deinit();
             const m = parsed.value;
             const from = m.from orelse "?";
+            last_ft_activity_ms = t;
 
             if (std.mem.eql(u8, m.type, "ft_change")) {
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
@@ -1148,6 +1293,8 @@ pub fn main(init: std.process.Init) !void {
                     std.mem.indexOf(u8, detail_s, "startup timeout") != null)
                 {
                     logError("FT_SLOW ft-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_watchdog_kill")) {
+                    logError("CHILD_WATCHDOG_KILL ft-{s}: {s}", .{ from, detail_s });
                 }
             }
         }
@@ -1168,8 +1315,11 @@ pub fn main(init: std.process.Init) !void {
                 // actuator_voted fields (from flight-bridge 2-of-3 voter)
                 voters: u8 = 0,
                 applied: bool = false,
-                // bridge_stall field (from flight-bridge loop stall monitor)
+                // bridge_stall / rref_stale / crash_reset fields (from flight-bridge)
                 stall_ms: u64 = 0,
+                stale_ms: u64 = 0,
+                has_crashed: bool = false,
+                onground: bool = false,
                 // Xt message fields
                 from: ?[]const u8 = null,
                 state: ?[]const u8 = null,
@@ -1193,6 +1343,7 @@ pub fn main(init: std.process.Init) !void {
             const m = parsed.value;
 
             if (std.mem.eql(u8, m.type, "sim_state")) {
+                last_sim_state_ms = t;
                 sim = .{
                     .paused = m.paused,
                     .alt_ft = m.alt_ft,
@@ -1203,7 +1354,24 @@ pub fn main(init: std.process.Init) !void {
                     .lat_deg = m.lat_deg,
                     .lon_deg = m.lon_deg,
                 };
-                if (sim.paused) show_idle_since_ms = null;
+                if (sim.paused) {
+                    show_idle_since_ms = null;
+                    last_control_ms = null;
+                    stale_logged = false;
+                    blackout_alerted = false;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, m.type, "rref_stale")) {
+                logError("XPLANE_RREF_STALE telemetry silent for {d}ms — resubscribed RREF", .{m.stale_ms});
+                continue;
+            }
+            if (std.mem.eql(u8, m.type, "crash_reset")) {
+                logError(
+                    "AIRCRAFT_CRASH_RESET alt={d:.1}ft ias={d:.1}kt has_crashed={s} onground={s} — teleported to SF Bay",
+                    .{ m.alt_ft, m.ias_kt, if (m.has_crashed) "true" else "false", if (m.onground) "true" else "false" },
+                );
+                logCallout("[BRIDGE] >>> AIRCRAFT_CRASH_RESET — repositioned to SF Bay (9,000 ft / 350 kt) <<<", .{});
                 continue;
             }
             if (std.mem.eql(u8, m.type, "bridge_stall")) {
@@ -1276,6 +1444,11 @@ pub fn main(init: std.process.Init) !void {
                         last_control_seq = m.seq;
                     }
                     if (m.sample_count > 0) {
+                        if (xt_leader.isEmpty() and
+                            (std.mem.eql(u8, from, "1") or std.mem.eql(u8, from, "2") or std.mem.eql(u8, from, "3")))
+                        {
+                            xt_leader.set(from);
+                        }
                         last_control_from.set(from);
                         last_control_lat_us = m.latency_us;
                         last_control_samples = m.sample_count;
@@ -1361,6 +1534,8 @@ pub fn main(init: std.process.Init) !void {
                     std.mem.indexOf(u8, detail_s, "startup timeout") != null)
                 {
                     logError("XT_SLOW xt-{s} kind={s}: {s}", .{ from, kind_s, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "child_watchdog_kill")) {
+                    logError("CHILD_WATCHDOG_KILL xt-{s}: {s}", .{ from, detail_s });
                 }
                 if (rf_up and !ft_leader.isEmpty()) {
                     sendFtRecordFault(ft_udp, cfg.ft_addrs[nodeIndex(ft_leader.slice())], "xt", from, kind_s, detail_s);
@@ -1415,6 +1590,22 @@ pub fn main(init: std.process.Init) !void {
                         sim.pitch_deg,
                         sim.roll_deg,
                     });
+                }
+                if (blackout_alerted and (t -| blackout_since_ms) >= 15_000 and (t -| last_xt_recovery_ms) >= 20_000) {
+                    last_xt_recovery_ms = t;
+                    const total_ms = t -| blackout_since_ms;
+                    logError("XT_RECOVERY_RESTART prolonged blackout ({d}ms, alt={d:.0}ft) — staggered Xt restart", .{
+                        total_ms,
+                        sim.alt_ft,
+                    });
+                    logCallout("[demo] >>> XT_RECOVERY_RESTART ({d}ms blackout) — staggered Xt restart <<<", .{total_ms});
+                    for (cfg.xt_addrs, 0..) |addr, x_idx| {
+                        const delay_ms: u64 = 500 + x_idx * 700;
+                        sendJson(dir_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
+                        xt_node_notes[x_idx].set("recovery", t, 4500);
+                    }
+                    hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
+                    hud_dirty = true;
                 }
             }
             if (ever_unpaused and controls_applied > 0 and sim.ias_kt > 50.0 and sim.alt_ft > 0.0 and sim.alt_ft < 2500.0 and (last_low_alt_alert_ms == 0 or (t -| last_low_alt_alert_ms) >= 30_000)) {
@@ -1539,7 +1730,7 @@ pub fn main(init: std.process.Init) !void {
 
         // 8. 24-Fault Chaos Director: fires only when both clusters are healthy & prior fault settled.
         const xt_healthy = control_fresh and !xt_leader.isEmpty() and corrupt_imu_node == null and corrupt_imu_crc_node == null and rf_drop_node.isEmpty() and last_control_samples == 3 and t >= chaos_busy_until_ms;
-        const ft_healthy = !ft_leader.isEmpty() and ft_follower_count == 2;
+        const ft_healthy = !ft_leader.isEmpty() and ft_follower_count == 2 and (t -| last_ft_activity_ms) < 15_000;
         if (cfg.chaos and xt_healthy and ft_healthy and rf_up) {
             const scheduled = next_chaos_ms orelse blk: {
                 next_chaos_ms = t + 10_000;
@@ -1766,6 +1957,9 @@ pub fn main(init: std.process.Init) !void {
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
                         sendJson(ft_udp, cfg.ft_addrs[nodeIndex(ft_l)], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
+                        ft_leader.clear();
+                        ft_follower_count = 0;
+                        ft_follower_mask = .{ false, false, false };
                         chaos_busy_until_ms = t + 6500;
                     },
                     .ft_sqlite_gone => {

@@ -21,15 +21,15 @@ pub fn installStopSignals() void {
     };
     posix.sigaction(.INT, &act, null);
     posix.sigaction(.TERM, &act, null);
-    posix.sigaction(.HUP, &act, null);
 
-    // Ignore SIGPIPE so dead peer sockets return EPIPE instead of killing us.
+    // Ignore SIGPIPE (dead sockets return EPIPE) and SIGHUP (detached runs survive TTY close).
     const ign = posix.Sigaction{
         .handler = .{ .handler = posix.SIG.IGN },
         .mask = posix.sigemptyset(),
         .flags = 0,
     };
     posix.sigaction(.PIPE, &ign, null);
+    posix.sigaction(.HUP, &ign, null);
 }
 
 var last_monotonic_ms = std.atomic.Value(u64).init(0);
@@ -144,6 +144,12 @@ pub fn setNonBlock(fd: fd_t) !void {
     if (c.fcntl(fd, posix.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
 }
 
+pub fn setCloExec(fd: fd_t) !void {
+    const flags = c.fcntl(fd, posix.F.GETFD);
+    if (flags < 0) return error.FcntlFailed;
+    if (c.fcntl(fd, posix.F.SETFD, flags | @as(c_int, posix.FD_CLOEXEC)) < 0) return error.FcntlFailed;
+}
+
 pub fn setReuseAddr(fd: fd_t) void {
     const one: c_int = 1;
     posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
@@ -152,6 +158,11 @@ pub fn setReuseAddr(fd: fd_t) void {
 pub fn setTcpNoDelay(fd: fd_t) void {
     const one: c_int = 1;
     posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+}
+
+pub fn setTcpKeepAlive(fd: fd_t) void {
+    const one: c_int = 1;
+    posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&one)) catch {};
 }
 
 pub fn closeFd(fd: fd_t) void {
@@ -163,6 +174,7 @@ pub fn udpBind(addr: SockAddrV4) !fd_t {
     if (fd < 0) return error.SocketFailed;
     errdefer closeFd(fd);
 
+    try setCloExec(fd);
     setReuseAddr(fd);
     try setNonBlock(fd);
 
@@ -190,6 +202,7 @@ pub fn tcpListen(addr: SockAddrV4) !fd_t {
     if (fd < 0) return error.SocketFailed;
     errdefer closeFd(fd);
 
+    try setCloExec(fd);
     setReuseAddr(fd);
     try setNonBlock(fd);
 
@@ -207,11 +220,16 @@ pub fn tcpListen(addr: SockAddrV4) !fd_t {
 pub fn tcpAccept(listen_fd: fd_t) ?fd_t {
     const fd = c.accept(listen_fd, null, null);
     if (fd < 0) return null;
+    setCloExec(fd) catch {
+        closeFd(fd);
+        return null;
+    };
     setNonBlock(fd) catch {
         closeFd(fd);
         return null;
     };
     setTcpNoDelay(fd);
+    setTcpKeepAlive(fd);
     return fd;
 }
 
@@ -224,11 +242,16 @@ pub const ConnectResult = struct {
 pub fn tcpConnectNonBlock(dest: SockAddrV4) ?ConnectResult {
     const fd = c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
     if (fd < 0) return null;
+    setCloExec(fd) catch {
+        closeFd(fd);
+        return null;
+    };
     setNonBlock(fd) catch {
         closeFd(fd);
         return null;
     };
     setTcpNoDelay(fd);
+    setTcpKeepAlive(fd);
 
     var sa = dest.toPosix();
     const rc = c.connect(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
@@ -290,8 +313,106 @@ pub fn killPid(pid: pid_t, sig: posix.SIG) void {
 pub fn reapNonBlock(pid: pid_t) bool {
     if (pid <= 0) return true;
     var status: c_int = 0;
-    const rc = c.waitpid(pid, &status, posix.W.NOHANG);
-    return rc == pid or rc < 0;
+    while (true) {
+        const rc = c.waitpid(pid, &status, posix.W.NOHANG);
+        if (rc == pid) return true;
+        if (rc == 0) return false;
+        const err = c.errno(rc);
+        if (err == .INTR) continue;
+        return err == .CHILD;
+    }
+}
+
+/// Poll non-blocking waitpid until the child is reaped or `max_ms` elapses.
+pub fn reapBlockingBounded(pid: pid_t, max_ms: u32) bool {
+    if (pid <= 0) return true;
+    const deadline = nowMs() + @as(u64, max_ms);
+    while (true) {
+        if (reapNonBlock(pid)) return true;
+        if (nowMs() >= deadline) return false;
+        sleepMs(5);
+    }
+}
+
+extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+
+pub fn getFileSize(path: [:0]const u8, fd_opt: ?fd_t) ?u64 {
+    var st: c.Stat = undefined;
+    const rc = if (fd_opt) |fd| c.fstat(fd, &st) else c.stat(path.ptr, &st);
+    if (rc != 0 or st.size < 0) return null;
+    return @intCast(st.size);
+}
+
+fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8) bool {
+    const src_fd = posix.openat(posix.AT.FDCWD, src_path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+    }, 0) catch return false;
+    defer closeFd(src_fd);
+
+    const dst_fd = posix.openat(posix.AT.FDCWD, dst_path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644) catch return false;
+    defer closeFd(dst_fd);
+
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = c.read(src_fd, &buf, buf.len);
+        if (n == 0) return true;
+        if (n < 0) {
+            if (c.errno(n) == .INTR) continue;
+            return false;
+        }
+        var off: usize = 0;
+        const limit: usize = @intCast(n);
+        while (off < limit) {
+            const w = c.write(dst_fd, buf[off..limit].ptr, limit - off);
+            if (w < 0) {
+                if (c.errno(w) == .INTR) continue;
+                return false;
+            }
+            if (w == 0) return false;
+            off += @intCast(w);
+        }
+    }
+}
+
+/// Rotate `path` to `backup_path` in place when size >= `max_bytes`, keeping inherited O_APPEND fds valid.
+/// Returns true if rotation occurred.
+pub fn rotateFileInPlace(
+    path: [:0]const u8,
+    backup_path: [:0]const u8,
+    max_bytes: u64,
+    truncate_fd: ?fd_t,
+) bool {
+    const size = getFileSize(path, truncate_fd) orelse return false;
+    if (size < max_bytes) return false;
+
+    _ = c.unlink(backup_path.ptr);
+    const cloned = if (builtin.os.tag == .macos) clonefile(path.ptr, backup_path.ptr, 0) == 0 else false;
+    if (!cloned) {
+        if (!copyFileFallback(path, backup_path)) return false;
+    }
+
+    if (truncate_fd) |fd| {
+        while (true) {
+            const rc = c.ftruncate(fd, 0);
+            if (rc == 0) break;
+            if (c.errno(rc) != .INTR) return false;
+        }
+        _ = c.lseek(fd, 0, 0);
+    } else {
+        const fd = posix.openat(posix.AT.FDCWD, path, .{
+            .ACCMODE = .WRONLY,
+            .TRUNC = true,
+            .CLOEXEC = true,
+        }, 0) catch return false;
+        closeFd(fd);
+    }
+    return true;
 }
 
 /// Open a POSIX UART serial device (e.g. /dev/ttySC0) in raw 8N1 non-blocking mode.
@@ -301,6 +422,7 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
         .ACCMODE = .RDWR,
         .NOCTTY = true,
         .NONBLOCK = true,
+        .CLOEXEC = true,
     }, 0);
     errdefer closeFd(fd);
 
@@ -438,4 +560,73 @@ test "cleanupShmPrefix unlinks matching macOS shm_state without touching other p
     // Unrelated prefix must remain untouched.
     const kept = try tmp.openFile(io, other_file, .{});
     kept.close(io);
+}
+
+test "udpBind, tcpListen, tcpAccept, tcpConnectNonBlock set FD_CLOEXEC" {
+    const udp_fd = try udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer closeFd(udp_fd);
+    try std.testing.expect((c.fcntl(udp_fd, posix.F.GETFD) & @as(c_int, posix.FD_CLOEXEC)) != 0);
+
+    const listen_fd = try tcpListen(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer closeFd(listen_fd);
+    try std.testing.expect((c.fcntl(listen_fd, posix.F.GETFD) & @as(c_int, posix.FD_CLOEXEC)) != 0);
+
+    var sa: posix.sockaddr.in = undefined;
+    var len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(listen_fd, @ptrCast(&sa), &len));
+    const port = std.mem.bigToNative(u16, sa.port);
+
+    const conn = tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+    defer closeFd(conn.fd);
+    try std.testing.expect((c.fcntl(conn.fd, posix.F.GETFD) & @as(c_int, posix.FD_CLOEXEC)) != 0);
+
+    var accepted_fd: ?fd_t = null;
+    var tries: usize = 0;
+    while (accepted_fd == null and tries < 50) : (tries += 1) {
+        accepted_fd = tcpAccept(listen_fd);
+        if (accepted_fd == null) sleepMs(1);
+    }
+    const acc = accepted_fd orelse return error.AcceptFailed;
+    defer closeFd(acc);
+    try std.testing.expect((c.fcntl(acc, posix.F.GETFD) & @as(c_int, posix.FD_CLOEXEC)) != 0);
+}
+
+test "reapNonBlock handles invalid pid and ECHILD safely" {
+    try std.testing.expect(reapNonBlock(0));
+    try std.testing.expect(reapNonBlock(-1));
+    // Non-existent child pid yields ECHILD -> reaped=true.
+    try std.testing.expect(reapNonBlock(99999999));
+}
+
+test "rotateFileInPlace clones backup and truncates live fd" {
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    var b_buf: [96]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_rot_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+    const b_s = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "/tmp/mxt_rot_{d}.log.1", .{pid});
+    b_buf[b_s.len] = 0;
+    const backup: [:0]const u8 = b_buf[0..b_s.len :0];
+    defer _ = c.unlink(path.ptr);
+    defer _ = c.unlink(backup.ptr);
+
+    const fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer closeFd(fd);
+
+    const payload = "0123456789abcdef";
+    try std.testing.expectEqual(@as(isize, payload.len), c.write(fd, payload.ptr, payload.len));
+    try std.testing.expect(!rotateFileInPlace(path, backup, payload.len + 1, fd));
+    try std.testing.expect(rotateFileInPlace(path, backup, payload.len, fd));
+    try std.testing.expectEqual(@as(?u64, 0), getFileSize(path, fd));
+    try std.testing.expectEqual(@as(?u64, payload.len), getFileSize(backup, null));
+
+    try std.testing.expectEqual(@as(isize, 3), c.write(fd, "xyz", 3));
+    try std.testing.expectEqual(@as(?u64, 3), getFileSize(path, fd));
 }

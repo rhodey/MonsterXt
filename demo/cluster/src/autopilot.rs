@@ -209,6 +209,29 @@ pub fn command_mission_seq(bytes: &[u8; COMMAND_INPUT_SIZE]) -> u64 {
     u64::from_le_bytes(bytes[8..16].try_into().unwrap())
 }
 
+pub fn imu_sample_is_valid(s: &ImuSample) -> bool {
+    let finite = [
+        s.roll_deg,
+        s.pitch_deg,
+        s.heading_deg,
+        s.roll_rate_dps,
+        s.pitch_rate_dps,
+        s.yaw_rate_dps,
+        s.ias_kt,
+        s.alt_ft,
+        s.vsi_fpm,
+        s.lat_deg,
+        s.lon_deg,
+    ]
+    .into_iter()
+    .all(f32::is_finite);
+    finite
+        && (-50.0..=1200.0).contains(&s.ias_kt)
+        && (-2000.0..=100_000.0).contains(&s.alt_ft)
+        && (-90.0..=90.0).contains(&s.lat_deg)
+        && (-180.0..=180.0).contains(&s.lon_deg)
+}
+
 pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
     if bytes.len() != CONTROL_OUTPUT_SIZE {
         return Err(io::Error::new(
@@ -220,7 +243,7 @@ pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
             ),
         ));
     }
-    Ok(ControlOutput {
+    let out = ControlOutput {
         roll: f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
         pitch: f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
         yaw: f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
@@ -229,7 +252,23 @@ pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
         phase: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
         mission_seq: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
         crc32: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
-    })
+    };
+    if ![out.roll, out.pitch, out.yaw, out.throttle]
+        .into_iter()
+        .all(f32::is_finite)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-finite control output",
+        ));
+    }
+    if !verify_control_output_crc(&out) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control output CRC32 mismatch",
+        ));
+    }
+    Ok(out)
 }
 
 pub fn verify_control_output_crc(out: &ControlOutput) -> bool {
@@ -712,5 +751,79 @@ mod tests {
         assert_eq!(pullout.mode, MODE_DIVE);
         assert_eq!(pullout.phase, PHASE_RECOVER);
         assert!(verify_control_output_crc(&pullout));
+    }
+
+    #[test]
+    fn rejects_nan_inf_huge_heading_and_inverted_dive_pullout() {
+        assert!(!imu_sample_is_valid(&ImuSample {
+            roll_deg: f32::NAN,
+            alt_ft: 9000.0,
+            ias_kt: 350.0,
+            ..Default::default()
+        }));
+        assert!(!imu_sample_is_valid(&ImuSample {
+            alt_ft: 250_000.0,
+            ias_kt: 350.0,
+            ..Default::default()
+        }));
+
+        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let good = ImuSample {
+            roll_deg: 10.0,
+            pitch_deg: 2.0,
+            heading_deg: 90.0,
+            ias_kt: 350.0,
+            alt_ft: 9000.0,
+            ..Default::default()
+        };
+        let huge_heading = ImuSample {
+            heading_deg: 1e9,
+            ..good
+        };
+        let poison = ImuSample {
+            pitch_deg: f32::NAN,
+            ..good
+        };
+        let out = ap
+            .step_sensor(f32::NAN, &[good, poison, huge_heading])
+            .expect("mixed nan/huge heading should stay finite");
+        assert!(out.roll.is_finite() && out.pitch.is_finite() && out.yaw.is_finite());
+
+        // Invalid command mode or non-finite command fields are ignored without touching state.
+        let mut ap2 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let _ = ap2.step_sensor(0.05, &[good]).unwrap();
+        let bad_mode = encode_command_input(99, 1, 9000.0, 350.0, 0.0);
+        let _ = ap2.step_raw(&bad_mode);
+        let bad_nan = encode_command_input(MODE_ORBIT, 2, 9000.0, f32::NAN, 0.0);
+        let _ = ap2.step_raw(&bad_nan);
+        let out2 = ap2.step_sensor(0.05, &[good]).unwrap();
+        assert_eq!(out2.mode, MODE_ORBIT);
+        assert_eq!(out2.mission_seq, 0);
+
+        // Inverted steep dive: roll=135 deg, pitch=-30 deg -> rolls left toward upright
+        // instead of commanding a positive elevator pull while upside down.
+        let mut ap3 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+        let inverted_dive = ImuSample {
+            roll_deg: 135.0,
+            pitch_deg: -30.0,
+            heading_deg: 90.0,
+            ias_kt: 340.0,
+            alt_ft: 7500.0,
+            ..Default::default()
+        };
+        let mut out_inv = ap3.step_sensor(0.05, &[inverted_dive]).unwrap();
+        for _ in 0..4 {
+            out_inv = ap3.step_sensor(0.05, &[inverted_dive]).unwrap();
+        }
+        assert!(out_inv.roll < -0.3, "expected strong roll toward upright, got {}", out_inv.roll);
+        assert!(out_inv.pitch <= 0.2, "expected unloaded pitch while inverted, got {}", out_inv.pitch);
+
+        // decode_control_output rejects bad CRC and non-finite fields.
+        let mut raw = [0u8; CONTROL_OUTPUT_SIZE];
+        raw[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_control_output(&raw).is_err());
+        raw[0..4].copy_from_slice(&0.1_f32.to_le_bytes());
+        raw[32..36].copy_from_slice(&0xdeadbeef_u32.to_le_bytes());
+        assert!(decode_control_output(&raw).is_err());
     }
 }

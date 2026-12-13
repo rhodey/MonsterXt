@@ -138,10 +138,12 @@ const ClientMode = enum {
     sse,
 };
 
+const CLIENT_IDLE_TIMEOUT_MS: u64 = 5000;
+
 const Client = struct {
     fd: sys.fd_t = -1,
     mode: ClientMode = .free,
-    req_buf: [1024]u8 = undefined,
+    req_buf: [8192]u8 = undefined,
     req_len: usize = 0,
     // For HTTP headers / small responses (/state, 404) / SSE stream frames
     out_buf: [SSE_BUF_CAP]u8 = undefined,
@@ -149,6 +151,8 @@ const Client = struct {
     out_off: usize = 0,
     // For streaming HUD_HTML after out_buf header completes
     html_off: usize = 0,
+    created_ms: u64 = 0,
+    last_io_ms: u64 = 0,
 
     fn close(self: *Client) void {
         if (self.fd >= 0) {
@@ -160,6 +164,8 @@ const Client = struct {
         self.out_len = 0;
         self.out_off = 0;
         self.html_off = 0;
+        self.created_ms = 0;
+        self.last_io_ms = 0;
     }
 };
 
@@ -194,6 +200,7 @@ pub const HudServer = struct {
 
     pub fn tick(self: *HudServer) void {
         const lfd = self.listen_fd orelse return;
+        const now = sys.nowMs();
 
         // 1. Accept any pending connections.
         while (sys.tcpAccept(lfd)) |cfd| {
@@ -203,6 +210,8 @@ pub const HudServer = struct {
                     cl.* = .{};
                     cl.fd = cfd;
                     cl.mode = .reading_req;
+                    cl.created_ms = now;
+                    cl.last_io_ms = now;
                     placed = true;
                     break;
                 }
@@ -212,13 +221,31 @@ pub const HudServer = struct {
             }
         }
 
-        // 2. Service client reads and non-blocking writes.
+        // 2. Service client reads and non-blocking writes, enforcing idle timeouts.
         for (&self.clients) |*cl| {
             switch (cl.mode) {
                 .free => {},
-                .reading_req => self.serviceRead(cl),
-                .sending_html => self.serviceWriteHtml(cl),
-                .sending_small => self.serviceWriteSmall(cl),
+                .reading_req => {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceRead(cl);
+                },
+                .sending_html => {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceWriteHtml(cl);
+                },
+                .sending_small => {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceWriteSmall(cl);
+                },
                 .sse => self.serviceSse(cl),
             }
         }
@@ -245,6 +272,7 @@ pub const HudServer = struct {
         switch (sys.fdRead(cl.fd, cl.req_buf[cl.req_len..])) {
             .bytes => |n| {
                 cl.req_len += n;
+                if (n > 0) cl.last_io_ms = sys.nowMs();
                 const req = cl.req_buf[0..cl.req_len];
                 if (std.mem.indexOf(u8, req, "\r\n\r\n") != null or std.mem.indexOf(u8, req, "\n\n") != null) {
                     self.dispatchHttp(cl, req);
@@ -349,6 +377,7 @@ pub const HudServer = struct {
                 .bytes => |n| {
                     cl.out_off += n;
                     if (n == 0) break;
+                    cl.last_io_ms = sys.nowMs();
                 },
                 .would_block => break,
                 .err => {
@@ -379,7 +408,8 @@ pub const HudServer = struct {
             switch (sys.fdWrite(cl.fd, HUD_HTML[cl.html_off..])) {
                 .bytes => |n| {
                     cl.html_off += n;
-                    if (n == 0) break;
+                    if (n == 0) return;
+                    cl.last_io_ms = sys.nowMs();
                 },
                 .would_block => return,
                 .err => {
@@ -443,4 +473,72 @@ test "json escaping and log ring" {
         "[\"Z[19:00:00] first \\\"line\\\"\",\"Z[19:00:01] second \\\\ line\"]",
         w.buffered(),
     );
+}
+
+test "hud server accepts large headers and closes idle half-open clients" {
+    var srv = HudServer.init(0);
+    // Ephemeral loopback listener directly via sys.tcpListen so we control the port.
+    const lfd = try sys.tcpListen(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    srv.listen_fd = lfd;
+    defer srv.deinit();
+
+    var sa: std.posix.sockaddr.in = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&sa), &len));
+    const port = std.mem.bigToNative(u16, sa.port);
+
+    // 1. Half-open idle client is evicted once last_io_ms exceeds CLIENT_IDLE_TIMEOUT_MS.
+    const c_idle = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+    defer sys.closeFd(c_idle.fd);
+    for (0..20) |_| {
+        srv.tick();
+        if (srv.clients[0].mode == .reading_req) break;
+        sys.sleepMs(1);
+    }
+    try std.testing.expectEqual(ClientMode.reading_req, srv.clients[0].mode);
+    srv.clients[0].last_io_ms = sys.nowMs() -| (CLIENT_IDLE_TIMEOUT_MS + 100);
+    srv.tick();
+    try std.testing.expectEqual(ClientMode.free, srv.clients[0].mode);
+
+    // 2. Large (>2 KiB) HTTP header request to /state succeeds and streams a full 200 JSON response.
+    const c_big = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+    defer sys.closeFd(c_big.fd);
+    for (0..50) |_| {
+        srv.tick();
+        if (srv.clients[0].mode == .reading_req) break;
+        sys.sleepMs(1);
+    }
+    try std.testing.expectEqual(ClientMode.reading_req, srv.clients[0].mode);
+    srv.broadcast("{\"ok\":true}");
+
+    var req_buf: [2500]u8 = @splat('X');
+    const head = "GET /state HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+    const tail = "\r\n\r\n";
+    @memcpy(req_buf[0..head.len], head);
+    @memcpy(req_buf[2200 .. 2200 + tail.len], tail);
+    const req = req_buf[0 .. 2200 + tail.len];
+
+    var sent: usize = 0;
+    while (sent < req.len) {
+        switch (sys.fdWrite(c_big.fd, req[sent..])) {
+            .bytes => |n| sent += n,
+            .would_block => sys.sleepMs(1),
+            .err => return error.WriteFailed,
+        }
+    }
+
+    var resp_buf: [1024]u8 = undefined;
+    var resp_len: usize = 0;
+    for (0..50) |_| {
+        srv.tick();
+        switch (sys.fdRead(c_big.fd, resp_buf[resp_len..])) {
+            .bytes => |n| resp_len += n,
+            .would_block => sys.sleepMs(1),
+            .eof => break,
+            .err => break,
+        }
+        if (std.mem.indexOf(u8, resp_buf[0..resp_len], "{\"ok\":true}") != null) break;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, resp_buf[0..resp_len], "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..resp_len], "{\"ok\":true}") != null);
 }

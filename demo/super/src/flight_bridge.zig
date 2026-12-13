@@ -31,10 +31,16 @@ const Config = struct {
     },
 };
 
-fn nodeIndex(id: []const u8) usize {
+fn nodeIndex(id: []const u8) ?usize {
     if (std.mem.eql(u8, id, "1")) return 0;
     if (std.mem.eql(u8, id, "2")) return 1;
-    return 2;
+    if (std.mem.eql(u8, id, "3")) return 2;
+    return null;
+}
+
+fn wrap180(deg: f32) f32 {
+    if (!std.math.isFinite(deg)) return 0.0;
+    return @mod(deg + 180.0, 360.0) - 180.0;
 }
 
 fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
@@ -42,8 +48,9 @@ fn parseAddrMap(spec: []const u8, out: *[3]sys.SockAddrV4) !void {
     while (it.next()) |entry| {
         const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.InvalidAddrMap;
         const id = entry[0..eq];
+        const idx = nodeIndex(id) orelse return error.InvalidNodeId;
         const addr = try sys.SockAddrV4.parse(entry[eq + 1 ..]);
-        out[nodeIndex(id)] = addr;
+        out[idx] = addr;
     }
 }
 
@@ -110,6 +117,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var cfg: Config = .{};
+    var allow_crash_reset = true;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -125,6 +133,10 @@ pub fn main(init: std.process.Init) !void {
             cfg.xplane_addr = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--hz")) {
             cfg.hz = try std.fmt.parseInt(i32, next(args, &i), 10);
+            if (cfg.hz <= 0 or cfg.hz > 120) {
+                std.debug.print("invalid --hz {d}: must be in 1..120\n", .{cfg.hz});
+                usage();
+            }
         } else if (std.mem.eql(u8, a, "--xt-bind")) {
             cfg.xt_bind = try sys.SockAddrV4.parse(next(args, &i));
         } else if (std.mem.eql(u8, a, "--ctrl-bind")) {
@@ -135,6 +147,7 @@ pub fn main(init: std.process.Init) !void {
             try parseAddrMap(next(args, &i), &cfg.xt_addrs);
         } else if (std.mem.eql(u8, a, "--no-teleport")) {
             cfg.teleport = false;
+            allow_crash_reset = false;
         } else if (std.mem.eql(u8, a, "--resume")) {
             cfg.resume_live = true;
             cfg.teleport = false;
@@ -161,7 +174,7 @@ pub fn main(init: std.process.Init) !void {
     var state: xplane.FlightState = .{};
     var xp = try xplane.XPlaneUdp.open(cfg.xplane_addr);
     defer {
-        if (state.hasPauseState() and !state.paused) {
+        if (sys.stop_requested.load(.acquire) and state.hasPauseState() and !state.paused) {
             xp.togglePause();
         }
         xp.setJoystickOverride(false);
@@ -174,7 +187,11 @@ pub fn main(init: std.process.Init) !void {
     var actuator_voter: voter_mod.ActuatorVoter = .{};
     var last_step_ms: ?u64 = null;
     var last_control_ms: ?u64 = null;
-    var neutral_sent = false;
+    var failsafe_last_ms: ?u64 = null;
+    var last_rref_ms: u64 = sys.nowMs();
+    var last_rref_resub_ms: u64 = 0;
+    var crash_since_ms: ?u64 = null;
+    var last_crash_reset_ms: u64 = 0;
     var gear_retracted = false;
     var target_fuel_kg: [xplane.FUEL_TANK_COUNT]f32 = @splat(0);
     var last_refuel_ms: u64 = sys.nowMs();
@@ -184,7 +201,7 @@ pub fn main(init: std.process.Init) !void {
     var env_applied = cfg.resume_live;
     var teleport_done = !cfg.teleport or cfg.resume_live;
     var teleport_at_ms: u64 = 0;
-    var boot_pause_sent = cfg.resume_live;
+    var boot_pause_sent_ms: ?u64 = if (cfg.resume_live) sys.nowMs() else null;
     var ready_to_fly = cfg.resume_live;
     var auto_unpaused = cfg.resume_live;
     var unpause_sent_ms: ?u64 = null;
@@ -217,6 +234,7 @@ pub fn main(init: std.process.Init) !void {
         pollfds[1] = .{ .fd = ctrl_udp, .events = posix.POLL.IN, .revents = 0 };
         pollfds[2] = .{ .fd = xp.fd, .events = posix.POLL.IN, .revents = 0 };
         _ = posix.poll(&pollfds, 10) catch 0;
+        if (sys.stop_requested.load(.acquire)) break;
         const t = sys.nowMs();
         const loop_gap_ms = t -| last_loop_ms;
         last_loop_ms = t;
@@ -321,7 +339,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                     if (vote.apply_now) {
                         last_control_ms = t;
-                        neutral_sent = false;
+                        failsafe_last_ms = null;
                         if (!state.paused) {
                             xp.setYoke(vote.cmd.roll, vote.cmd.pitch, vote.cmd.yaw);
                             xp.setThrottle(vote.cmd.throttle);
@@ -339,32 +357,75 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // 3. Fail-safe stick centering if no fresh Xt control arrives for >500ms while flying.
+        // 3. Closed-loop 30 Hz wings-level / pull-out emergency PD fail-safe whenever Xt control is stale/absent.
         const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
-        if (!state.paused and !control_fresh and last_control_ms != null and !neutral_sent) {
-            neutral_sent = true;
-            xp.setYoke(0.0, 0.0, 0.0);
-            xp.setThrottle(0.60);
+        if (state.paused) {
+            last_control_ms = null;
+            failsafe_last_ms = null;
+            crash_since_ms = null;
+        } else if (ready_to_fly and !control_fresh and (failsafe_last_ms == null or (t -| failsafe_last_ms.?) >= 33)) {
+            failsafe_last_ms = t;
+            const roll_deg = wrap180(state.roll_deg);
+            const roll_cmd = std.math.clamp(-0.025 * roll_deg - 0.008 * state.roll_rate_dps, -0.85, 0.85);
+            const pitch_cmd: f32 = if (@abs(roll_deg) >= 60.0)
+                // Unload pitch while rolling wings-level from an inverted/steep bank attitude.
+                std.math.clamp(-0.012 * state.pitch_rate_dps, -0.35, 0.35)
+            else blk: {
+                const target_pitch: f32 = if (state.ias_kt < 180.0)
+                    -2.0
+                else if (state.pitch_deg < -12.0)
+                    10.0
+                else
+                    std.math.clamp((9000.0 - state.altFt()) * 0.006, -8.0, 12.0);
+                break :blk std.math.clamp(0.025 * (target_pitch - state.pitch_deg) - 0.012 * state.pitch_rate_dps, -0.75, 0.75);
+            };
+            const yaw_cmd = std.math.clamp(-0.010 * state.yaw_rate_dps, -0.40, 0.40);
+            const thr_cmd: f32 = if (state.ias_kt < 260.0)
+                0.90
+            else if (state.ias_kt > 440.0)
+                0.25
+            else
+                std.math.clamp(0.62 + (350.0 - state.ias_kt) * 0.008, 0.25, 0.95);
+            xp.setYoke(roll_cmd, pitch_cmd, yaw_cmd);
+            xp.setThrottle(thr_cmd);
         }
 
-        // 4. Drain X-Plane RREF datarefs, fan out 3 IMU streams, and send sim_state snapshot to `demo`.
+        // 4. Drain X-Plane UDP packets (including non-RREF packets without aborting early),
+        //    auto-re-subscribe on >2s RREF stalls/drops, and mirror sim_state to `demo`.
         const prev_att = state.attitude_updates;
         var fields: usize = 0;
-        while (true) {
-            const n = xp.recvInto(&state);
-            if (n == 0) break;
+        while (xp.recvInto(&state)) |n| {
             fields += n;
         }
-        if (fields == 0) continue;
+        if (fields > 0) {
+            last_rref_ms = t;
+        } else {
+            const core_seen = (state.seen_mask & 0x7ff) == 0x7ff;
+            if (((t -| last_rref_ms) >= 2000 or !core_seen) and (t -| last_rref_resub_ms) >= 2000) {
+                last_rref_resub_ms = t;
+                xp.subscribeDatarefs(cfg.hz);
+                xp.setJoystickOverride(true);
+                sendJson(
+                    xt_udp,
+                    cfg.director_addr,
+                    "{{\"type\":\"rref_stale\",\"stale_ms\":{d}}}",
+                    .{t -| last_rref_ms},
+                );
+            }
+            continue;
+        }
 
         // Boot sequence once X-Plane is live:
-        // 1. If X-Plane started unpaused before clusters are ready, pause it briefly.
+        // 1. If X-Plane started unpaused before clusters are ready, pause it briefly (retry >= 4s).
         // 2. Teleport to San Francisco Bay at 9,000 ft / 350 kt (unless --no-teleport).
-        // 3. Once teleport has settled and clusters report ready_to_fly, unpause automatically.
+        // 3. Once teleport has settled and clusters report ready_to_fly, unpause automatically (retry >= 4s).
         if (state.hasPauseState()) {
-            if (!ready_to_fly and !state.paused and !boot_pause_sent) {
-                boot_pause_sent = true;
-                xp.togglePause();
+            if (!cfg.resume_live and !ready_to_fly and !state.paused) {
+                const boot_retry_ok = if (boot_pause_sent_ms) |at| (t -| at) >= 4000 else true;
+                if (boot_retry_ok) {
+                    boot_pause_sent_ms = t;
+                    xp.togglePause();
+                }
             }
             if (!env_applied) {
                 env_applied = true;
@@ -386,11 +447,19 @@ pub fn main(init: std.process.Init) !void {
                 xp.retractLandingGear();
                 xp.setCircleView();
             }
-            if (teleport_done and ready_to_fly and !auto_unpaused and (t -| teleport_at_ms) >= 1500) {
+            if (cfg.resume_live and state.paused) {
+                const retry_ok = if (unpause_sent_ms) |at| (t -| at) >= 4000 else true;
+                if (retry_ok) {
+                    unpause_sent_ms = t;
+                    xp.setJoystickOverride(true);
+                    xp.setCircleView();
+                    xp.togglePause();
+                }
+            } else if (teleport_done and ready_to_fly and !auto_unpaused and (t -| teleport_at_ms) >= 1500) {
                 if (!state.paused) {
                     auto_unpaused = true;
                 } else {
-                    const retry_ok = if (unpause_sent_ms) |at| (t -| at) >= 1500 else true;
+                    const retry_ok = if (unpause_sent_ms) |at| (t -| at) >= 4000 else true;
                     if (retry_ok) {
                         unpause_sent_ms = t;
                         xp.setCircleView();
@@ -410,12 +479,40 @@ pub fn main(init: std.process.Init) !void {
         if (state.paused) {
             last_step_ms = null;
             gear_retracted = false;
+            crash_since_ms = null;
             continue;
         }
 
         if (!gear_retracted) {
             gear_retracted = true;
             xp.retractLandingGear();
+        }
+
+        // Automatic crash / water-impact recovery reset (>3s sustained crash or onground/low-speed water state).
+        if (ready_to_fly and allow_crash_reset) {
+            const crashed_or_water = state.has_crashed or state.onground_any or
+                (state.hasPauseState() and state.attitude_updates > 10 and state.altFt() < 150.0 and state.ias_kt < 120.0);
+            if (crashed_or_water) {
+                if (crash_since_ms == null) {
+                    crash_since_ms = t;
+                } else if ((t -| crash_since_ms.?) >= 3000 and (t -| last_crash_reset_ms) >= 10_000) {
+                    crash_since_ms = null;
+                    last_crash_reset_ms = t;
+                    sendJson(
+                        xt_udp,
+                        cfg.director_addr,
+                        "{{\"type\":\"crash_reset\",\"alt_ft\":{d:.1},\"ias_kt\":{d:.1},\"has_crashed\":{s},\"onground\":{s}}}",
+                        .{ state.altFt(), state.ias_kt, if (state.has_crashed) "true" else "false", if (state.onground_any) "true" else "false" },
+                    );
+                    xp.fixAllSystems();
+                    xp.sendPrel(SF_LAT_DEG, SF_LON_DEG, SF_ELE_MTR, SF_PSI_TRU, SF_SPD_MSC);
+                    xp.retractLandingGear();
+                    xp.setJoystickOverride(true);
+                    xp.setCircleView();
+                }
+            } else {
+                crash_since_ms = null;
+            }
         }
 
         // One-time closed-loop startup adjustment of Circle-view camera distance to match live framing.
@@ -501,8 +598,9 @@ pub fn main(init: std.process.Init) !void {
 
         // Capture each active tank's initial fuel mass and top up every 30s so long demos never run dry.
         for (0..xplane.FUEL_TANK_COUNT) |ti| {
-            if (state.fuel_kg[ti] > target_fuel_kg[ti]) {
-                target_fuel_kg[ti] = state.fuel_kg[ti];
+            const kg = state.fuel_kg[ti];
+            if (std.math.isFinite(kg) and kg > target_fuel_kg[ti] and kg < 100_000.0) {
+                target_fuel_kg[ti] = kg;
             }
         }
         if ((t -| last_refuel_ms) >= 30_000) {

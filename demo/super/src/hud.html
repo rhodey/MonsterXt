@@ -665,12 +665,39 @@
     });
   }
 
+  function ensureClusterRows(container, count) {
+    while (container.children.length < count) {
+      const row = document.createElement('div');
+      row.className = 'node-card offline';
+      const dot = document.createElement('span');
+      dot.className = 'dot offline';
+      const idEl = document.createElement('span');
+      idEl.className = 'node-id';
+      const roleEl = document.createElement('span');
+      roleEl.className = 'node-role';
+      const detailEl = document.createElement('span');
+      detailEl.className = 'node-detail';
+      row.appendChild(dot);
+      row.appendChild(idEl);
+      row.appendChild(roleEl);
+      row.appendChild(detailEl);
+      container.appendChild(row);
+    }
+    while (container.children.length > count) {
+      container.removeChild(container.lastElementChild);
+    }
+  }
+
   function renderCluster(container, prefix, nodes, leaderSeq, defaultFollowerText) {
     const sorted = sortNodes(nodes);
-    container.innerHTML = '';
-    for (const n of sorted) {
-      const row = document.createElement('div');
-      row.className = 'node-card ' + (n.role || 'offline');
+    ensureClusterRows(container, sorted.length);
+    for (let i = 0; i < sorted.length; i++) {
+      const n = sorted[i];
+      const row = container.children[i];
+      const dot = row.children[0];
+      const idEl = row.children[1];
+      const roleEl = row.children[2];
+      const detailEl = row.children[3];
 
       const hasNote = n.note && n.note.length > 0;
       let dotClass = 'dot ';
@@ -696,12 +723,15 @@
         detailWarn = isRecovering;
       }
 
-      row.innerHTML =
-        `<span class="${dotClass}"></span>` +
-        `<span class="node-id">${prefix}-${n.id}</span>` +
-        `<span class="node-role">${roleTxt}</span>` +
-        `<span class="node-detail${detailWarn ? ' warn' : ''}">${escapeHtml(detailTxt)}</span>`;
-      container.appendChild(row);
+      const rowClass = 'node-card ' + (n.role || 'offline');
+      if (row.className !== rowClass) row.className = rowClass;
+      if (dot.className !== dotClass) dot.className = dotClass;
+      const idTxt = `${prefix}-${n.id}`;
+      if (idEl.textContent !== idTxt) idEl.textContent = idTxt;
+      if (roleEl.textContent !== roleTxt) roleEl.textContent = roleTxt;
+      const detailClass = 'node-detail' + (detailWarn ? ' warn' : '');
+      if (detailEl.className !== detailClass) detailEl.className = detailClass;
+      if (detailEl.textContent !== detailTxt) detailEl.textContent = detailTxt;
     }
   }
 
@@ -837,13 +867,25 @@
     imuEl.classList.toggle('degraded', (xt.imu || 0) < 3);
     outEl.classList.toggle('degraded', (xt.out || 0) < 3);
 
-    // Bottom-right CLI logs (last 4 lines)
+    // Bottom-right CLI logs (last 4 lines, updated in-place to avoid DOM churn)
     if (Array.isArray(st.logs) && st.logs.length > 0) {
       const cli = el('cli-box');
       const slice = st.logs.slice(-4);
-      cli.innerHTML = slice
-        .map((line) => `<div class="cli-line ${classifyLog(line)}">${escapeHtml(line)}</div>`)
-        .join('');
+      while (cli.children.length < slice.length) {
+        const lineEl = document.createElement('div');
+        lineEl.className = 'cli-line';
+        cli.appendChild(lineEl);
+      }
+      while (cli.children.length > slice.length) {
+        cli.removeChild(cli.lastElementChild);
+      }
+      for (let i = 0; i < slice.length; i++) {
+        const line = slice[i];
+        const lineEl = cli.children[i];
+        const cls = 'cli-line ' + classifyLog(line);
+        if (lineEl.className !== cls) lineEl.className = cls;
+        if (lineEl.textContent !== line) lineEl.textContent = line;
+      }
     }
   }
 
@@ -887,12 +929,41 @@
     return;
   }
 
-  // Live SSE stream with automatic reconnect + auto-reload when HUD build changes
+  // Live SSE stream with single-connection lifecycle, automatic reconnect,
+  // 5s staleness watchdog, and auto-reload when HUD build changes.
   let seenVersion = null;
+  let activeEs = null;
+  let reconnectTimer = null;
+  let lastMsgAt = Date.now();
+
+  function scheduleReconnect(delayMs) {
+    if (reconnectTimer !== null) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delayMs);
+  }
+
   function connect() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeEs !== null) {
+      activeEs.close();
+      activeEs = null;
+    }
     const es = new EventSource('/events');
+    activeEs = es;
+    lastMsgAt = Date.now();
+
+    es.onopen = () => {
+      lastMsgAt = Date.now();
+    };
     es.addEventListener('version', (ev) => {
+      lastMsgAt = Date.now();
       if (seenVersion !== null && ev.data !== seenVersion) {
+        if (activeEs === es) activeEs = null;
         es.close();
         window.location.reload();
         return;
@@ -900,15 +971,26 @@
       seenVersion = ev.data;
     });
     es.onmessage = (ev) => {
+      lastMsgAt = Date.now();
       try {
         applyState(JSON.parse(ev.data));
       } catch (_) {}
     };
     es.onerror = () => {
+      if (activeEs === es) activeEs = null;
       es.close();
-      setTimeout(connect, 1000);
+      scheduleReconnect(1000);
     };
   }
+
+  setInterval(() => {
+    if (activeEs !== null && Date.now() - lastMsgAt > 5000) {
+      const stale = activeEs;
+      activeEs = null;
+      stale.close();
+      scheduleReconnect(200);
+    }
+  }, 1000);
   connect();
 })();
 </script>

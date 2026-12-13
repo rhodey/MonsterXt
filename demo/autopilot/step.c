@@ -116,6 +116,7 @@ struct ap_state {
     float vsi_int;
     float ias_int;
 
+    uint32_t initialized;
     struct control_output last_out;
 };
 
@@ -131,17 +132,20 @@ uint8_t *output_buffer(void) {
     return output_bytes;
 }
 
+static float clampf(float x, float lo, float hi) {
+    if (!isfinite(x)) return 0.5f * (lo + hi);
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
 static float slew_limit(float prev, float target, float max_delta) {
+    if (!isfinite(prev)) return isfinite(target) ? target : 0.0f;
+    if (!isfinite(target) || !isfinite(max_delta)) return prev;
     float d = target - prev;
     if (d > max_delta) return prev + max_delta;
     if (d < -max_delta) return prev - max_delta;
     return target;
-}
-
-static float clampf(float x, float lo, float hi) {
-    if (x < lo) return lo;
-    if (x > hi) return hi;
-    return x;
 }
 
 static float fabsf_local(float x) {
@@ -149,9 +153,31 @@ static float fabsf_local(float x) {
 }
 
 static float wrap180(float deg) {
-    while (deg > 180.0f) deg -= 360.0f;
-    while (deg < -180.0f) deg += 360.0f;
-    return deg;
+    if (!isfinite(deg)) return 0.0f;
+    float x = fmodf(deg + 180.0f, 360.0f);
+    if (x < 0.0f) x += 360.0f;
+    return x - 180.0f;
+}
+
+static float wrap360(float deg) {
+    if (!isfinite(deg)) return 0.0f;
+    float x = fmodf(deg, 360.0f);
+    if (x < 0.0f) x += 360.0f;
+    return x;
+}
+
+static int imu_sample_is_valid(const struct imu_sample *s) {
+    if (!isfinite(s->roll_deg) || !isfinite(s->pitch_deg) || !isfinite(s->heading_deg)
+        || !isfinite(s->roll_rate_dps) || !isfinite(s->pitch_rate_dps) || !isfinite(s->yaw_rate_dps)
+        || !isfinite(s->ias_kt) || !isfinite(s->alt_ft) || !isfinite(s->vsi_fpm)
+        || !isfinite(s->lat_deg) || !isfinite(s->lon_deg)) {
+        return 0;
+    }
+    if (s->ias_kt < -50.0f || s->ias_kt > 1200.0f) return 0;
+    if (s->alt_ft < -2000.0f || s->alt_ft > 100000.0f) return 0;
+    if (s->lat_deg < -90.0f || s->lat_deg > 90.0f) return 0;
+    if (s->lon_deg < -180.0f || s->lon_deg > 180.0f) return 0;
+    return 1;
 }
 
 static float median3(float a, float b, float c) {
@@ -178,7 +204,7 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < in->sample_count && i < MAX_SAMPLES; i++) {
         const struct imu_sample *s = &in->samples[i];
-        if (s->crc32 == crc32_ieee((const uint8_t *)s, 44u)) {
+        if (s->crc32 == crc32_ieee((const uint8_t *)s, 44u) && imu_sample_is_valid(s)) {
             valid[n++] = *s;
         }
     }
@@ -194,10 +220,7 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
         out.pitch_deg = median3(a->pitch_deg, b->pitch_deg, c->pitch_deg);
         float db = wrap180(b->heading_deg - a->heading_deg);
         float dc = wrap180(c->heading_deg - a->heading_deg);
-        float h = a->heading_deg + median3(0.0f, db, dc);
-        while (h < 0.0f) h += 360.0f;
-        while (h >= 360.0f) h -= 360.0f;
-        out.heading_deg = h;
+        out.heading_deg = wrap360(a->heading_deg + median3(0.0f, db, dc));
         out.roll_rate_dps = median3(a->roll_rate_dps, b->roll_rate_dps, c->roll_rate_dps);
         out.pitch_rate_dps = median3(a->pitch_rate_dps, b->pitch_rate_dps, c->pitch_rate_dps);
         out.yaw_rate_dps = median3(a->yaw_rate_dps, b->yaw_rate_dps, c->yaw_rate_dps);
@@ -216,10 +239,7 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
         struct imu_sample out;
         out.roll_deg = 0.5f * (a->roll_deg + b->roll_deg);
         out.pitch_deg = 0.5f * (a->pitch_deg + b->pitch_deg);
-        float h = a->heading_deg + 0.5f * wrap180(b->heading_deg - a->heading_deg);
-        while (h < 0.0f) h += 360.0f;
-        while (h >= 360.0f) h -= 360.0f;
-        out.heading_deg = h;
+        out.heading_deg = wrap360(a->heading_deg + 0.5f * wrap180(b->heading_deg - a->heading_deg));
         out.roll_rate_dps = 0.5f * (a->roll_rate_dps + b->roll_rate_dps);
         out.pitch_rate_dps = 0.5f * (a->pitch_rate_dps + b->pitch_rate_dps);
         out.yaw_rate_dps = 0.5f * (a->yaw_rate_dps + b->yaw_rate_dps);
@@ -246,6 +266,7 @@ static void reset_state(void) {
     state.maneuver_dir = 1.0f;
     state.last_out.throttle = 0.62f;
     state.last_out.mode = state.mode;
+    state.initialized = 1u;
 }
 
 static void box_limits(
@@ -267,6 +288,12 @@ static void handle_command(const struct command_input *cmd) {
     if (cmd->crc32 != crc32_ieee((const uint8_t *)cmd, 28u)) {
         return;
     }
+    if (cmd->mode > MODE_DIVE
+        || !isfinite(cmd->target_alt_ft)
+        || !isfinite(cmd->target_ias_kt)
+        || !isfinite(cmd->param_deg)) {
+        return;
+    }
     if (cmd->mission_seq <= state.last_mission_seq) {
         return;
     }
@@ -281,8 +308,8 @@ static void handle_command(const struct command_input *cmd) {
         state.target_alt_ft = center_ft;
     }
     if (cmd->target_ias_kt > 0.0f) {
-        state.target_ias_kt = cmd->target_ias_kt;
-    } else if (state.target_ias_kt < 200.0f) {
+        state.target_ias_kt = clampf(cmd->target_ias_kt, 220.0f, 450.0f);
+    } else if (state.target_ias_kt < 220.0f || state.target_ias_kt > 450.0f) {
         state.target_ias_kt = 350.0f;
     }
 
@@ -446,7 +473,7 @@ static void fly_stabilized(
         max_p = 95.0f;
     }
 
-    float roll_err = target_bank_deg - s->roll_deg;
+    float roll_err = wrap180(target_bank_deg - s->roll_deg);
     float target_p = clampf(1.5f * roll_err, -max_p, max_p);
 
     float target_pitch_deg;
@@ -459,6 +486,12 @@ static void fly_stabilized(
     } else if (steep_dive && fabsf_local(s->roll_deg) < 60.0f) {
         target_pitch_deg = 12.0f;
         max_q = 42.0f;
+        state.vsi_int = 0.0f;
+    } else if (steep_dive) {
+        /* Unload elevator and roll wings-level when steep dive occurs past 60 deg bank/inverted,
+           avoiding pulling deeper toward ground while upside down. */
+        target_pitch_deg = s->pitch_deg;
+        max_q = 0.0f;
         state.vsi_int = 0.0f;
     } else {
         float target_vsi = clampf(alt_err * alt_kp, -max_desc_vsi, max_climb_vsi);
@@ -475,7 +508,10 @@ static void fly_stabilized(
     }
 
     float pitch_err = target_pitch_deg - s->pitch_deg;
-    float target_q = clampf(1.5f * pitch_err, -max_q, max_q);
+    float target_q = (max_q > 0.0f) ? clampf(1.5f * pitch_err, -max_q, max_q) : 0.0f;
+    if (max_q == 0.0f) {
+        state.pitch_rate_int *= 0.8f;
+    }
     float target_r = coordinated_yaw_rate(s);
 
     rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
@@ -745,7 +781,7 @@ static void handle_sensor(const struct sensor_input *in) {
     if (in->sample_count == 0u || in->sample_count > MAX_SAMPLES) {
         __builtin_trap();
     }
-    float dt = clampf(in->dt_s, 0.005f, 0.25f);
+    float dt = isfinite(in->dt_s) ? clampf(in->dt_s, 0.005f, 0.25f) : 0.033f;
     struct imu_sample s;
     if (!vote_samples(in, &s)) {
         /* All incoming IMU samples failed CRC32: hold previous control output safely. */
@@ -791,6 +827,16 @@ static void handle_sensor(const struct sensor_input *in) {
         throttle = slew_limit(state.last_out.throttle, throttle, 1.2f * dt);
     }
 
+    roll = clampf(roll, -1.0f, 1.0f);
+    pitch = clampf(pitch, -1.0f, 1.0f);
+    yaw = clampf(yaw, -1.0f, 1.0f);
+    throttle = clampf(throttle, 0.0f, 1.0f);
+
+    if (!isfinite(state.roll_rate_int)) state.roll_rate_int = 0.0f;
+    if (!isfinite(state.pitch_rate_int)) state.pitch_rate_int = 0.0f;
+    if (!isfinite(state.vsi_int)) state.vsi_int = 0.0f;
+    if (!isfinite(state.ias_int)) state.ias_int = 0.0f;
+
     state.last_out.roll = roll;
     state.last_out.pitch = pitch;
     state.last_out.yaw = yaw;
@@ -801,7 +847,7 @@ static void handle_sensor(const struct sensor_input *in) {
 }
 
 uint32_t step(const uint8_t *input, uint32_t len, uint64_t seq, uint32_t idx) {
-    if (seq == 1u && idx == 0u) {
+    if ((seq == 1u && idx == 0u) || !state.initialized) {
         reset_state();
     }
     if (len >= sizeof(uint32_t)) {

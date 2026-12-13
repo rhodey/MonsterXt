@@ -21,6 +21,8 @@ const PeerLink = struct {
     kind: PeerKind,
     fd: ?sys.fd_t = null,
     connecting: bool = false,
+    connect_start_ms: u64 = 0,
+    pfd_idx: ?usize = null,
     buf: wire.StreamBuf = .{},
     next_retry_ms: u64 = 0,
     cut_until_ms: u64 = 0,
@@ -34,12 +36,15 @@ const PeerLink = struct {
         if (self.fd) |fd| sys.closeFd(fd);
         self.fd = null;
         self.connecting = false;
+        self.connect_start_ms = 0;
+        self.pfd_idx = null;
         self.buf.clear();
     }
 };
 
 const InboundTcp = struct {
     fd: sys.fd_t,
+    last_rx_ms: u64 = 0,
     buf: wire.StreamBuf = .{},
 };
 
@@ -52,6 +57,25 @@ const WorkerPidMap = struct {
 
     fn clear(self: *WorkerPidMap) void {
         self.* = .{};
+    }
+
+    fn clearRole(self: *WorkerPidMap, role: []const u8) void {
+        if (std.mem.eql(u8, role, "procA")) {
+            self.procA = 0;
+        } else if (std.mem.eql(u8, role, "procB")) {
+            self.procB = 0;
+        } else if (std.mem.eql(u8, role, "procC")) {
+            self.procC = 0;
+        } else if (std.mem.eql(u8, role, "apply")) {
+            self.apply = 0;
+        } else if (std.mem.eql(u8, role, "gate") or std.mem.eql(u8, role, "node")) {
+            self.node_pid = 0;
+        }
+    }
+
+    fn containsPid(self: *const WorkerPidMap, pid: sys.pid_t) bool {
+        if (pid <= 0) return false;
+        return self.node_pid == pid or self.procA == pid or self.procB == pid or self.procC == pid or self.apply == pid;
     }
 
     fn pidForRole(self: *const WorkerPidMap, role: []const u8) sys.pid_t {
@@ -101,6 +125,9 @@ const SuperNode = struct {
 
     // Active child Rust xt-node / ft-node process & its local TCP connection.
     child_pid: ?sys.pid_t = null,
+    child_spawned_ms: u64 = 0,
+    last_child_rx_ms: u64 = 0,
+    child_seen_rx: bool = false,
     node_enabled: bool = true,
     next_spawn_ms: u64 = 0,
     child_fd: ?sys.fd_t = null,
@@ -173,6 +200,7 @@ const SuperNode = struct {
     }
 
     /// Sweep stale per-node iceoryx2 IPC tempdirs after the prior child has exited & been reaped.
+    /// Sweep stale per-node iceoryx2 IPC tempdirs & macOS `.shm_state` entries after child exit.
     fn cleanupNodeIpcDirs(self: *SuperNode) void {
         var pfx_buf: [32]u8 = undefined;
         const tag: []const u8 = switch (self.cfg.kind) {
@@ -188,6 +216,13 @@ const SuperNode = struct {
                 tmp.deleteTree(self.io, entry.name) catch {};
             }
         }
+        var shm_pfx_buf: [32]u8 = undefined;
+        const shm_tag: []const u8 = switch (self.cfg.kind) {
+            .xt => "mxtd",
+            .ft => "mftd",
+        };
+        const shm_pfx = std.fmt.bufPrint(&shm_pfx_buf, "{s}{s}_", .{ shm_tag, self.cfg.id }) catch return;
+        sys.cleanupShmPrefix(self.io, shm_pfx);
     }
 
     /// Sweep macOS iceoryx2 `.shm_state` trampolines and tempdir for an exited child.
@@ -253,21 +288,36 @@ const SuperNode = struct {
             .stderr = .inherit,
         });
         self.child_pid = child.id;
+        self.child_spawned_ms = sys.nowMs();
+        self.last_child_rx_ms = 0;
+        self.child_seen_rx = false;
         self.workers.clear();
         if (child.id) |pid| {
             self.workers.node_pid = pid;
         }
     }
 
-    /// Sudden power-pull simulation (SIGKILL child + all workers immediately, non-blocking).
+    fn sendWatchdogFault(self: *SuperNode, detail: []const u8) void {
+        var buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(
+            &buf,
+            "{{\"type\":\"fault\",\"from\":\"{s}\",\"kind\":\"child_watchdog_kill\",\"detail\":\"{s}\"}}",
+            .{ self.cfg.id, detail },
+        ) catch return;
+        sys.udpSendTo(self.bridge_udp_fd, msg, self.cfg.out_addr);
+    }
+
+    /// Sudden power-pull simulation (SIGKILL child, process group, & all workers immediately).
     fn killChildNow(self: *SuperNode, restart_ms: ?u64, now: u64) void {
         self.thawFrozen();
         self.workers.killAll(.KILL);
         if (self.child_pid) |pid| {
+            if (pid > 0) posix.kill(-pid, .KILL) catch {};
             sys.killPid(pid, .KILL);
-            if (sys.reapNonBlock(pid)) {
+            if (sys.reapBlockingBounded(pid, 200)) {
                 self.child_pid = null;
                 self.cleanupDeadIpc();
+                self.cleanupNodeIpcDirs();
             }
         }
         self.workers.clear();
@@ -281,28 +331,37 @@ const SuperNode = struct {
     }
 
     fn stopChildGraceful(self: *SuperNode) void {
+        self.thawFrozen();
         if (self.child_pid) |pid| {
             sys.killPid(pid, .TERM);
             const deadline = sys.nowMs() + 1500;
             while (sys.nowMs() < deadline) {
                 if (sys.reapNonBlock(pid)) {
+                    self.workers.killAll(.KILL);
+                    self.workers.clear();
                     self.child_pid = null;
                     self.cleanupDeadIpc();
+                    self.cleanupNodeIpcDirs();
                     return;
                 }
                 sys.sleepMs(20);
             }
             self.workers.killAll(.KILL);
+            if (pid > 0) posix.kill(-pid, .KILL) catch {};
             sys.killPid(pid, .KILL);
-            _ = sys.reapNonBlock(pid);
+            _ = sys.reapBlockingBounded(pid, 500);
+            self.workers.clear();
             self.child_pid = null;
             self.cleanupDeadIpc();
+            self.cleanupNodeIpcDirs();
         }
     }
 
     fn dropChildSocket(self: *SuperNode) void {
         if (self.child_fd) |fd| sys.closeFd(fd);
         self.child_fd = null;
+        self.last_child_rx_ms = 0;
+        self.child_seen_rx = false;
         self.child_buf.clear();
     }
 
@@ -313,10 +372,12 @@ const SuperNode = struct {
         if (self.child_pid) |pid| {
             // If the child already exited normally/intentionally, reap it quietly instead of logging a link error.
             if (sys.reapNonBlock(pid)) {
+                self.thawFrozen();
+                self.workers.killAll(.KILL);
                 self.child_pid = null;
-                self.frozen = null;
                 self.workers.clear();
                 self.cleanupDeadIpc();
+                self.cleanupNodeIpcDirs();
                 if (self.node_enabled and self.next_spawn_ms <= now) {
                     self.next_spawn_ms = now + 75;
                 }
@@ -354,10 +415,15 @@ const SuperNode = struct {
 
     fn deliverToChild(self: *SuperNode, frame: []const u8) void {
         const fd = self.child_fd orelse return;
+        if (self.child_buf.tx.items.len > wire.MAX_FRAME_BYTES * 2) {
+            self.abortChildLink("tx_overflow", sys.nowMs());
+            return;
+        }
         self.child_buf.pushSuperFrame(self.alloc, wire.TAG_PEER_RECV, frame) catch return;
         if (!self.child_buf.flushToFd(fd)) {
             self.abortChildLink("peer_write_err", sys.nowMs());
         }
+        self.child_buf.maybeShrink(self.alloc);
     }
 
     fn sendToPeer(self: *SuperNode, to_id: []const u8, frame: []const u8, now: u64) void {
@@ -405,6 +471,7 @@ const SuperNode = struct {
                 if (sys.tcpConnectNonBlock(addr)) |res| {
                     p.fd = res.fd;
                     p.connecting = !res.connected;
+                    p.connect_start_ms = if (p.connecting) now else 0;
                 }
             },
             .uart => |u| {
@@ -558,6 +625,8 @@ const SuperNode = struct {
 
     fn handleChildFrame(self: *SuperNode, raw: []const u8, now: u64) void {
         if (raw.len == 0) return;
+        self.last_child_rx_ms = now;
+        self.child_seen_rx = true;
         const tag = raw[0];
         const payload = raw[1..];
 
@@ -586,11 +655,15 @@ const SuperNode = struct {
 
     fn handlePollReq(self: *SuperNode) void {
         const fd = self.child_fd orelse return;
+        if (self.child_buf.tx.items.len > wire.MAX_FRAME_BYTES * 2) {
+            self.abortChildLink("tx_overflow", sys.nowMs());
+            return;
+        }
         self.reply_scratch.clearRetainingCapacity();
 
         switch (self.cfg.kind) {
             .xt => {
-                // Build PollXtReply JSON directly from cached IMU & one-shot RF command.
+                // Build PollXtReply JSON without freeing queued commands until frame assembly succeeds.
                 self.reply_scratch.appendSlice(self.alloc, "{\"imu\":") catch return;
                 if (self.latest_imu_json) |imu| {
                     self.reply_scratch.appendSlice(self.alloc, imu) catch return;
@@ -601,28 +674,40 @@ const SuperNode = struct {
                 for (self.rf_cmd_queue.items, 0..) |cmd, i| {
                     if (i > 0) self.reply_scratch.append(self.alloc, ',') catch return;
                     self.reply_scratch.appendSlice(self.alloc, cmd) catch return;
-                    self.alloc.free(cmd);
                 }
-                self.rf_cmd_queue.clearRetainingCapacity();
                 self.reply_scratch.appendSlice(self.alloc, "]}") catch return;
             },
             .ft => {
-                // Drain queued Ground Control commands into PollFtReply JSON.
+                // Build PollFtReply JSON without freeing queued commands until frame assembly succeeds.
                 self.reply_scratch.appendSlice(self.alloc, "{\"cmds\":[") catch return;
                 for (self.ft_cmd_queue.items, 0..) |cmd, i| {
                     if (i > 0) self.reply_scratch.append(self.alloc, ',') catch return;
                     self.reply_scratch.appendSlice(self.alloc, cmd) catch return;
-                    self.alloc.free(cmd);
                 }
-                self.ft_cmd_queue.clearRetainingCapacity();
                 self.reply_scratch.appendSlice(self.alloc, "]}") catch return;
             },
         }
 
         self.child_buf.pushSuperFrame(self.alloc, wire.TAG_POLL_RES, self.reply_scratch.items) catch return;
+        switch (self.cfg.kind) {
+            .xt => {
+                for (self.rf_cmd_queue.items) |cmd| self.alloc.free(cmd);
+                self.rf_cmd_queue.clearRetainingCapacity();
+            },
+            .ft => {
+                for (self.ft_cmd_queue.items) |cmd| self.alloc.free(cmd);
+                self.ft_cmd_queue.clearRetainingCapacity();
+            },
+        }
+        if (self.reply_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
+            self.reply_scratch.shrinkAndFree(self.alloc, 0);
+        } else {
+            self.reply_scratch.clearRetainingCapacity();
+        }
         if (!self.child_buf.flushToFd(fd)) {
             self.abortChildLink("poll_write_err", sys.nowMs());
         }
+        self.child_buf.maybeShrink(self.alloc);
     }
 
     fn updateWorkerPids(self: *SuperNode, json_bytes: []const u8) void {
@@ -649,6 +734,11 @@ const SuperNode = struct {
         self.workers.procB = @intCast(p.workers.procB orelse 0);
         self.workers.procC = @intCast(p.workers.procC orelse 0);
         self.workers.apply = @intCast(p.workers.apply orelse 0);
+        if (self.frozen) |fr| {
+            if (!self.workers.containsPid(fr.pid)) {
+                self.frozen = null;
+            }
+        }
         if (p.ipc_dir) |dir| {
             if (dir.len > 0 and dir.len <= self.ipc_dir_buf.len) {
                 @memcpy(self.ipc_dir_buf[0..dir.len], dir);
@@ -728,8 +818,15 @@ const SuperNode = struct {
             const role = msg.role orelse "procB";
             const pid = self.workers.pidForRole(role);
             if (pid > 0) {
+                if (self.frozen) |fr| {
+                    if (fr.pid == pid) {
+                        sys.killPid(pid, .CONT);
+                        self.frozen = null;
+                    }
+                }
                 sys.killPid(pid, .KILL);
             }
+            self.workers.clearRole(role);
             return;
         }
         if (std.mem.eql(u8, msg.type, "freeze_worker")) {
@@ -803,8 +900,13 @@ const SuperNode = struct {
             }
         }
 
-        // Launch the supervised Rust node right away.
-        try self.spawnChild();
+        // Launch the supervised Rust node right away (retry in loop on transient error).
+        self.spawnChild() catch |err| {
+            std.debug.print("[super-{s}-{s}] initial spawn failed: {any}\n", .{
+                self.tagPrefix(), self.cfg.id, err,
+            });
+            self.next_spawn_ms = start_ms + 1000;
+        };
 
         var udp_buf: [65536]u8 = undefined;
         var pollfds: [32]posix.pollfd = undefined;
@@ -819,16 +921,37 @@ const SuperNode = struct {
                 }
             }
 
-            // 2. Reap exited child and restart if enabled.
+            // 2. Reap exited child, check startup/SuperLink liveness watchdogs, and restart if enabled.
             if (self.child_pid) |pid| {
                 if (sys.reapNonBlock(pid)) {
+                    self.thawFrozen();
+                    self.workers.killAll(.KILL);
                     self.child_pid = null;
-                    self.frozen = null;
                     self.workers.clear();
                     self.dropChildSocket();
                     self.cleanupDeadIpc();
+                    self.cleanupNodeIpcDirs();
                     if (self.node_enabled and self.next_spawn_ms <= now) {
                         self.next_spawn_ms = now + 75;
+                    }
+                } else if (self.node_enabled) {
+                    if (self.child_fd == null) {
+                        if ((now -| self.child_spawned_ms) >= 10_000) {
+                            std.debug.print("[super-{s}-{s}] WATCHDOG: child failed to connect within 10s — restarting\n", .{
+                                self.tagPrefix(), self.cfg.id,
+                            });
+                            self.sendWatchdogFault("child connect timeout >10s");
+                            self.killChildNow(200, now);
+                        }
+                    } else {
+                        const watchdog_ms: u64 = if (self.child_seen_rx) 5_000 else 12_000;
+                        if ((now -| self.last_child_rx_ms) >= watchdog_ms) {
+                            std.debug.print("[super-{s}-{s}] WATCHDOG: SuperLink silent >{d}ms — restarting\n", .{
+                                self.tagPrefix(), self.cfg.id, watchdog_ms,
+                            });
+                            self.sendWatchdogFault(if (self.child_seen_rx) "superlink silence >5s" else "superlink startup >12s");
+                            self.killChildNow(200, now);
+                        }
                     }
                 }
             }
@@ -852,52 +975,80 @@ const SuperNode = struct {
             // 4. Build poll() table: local listener, bridge UDP, peer listener, child fd, peers, inbounds.
             var nfds: usize = 0;
             const addPoll = struct {
-                fn f(arr: *[32]posix.pollfd, count: *usize, fd: sys.fd_t, events: i16) void {
+                fn f(arr: *[32]posix.pollfd, count: *usize, fd: sys.fd_t, events: i16) ?usize {
                     if (count.* < arr.len) {
-                        arr[count.*] = .{ .fd = fd, .events = events, .revents = 0 };
+                        const idx = count.*;
+                        arr[idx] = .{ .fd = fd, .events = events, .revents = 0 };
                         count.* += 1;
+                        return idx;
                     }
+                    return null;
                 }
             }.f;
 
-            addPoll(&pollfds, &nfds, self.local_listen_fd, posix.POLL.IN);
-            addPoll(&pollfds, &nfds, self.bridge_udp_fd, posix.POLL.IN);
-            if (self.peer_listen_fd) |fd| addPoll(&pollfds, &nfds, fd, posix.POLL.IN);
+            _ = addPoll(&pollfds, &nfds, self.local_listen_fd, posix.POLL.IN);
+            _ = addPoll(&pollfds, &nfds, self.bridge_udp_fd, posix.POLL.IN);
+            if (self.peer_listen_fd) |fd| _ = addPoll(&pollfds, &nfds, fd, posix.POLL.IN);
             if (self.child_fd) |fd| {
                 const ev: i16 = posix.POLL.IN | (if (self.child_buf.tx.items.len > 0) @as(i16, posix.POLL.OUT) else @as(i16, 0));
-                addPoll(&pollfds, &nfds, fd, ev);
+                _ = addPoll(&pollfds, &nfds, fd, ev);
             }
             for (self.peers.items) |*p| {
+                p.pfd_idx = null;
                 if (p.fd) |fd| {
                     var ev: i16 = 0;
-                    if (p.kind == .uart) ev |= posix.POLL.IN;
+                    if (p.kind == .uart or !p.connecting) ev |= posix.POLL.IN;
                     if (p.connecting or p.buf.tx.items.len > 0) ev |= posix.POLL.OUT;
-                    if (ev != 0) addPoll(&pollfds, &nfds, fd, ev);
+                    if (ev != 0) p.pfd_idx = addPoll(&pollfds, &nfds, fd, ev);
                 }
             }
             for (self.inbounds.items) |*inb| {
-                addPoll(&pollfds, &nfds, inb.fd, posix.POLL.IN);
+                _ = addPoll(&pollfds, &nfds, inb.fd, posix.POLL.IN);
             }
 
             _ = posix.poll(pollfds[0..nfds], 10) catch 0;
+            if (sys.stop_requested.load(.acquire)) break;
             const after = sys.nowMs();
 
             // 5. Accept child local TCP connection.
             while (sys.tcpAccept(self.local_listen_fd)) |new_fd| {
                 self.dropChildSocket();
                 self.child_fd = new_fd;
+                self.last_child_rx_ms = after;
+                self.child_seen_rx = false;
             }
 
-            // 6. Accept incoming peer TCP connections.
+            // 6. Accept incoming peer TCP connections, evicting idle (>30s) or stalest slots if >= 12.
             if (self.peer_listen_fd) |lfd| {
                 while (sys.tcpAccept(lfd)) |new_fd| {
                     if (self.inbounds.items.len >= 12) {
-                        sys.closeFd(new_fd);
-                    } else {
-                        self.inbounds.append(self.alloc, .{ .fd = new_fd }) catch {
-                            sys.closeFd(new_fd);
-                        };
+                        var evicted = false;
+                        var j: usize = 0;
+                        while (j < self.inbounds.items.len) {
+                            if ((after -| self.inbounds.items[j].last_rx_ms) >= 30_000) {
+                                var old = self.inbounds.swapRemove(j);
+                                sys.closeFd(old.fd);
+                                old.buf.deinit(self.alloc);
+                                evicted = true;
+                                continue;
+                            }
+                            j += 1;
+                        }
+                        if (!evicted and self.inbounds.items.len >= 12) {
+                            var stalest: usize = 0;
+                            for (self.inbounds.items[1..], 1..) |*inb, k| {
+                                if (inb.last_rx_ms < self.inbounds.items[stalest].last_rx_ms) {
+                                    stalest = k;
+                                }
+                            }
+                            var old = self.inbounds.swapRemove(stalest);
+                            sys.closeFd(old.fd);
+                            old.buf.deinit(self.alloc);
+                        }
                     }
+                    self.inbounds.append(self.alloc, .{ .fd = new_fd, .last_rx_ms = after }) catch {
+                        sys.closeFd(new_fd);
+                    };
                 }
             }
 
@@ -921,6 +1072,7 @@ const SuperNode = struct {
                         if (!got) break;
                         self.handleChildFrame(self.frame_scratch.items, after);
                     }
+                    self.child_buf.maybeShrink(self.alloc);
                 }
             }
 
@@ -928,18 +1080,40 @@ const SuperNode = struct {
             for (self.peers.items) |*p| {
                 const fd = p.fd orelse continue;
                 if (p.connecting) {
-                    // Check poll revents for this fd.
-                    for (pollfds[0..nfds]) |pfd| {
+                    if (p.pfd_idx) |pi| {
+                        const pfd = pollfds[pi];
                         if (pfd.fd == fd and (pfd.revents & (posix.POLL.OUT | posix.POLL.ERR | posix.POLL.HUP)) != 0) {
                             if (sys.tcpConnectOk(fd)) {
                                 p.connecting = false;
+                                p.connect_start_ms = 0;
                             } else {
                                 p.close();
                             }
-                            break;
                         }
                     }
+                    if (p.connecting and p.connect_start_ms > 0 and (after -| p.connect_start_ms) >= 3000) {
+                        p.close();
+                    }
                     if (p.fd == null or p.connecting) continue;
+                } else if (p.kind == .tcp) {
+                    if (p.pfd_idx) |pi| {
+                        const pfd = pollfds[pi];
+                        if (pfd.fd == fd and (pfd.revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP)) != 0) {
+                            var tmp: [256]u8 = undefined;
+                            switch (sys.fdRead(fd, &tmp)) {
+                                .eof, .err => {
+                                    p.close();
+                                    continue;
+                                },
+                                .bytes, .would_block => {
+                                    if ((pfd.revents & (posix.POLL.ERR | posix.POLL.HUP)) != 0) {
+                                        p.close();
+                                        continue;
+                                    }
+                                },
+                            }
+                        }
+                    }
                 }
 
                 if (p.buf.tx.items.len > 0) {
@@ -947,6 +1121,7 @@ const SuperNode = struct {
                         p.close();
                         continue;
                     }
+                    p.buf.maybeShrink(self.alloc);
                 }
 
                 if (p.kind == .uart) {
@@ -961,6 +1136,7 @@ const SuperNode = struct {
                             self.deliverToChild(self.frame_scratch.items);
                         }
                     }
+                    p.buf.maybeShrink(self.alloc);
                 }
             }
 
@@ -968,11 +1144,15 @@ const SuperNode = struct {
             var idx: usize = 0;
             while (idx < self.inbounds.items.len) {
                 var inb = &self.inbounds.items[idx];
+                const prev_rx = inb.buf.rx.items.len;
                 if (!inb.buf.readFromFd(self.alloc, inb.fd)) {
                     sys.closeFd(inb.fd);
                     inb.buf.deinit(self.alloc);
                     _ = self.inbounds.swapRemove(idx);
                     continue;
+                }
+                if (inb.buf.rx.items.len > prev_rx) {
+                    inb.last_rx_ms = after;
                 }
                 var dead = false;
                 while (true) {
@@ -994,6 +1174,7 @@ const SuperNode = struct {
                         }
                     }
                 }
+                inb.buf.maybeShrink(self.alloc);
                 if (dead) {
                     sys.closeFd(inb.fd);
                     inb.buf.deinit(self.alloc);
@@ -1001,6 +1182,9 @@ const SuperNode = struct {
                     continue;
                 }
                 idx += 1;
+            }
+            if (self.frame_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
+                self.frame_scratch.shrinkAndFree(self.alloc, 0);
             }
         }
     }

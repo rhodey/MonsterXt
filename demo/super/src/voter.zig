@@ -28,6 +28,13 @@ pub const ActuatorCmd = struct {
         return self.crc32 == self.computeCrc32();
     }
 
+    pub fn isFinite(self: ActuatorCmd) bool {
+        return std.math.isFinite(self.roll) and
+            std.math.isFinite(self.pitch) and
+            std.math.isFinite(self.yaw) and
+            std.math.isFinite(self.throttle);
+    }
+
     pub fn matches(self: ActuatorCmd, other: ActuatorCmd) bool {
         const eps: f32 = 1e-4;
         return @abs(self.roll - other.roll) <= eps and
@@ -134,22 +141,53 @@ fn nodeBit(from: []const u8) u8 {
 /// Buffers verified Control messages from all 3 Xt nodes keyed by (run, seq)
 /// and releases a command to the flight surfaces only once 2 distinct nodes agree.
 pub const ActuatorVoter = struct {
-    slots: [8]SeqSlot = @splat(.{}),
+    slots: [64]SeqSlot = @splat(.{}),
     next_order: u64 = 1,
-    last_run_buf: [32]u8 = undefined,
+    last_run_buf: [32]u8 = @splat(0),
     last_run_len: usize = 0,
     last_seq: i64 = -1,
+    retired_runs: [16][32]u8 = @splat(@splat(0)),
+    retired_run_lens: [16]u8 = @splat(0),
+    retired_head: usize = 0,
+
+    fn isRetiredRun(self: *const ActuatorVoter, run: []const u8) bool {
+        for (self.retired_run_lens, 0..) |len, idx| {
+            if (len == run.len and std.mem.eql(u8, self.retired_runs[idx][0..len], run)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn retireCurrentRun(self: *ActuatorVoter) void {
+        if (self.last_run_len == 0) return;
+        const idx = self.retired_head;
+        @memcpy(self.retired_runs[idx][0..self.last_run_len], self.last_run_buf[0..self.last_run_len]);
+        self.retired_run_lens[idx] = @intCast(self.last_run_len);
+        self.retired_head = (self.retired_head + 1) % self.retired_runs.len;
+    }
 
     pub fn submit(self: *ActuatorVoter, from: []const u8, run: []const u8, seq: i64, cmd: ActuatorCmd) VoteOutcome {
         const bit = nodeBit(from);
         if (bit == 0 or run.len == 0 or run.len > 32 or seq < 0) return .{};
+
+        if (!cmd.isFinite()) return .{ .crc_bad = true };
 
         // End-to-end CRC32 check generated inside step.c before accepting any vote.
         if (!cmd.verifyCrc32()) {
             return .{ .crc_bad = true };
         }
 
-        const slot = self.findOrAllocSlot(run, seq);
+        const same_run = self.last_run_len > 0 and std.mem.eql(u8, self.last_run_buf[0..self.last_run_len], run);
+        if (!same_run and self.isRetiredRun(run)) {
+            return .{};
+        }
+        if (same_run and seq < self.last_seq) {
+            return .{};
+        }
+
+        const allow_alloc = !(same_run and seq == self.last_seq);
+        const slot = self.findOrAllocSlot(run, seq, allow_alloc) orelse return .{};
 
         // Ignore duplicate vote from the same node on the same (run, seq).
         if ((slot.seen_mask & bit) != 0) {
@@ -186,8 +224,8 @@ pub const ActuatorVoter = struct {
         };
 
         if (voters >= 2 and !slot.applied) {
-            const same_run = std.mem.eql(u8, self.last_run_buf[0..self.last_run_len], run);
             if (!same_run or seq > self.last_seq) {
+                if (!same_run) self.retireCurrentRun();
                 slot.applied = true;
                 @memcpy(self.last_run_buf[0..run.len], run);
                 self.last_run_len = run.len;
@@ -198,19 +236,44 @@ pub const ActuatorVoter = struct {
         return out;
     }
 
-    fn findOrAllocSlot(self: *ActuatorVoter, run: []const u8, seq: i64) *SeqSlot {
+    fn slotPriorityRank(self: *const ActuatorVoter, s: *const SeqSlot) u8 {
+        if (s.applied) return 0; // Evict already-applied slots first.
+        const is_stale_same = self.last_run_len > 0 and
+            s.run_len == self.last_run_len and
+            std.mem.eql(u8, s.run_buf[0..s.run_len], self.last_run_buf[0..self.last_run_len]) and
+            s.seq <= self.last_seq;
+        if (is_stale_same) return 1;
+        if (self.isRetiredRun(s.run_buf[0..s.run_len])) return 1;
+        return 2; // Active unapplied slot: evict oldest seq, then oldest arrival order.
+    }
+
+    fn findOrAllocSlot(self: *ActuatorVoter, run: []const u8, seq: i64, allow_alloc: bool) ?*SeqSlot {
         for (&self.slots) |*s| {
             if (s.matchesKey(run, seq)) return s;
         }
-        // Pick first unused slot, or evict the oldest slot.
+        if (!allow_alloc) return null;
+
+        // Pick first unused slot, or evict applied/stale/oldest-seq slot.
         var victim: usize = 0;
         for (&self.slots, 0..) |*s, idx| {
             if (!s.used) {
                 victim = idx;
                 break;
             }
-            if (s.order < self.slots[victim].order) {
+            if (idx == 0) continue;
+            const cur = &self.slots[victim];
+            const s_rank = self.slotPriorityRank(s);
+            const cur_rank = self.slotPriorityRank(cur);
+            if (s_rank < cur_rank) {
                 victim = idx;
+            } else if (s_rank == cur_rank) {
+                if (s_rank == 2) {
+                    if (s.seq < cur.seq or (s.seq == cur.seq and s.order < cur.order)) {
+                        victim = idx;
+                    }
+                } else if (s.order < cur.order) {
+                    victim = idx;
+                }
             }
         }
         const s = &self.slots[victim];
@@ -286,4 +349,33 @@ test "2-of-3 voter rejects bad CRC32, rejects rogue outlier, and handles run cha
     const r_third = v.submit("2", "runB", 1, good);
     try std.testing.expect(!r_third.apply_now);
     try std.testing.expectEqual(@as(u8, 3), r_third.voters);
+}
+
+test "voter rejects NaN/Inf, ignores retired runs, and survives >8-slot burst" {
+    var v: ActuatorVoter = .{};
+    const base = ActuatorCmd{ .roll = 0.1, .pitch = -0.05, .yaw = 0.0, .throttle = 0.7, .mode = 1, .phase = 0, .mission_seq = 1 };
+    const good = stamped(base);
+
+    // NaN command with matching CRC is rejected before entering a bucket.
+    const nan_cmd = stamped(.{ .roll = std.math.nan(f32), .pitch = 0, .yaw = 0, .throttle = 0.5, .mode = 1, .phase = 0, .mission_seq = 1 });
+    const r_nan1 = v.submit("1", "runA", 1, nan_cmd);
+    const r_nan2 = v.submit("2", "runA", 1, nan_cmd);
+    try std.testing.expect(r_nan1.crc_bad);
+    try std.testing.expect(!r_nan2.apply_now);
+
+    // Advance runA -> runB, then verify delayed runA votes are ignored and do not roll back last_run.
+    _ = v.submit("1", "runA", 5, good);
+    try std.testing.expect(v.submit("2", "runA", 5, good).apply_now);
+    _ = v.submit("1", "runB", 1, good);
+    try std.testing.expect(v.submit("2", "runB", 1, good).apply_now);
+    _ = v.submit("1", "runA", 6, good);
+    try std.testing.expect(!v.submit("2", "runA", 6, good).apply_now);
+
+    // Burst of 32 distinct unapplied seqs from node 1 does not evict seq 2..31 when nodes 2 & 3 catch up.
+    var s: i64 = 10;
+    while (s < 42) : (s += 1) {
+        _ = v.submit("1", "runB", s, good);
+    }
+    const r_apply = v.submit("2", "runB", 10, good);
+    try std.testing.expect(r_apply.apply_now);
 }

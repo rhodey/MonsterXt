@@ -23,6 +23,10 @@ pub const MAX_UART_FRAME_BYTES: usize = 65536;
 pub fn cobsEncodeAppend(alloc: std.mem.Allocator, out: *std.ArrayList(u8), src: []const u8) !void {
     if (src.len > MAX_UART_FRAME_BYTES) return error.FrameTooLarge;
 
+    const start_len = out.items.len;
+    errdefer out.items.len = start_len;
+    try out.ensureUnusedCapacity(alloc, src.len + (src.len / 254) + 3);
+
     // Reserve space for the first code byte.
     var code_idx = out.items.len;
     try out.append(alloc, 0);
@@ -86,9 +90,20 @@ pub const StreamBuf = struct {
         self.tx.deinit(alloc);
     }
 
+pub const SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
+
     pub fn clear(self: *StreamBuf) void {
         self.rx.clearRetainingCapacity();
         self.tx.clearRetainingCapacity();
+    }
+
+    pub fn maybeShrink(self: *StreamBuf, alloc: std.mem.Allocator) void {
+        if (self.rx.items.len == 0 and self.rx.capacity > SHRINK_THRESHOLD_BYTES) {
+            self.rx.shrinkAndFree(alloc, 0);
+        }
+        if (self.tx.items.len == 0 and self.tx.capacity > SHRINK_THRESHOLD_BYTES) {
+            self.tx.shrinkAndFree(alloc, 0);
+        }
     }
 
     /// Drain available bytes from a non-blocking fd into `rx`.
@@ -129,20 +144,24 @@ pub const StreamBuf = struct {
 
     /// Append a SuperLink frame: [u32 BE (1 + payload.len)][tag][payload].
     pub fn pushSuperFrame(self: *StreamBuf, alloc: std.mem.Allocator, tag: u8, payload: []const u8) !void {
+        if (payload.len > MAX_FRAME_BYTES - 1) return error.FrameTooLarge;
+        try self.tx.ensureUnusedCapacity(alloc, 5 + payload.len);
         const body_len: u32 = @intCast(1 + payload.len);
         var hdr: [5]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], body_len, .big);
         hdr[4] = tag;
-        try self.tx.appendSlice(alloc, &hdr);
-        try self.tx.appendSlice(alloc, payload);
+        self.tx.appendSliceAssumeCapacity(&hdr);
+        self.tx.appendSliceAssumeCapacity(payload);
     }
 
     /// Append a length-prefixed TCP peer frame: [u32 BE payload.len][payload].
     pub fn pushLenFrame(self: *StreamBuf, alloc: std.mem.Allocator, payload: []const u8) !void {
+        if (payload.len > MAX_FRAME_BYTES) return error.FrameTooLarge;
+        try self.tx.ensureUnusedCapacity(alloc, 4 + payload.len);
         var hdr: [4]u8 = undefined;
         std.mem.writeInt(u32, &hdr, @intCast(payload.len), .big);
-        try self.tx.appendSlice(alloc, &hdr);
-        try self.tx.appendSlice(alloc, payload);
+        self.tx.appendSliceAssumeCapacity(&hdr);
+        self.tx.appendSliceAssumeCapacity(payload);
     }
 
     /// Append a COBS-encoded UART frame terminated by `0x00`.
@@ -266,4 +285,60 @@ test "cobs uart resyncs cleanly past truncated noise" {
     defer out.deinit(gpa);
     try std.testing.expect(try buf.popUartFrame(gpa, &out));
     try std.testing.expectEqualStrings("clean-frame-after-noise", out.items);
+}
+
+test "pushSuperFrame and pushLenFrame reject oversized frames atomically" {
+    const gpa = std.testing.allocator;
+    var buf: StreamBuf = .{};
+    defer buf.deinit(gpa);
+
+    try buf.pushLenFrame(gpa, "ok");
+    const saved_len = buf.tx.items.len;
+
+    const fake_big = @as([*]const u8, @ptrFromInt(0x1000))[0..MAX_FRAME_BYTES];
+    try std.testing.expectError(error.FrameTooLarge, buf.pushSuperFrame(gpa, TAG_POLL_REQ, fake_big));
+    try std.testing.expectEqual(saved_len, buf.tx.items.len);
+
+    const fake_too_big = @as([*]const u8, @ptrFromInt(0x1000))[0 .. MAX_FRAME_BYTES + 1];
+    try std.testing.expectError(error.FrameTooLarge, buf.pushLenFrame(gpa, fake_too_big));
+    try std.testing.expectEqual(saved_len, buf.tx.items.len);
+}
+
+test "pushSuperFrame, pushLenFrame, and cobsEncodeAppend are atomic on OOM" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const fa = failing.allocator();
+
+    var buf: StreamBuf = .{};
+    defer buf.deinit(fa);
+
+    try buf.pushLenFrame(fa, "seed");
+    const initial_len = buf.tx.items.len;
+
+    // Force the very next allocation/resize to fail so OutOfMemory leaves tx intact.
+    failing.fail_index = failing.alloc_index;
+    var payload: [8192]u8 = @splat(0x41);
+    try std.testing.expectError(error.OutOfMemory, buf.pushSuperFrame(fa, TAG_POLL_REQ, &payload));
+    try std.testing.expectEqual(initial_len, buf.tx.items.len);
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, buf.pushUartFrame(fa, &payload));
+    try std.testing.expectEqual(initial_len, buf.tx.items.len);
+}
+
+test "maybeShrink releases oversized empty buffers and retains active ones" {
+    const gpa = std.testing.allocator;
+    var buf: StreamBuf = .{};
+    defer buf.deinit(gpa);
+
+    try buf.rx.ensureTotalCapacity(gpa, StreamBuf.SHRINK_THRESHOLD_BYTES + 4096);
+    try buf.tx.ensureTotalCapacity(gpa, StreamBuf.SHRINK_THRESHOLD_BYTES + 4096);
+    try buf.rx.appendSlice(gpa, "keep");
+
+    buf.maybeShrink(gpa);
+    try std.testing.expect(buf.rx.capacity > StreamBuf.SHRINK_THRESHOLD_BYTES);
+    try std.testing.expectEqual(@as(usize, 0), buf.tx.capacity);
+
+    buf.rx.clearRetainingCapacity();
+    buf.maybeShrink(gpa);
+    try std.testing.expectEqual(@as(usize, 0), buf.rx.capacity);
 }
