@@ -1324,6 +1324,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
     let loop_id = id.clone();
     let mut flight_task = tokio::task::spawn_local(async move {
         let mut last_append_run: Option<String> = None;
+        let mut last_leader_term: Option<i64> = None;
         let mut last_append_seq: u64 = 0;
         let mut last_stepped_tick: u64 = 0;
         let mut rf_pending: BTreeMap<u64, BTreeMap<String, [u8; COMMAND_INPUT_SIZE]>> =
@@ -1349,6 +1350,12 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
             };
             let status = gate.status();
             if status.state != State::Leader || !gate.is_open() {
+                if last_leader_term.take().is_some() {
+                    last_stepped_tick = 0;
+                    rf_pending.clear();
+                    fresh_imu.clear();
+                    *loop_tick_meta.borrow_mut() = None;
+                }
                 continue;
             }
             let Some(active_run) = status.run.clone() else {
@@ -1357,7 +1364,14 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
 
             if last_append_run.as_deref() != Some(active_run.as_str()) {
                 last_append_run = Some(active_run.clone());
+                last_leader_term = Some(status.term);
                 last_append_seq = 0;
+                last_stepped_tick = 0;
+                rf_pending.clear();
+                fresh_imu.clear();
+                *loop_tick_meta.borrow_mut() = None;
+            } else if last_leader_term != Some(status.term) {
+                last_leader_term = Some(status.term);
                 last_stepped_tick = 0;
                 rf_pending.clear();
                 fresh_imu.clear();

@@ -98,6 +98,7 @@ const HUD_NODE_LIVE_TTL_MS: u64 = 3_500;
 const HUD_ELECTION_GRACE_MS: u64 = 3_000;
 const HUD_ELECTION_GRACE_PI_115200_MS: u64 = 5_000;
 const HUD_JOIN_GRACE_MS: u64 = 1_000;
+const FT_MANEUVER_INFLIGHT_TIMEOUT_MS: u64 = 3_000;
 const XT_BLACKOUT_ALERT_MS: u64 = 2_500;
 const XT_BLACKOUT_ALERT_PI_115200_MS: u64 = 5_000;
 
@@ -698,6 +699,13 @@ fn isStaleFtLeader(
     return false;
 }
 
+fn advanceTermOnNonLeader(cur_term: i64, cur_leader: []const u8, from: []const u8, msg_term: i64) i64 {
+    if (cur_leader.len > 0 and std.mem.eql(u8, cur_leader, from) and msg_term > cur_term) {
+        return msg_term;
+    }
+    return cur_term;
+}
+
 fn isStaleXtLeader(
     same_run: bool,
     cur_leader: []const u8,
@@ -708,13 +716,13 @@ fn isStaleXtLeader(
     msg_term: i64,
     msg_followers: usize,
 ) bool {
-    if (!same_run) return false;
-    if (msg_term > 0 and cur_term > 0 and msg_term < cur_term) return true;
-    if (msg_term == cur_term and cur_leader.len > 0 and !std.mem.eql(u8, cur_leader, from) and
+    if (cur_leader.len > 0 and !std.mem.eql(u8, cur_leader, from) and
         msg_followers == 0 and cur_followers > 0 and ctrl_fresh)
     {
-        return true;
+        if (!same_run or msg_term <= cur_term) return true;
     }
+    if (!same_run) return false;
+    if (msg_term > 0 and cur_term > 0 and msg_term < cur_term) return true;
     return false;
 }
 
@@ -1496,6 +1504,8 @@ pub fn main(init: std.process.Init) !void {
     var xt_leader_elected_ms: u64 = 0;
     var last_control: ?ControlOutput = null;
     var last_control_from: SmallStr = .{};
+    var last_control_meta_seq: i64 = -1;
+    var xt_leader_from_control = false;
     var last_control_seq: i64 = 0;
     var last_control_lat_us: u64 = 0;
     var last_control_samples: u32 = 0;
@@ -1523,6 +1533,7 @@ pub fn main(init: std.process.Init) !void {
     var last_ft_mission_seq: u64 = 0;
     var ft_maneuver_inflight_ms: ?u64 = null;
     var pending_show_advance = false;
+    var pending_crash_orbit_reset = false;
     var last_ft_activity_ms: u64 = start_ms;
 
     var rf_up = true;
@@ -1749,7 +1760,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 } else {
                     if (m.term > 0 and ft_term > 0 and m.term < ft_term) continue;
-                    if (m.term > ft_term) ft_term = m.term;
+                    ft_term = advanceTermOnNonLeader(ft_term, ft_leader.slice(), from, m.term);
                     if (ft_leader.eql(from)) {
                         clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, t);
                         ft_follower_count = 0;
@@ -1791,6 +1802,9 @@ pub fn main(init: std.process.Init) !void {
                     last_ft_mission_seq = m.mission_seq;
                     ft_maneuver_inflight_ms = null;
                     show_idle_since_ms = null;
+                    if (m.mode == MODE_ORBIT) {
+                        pending_crash_orbit_reset = false;
+                    }
                     if (pending_show_advance) {
                         show_idx += 1;
                         pending_show_advance = false;
@@ -1825,6 +1839,9 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
                 if (nodeIndex(from)) |idx| ft_node_live_ms[idx] = t;
                 if (m.missions > ft_missions) ft_missions = m.missions;
+                if (m.missions > 0) {
+                    last_ft_mission_seq = @max(last_ft_mission_seq, @as(u64, @intCast(m.missions)));
+                }
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
                 if (ft_leader.eql(from)) {
                     last_ft_activity_ms = t;
@@ -1977,11 +1994,13 @@ pub fn main(init: std.process.Init) !void {
                     unpaused_since_ms = null;
                     show_idle_since_ms = null;
                     last_control_ms = null;
+                    last_control_meta_seq = -1;
                     stale_logged = false;
                     blackout_alerted = false;
                 } else if (recovered_telemetry) {
                     // Give Xt a fresh 2.5s grace window after an X-Plane or bridge telemetry outage.
                     last_control_ms = null;
+                    last_control_meta_seq = -1;
                     unpaused_since_ms = t;
                     stale_logged = false;
                 }
@@ -2021,6 +2040,7 @@ pub fn main(init: std.process.Init) !void {
                 show_idle_since_ms = null;
                 pending_rf_cmd = null;
                 pending_show_advance = false;
+                pending_crash_orbit_reset = true;
                 ft_maneuver_inflight_ms = null;
                 logError(
                     "AIRCRAFT_CRASH_RESET alt={d:.1}ft ias={d:.1}kt has_crashed={s} onground={s} — teleported to SF Bay",
@@ -2029,6 +2049,7 @@ pub fn main(init: std.process.Init) !void {
                 logCallout("[BRIDGE] >>> AIRCRAFT_CRASH_RESET — repositioned to SF Bay (9,000 ft / 350 kt) <<<", .{});
                 if (!ft_leader.isEmpty()) {
                     if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                        ft_maneuver_inflight_ms = t;
                         sendFtIssueManeuver(ft_udp, cfg.ft_addrs[ft_idx], MODE_ORBIT, 15.0, last_ft_mission_seq + 1);
                     }
                 }
@@ -2052,6 +2073,16 @@ pub fn main(init: std.process.Init) !void {
                 if (m.outlier) |bad_id| {
                     last_outlier_seq = m.seq;
                     last_outlier_node.set(bad_id);
+                    if (last_control_meta_seq == m.seq and last_control_from.eql(bad_id)) {
+                        last_control_from.clear();
+                        last_control_samples = 0;
+                        last_control_meta_seq = -1;
+                        if (xt_leader_from_control and xt_leader.eql(bad_id)) {
+                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                            xt_leader_from_control = false;
+                            hud_dirty = true;
+                        }
+                    }
                     if ((t -| last_out_disagree_log_ms) >= 2000) {
                         last_out_disagree_log_ms = t;
                         logLine("[XT-FC] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)", .{ bad_id, m.seq });
@@ -2181,8 +2212,10 @@ pub fn main(init: std.process.Init) !void {
                             if (xt_leader.isEmpty() and nodeIndex(from) != null) {
                                 xt_leader.set(from);
                                 xt_leader_elected_ms = t;
+                                xt_leader_from_control = true;
                             }
                             last_control_from.set(from);
+                            last_control_meta_seq = m.seq;
                             last_control_lat_us = m.latency_us;
                             last_control_samples = m.sample_count;
                         }
@@ -2196,6 +2229,8 @@ pub fn main(init: std.process.Init) !void {
                 const run_s = m.run orelse "-";
                 const same_run = !xt_run.isEmpty() and xt_run.eql(run_s);
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
+                    const leader_run = m.run orelse continue;
+                    if (leader_run.len == 0) continue;
                     var cur_xt_followers: usize = 0;
                     for (xt_follower_mask) |b| {
                         if (b) cur_xt_followers += 1;
@@ -2215,15 +2250,16 @@ pub fn main(init: std.process.Init) !void {
                     }
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
-                    const run_changed = !xt_run.eql(run_s);
-                    const logged_run_changed = !xt_logged_run.eql(run_s);
+                    const run_changed = !xt_run.eql(leader_run);
+                    const logged_run_changed = !xt_logged_run.eql(leader_run);
                     const leader_changed = !xt_leader.eql(from);
                     const changed = leader_changed or run_changed or logged_run_changed;
                     const followers_changed = !xt_followers.eql(f_str.slice());
                     xt_leader.set(from);
+                    xt_leader_from_control = false;
                     if (leader_changed) xt_leader_elected_ms = t;
-                    xt_run.set(run_s);
-                    xt_logged_run.set(run_s);
+                    xt_run.set(leader_run);
+                    xt_logged_run.set(leader_run);
                     if (run_changed) {
                         xt_term = m.term;
                         last_control_seq = 0;
@@ -2238,12 +2274,12 @@ pub fn main(init: std.process.Init) !void {
                         show_idle_since_ms = null;
                         logLine(
                             "[XT-FC] NEW LEADER xt-{s} run={s} followers={s} clock={s}",
-                            .{ from, run_s, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
+                            .{ from, leader_run, f_str.slice(), if (m.clock_ready) "ready" else "syncing" },
                         );
                         hud_dirty = true;
                         if (rf_up and !ft_leader.isEmpty()) {
                             if (nodeIndex(ft_leader.slice())) |ft_idx| {
-                                sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_idx], "xt", from, "leader_elected", run_s);
+                                sendFtRecordFault(ft_udp, cfg.ft_addrs[ft_idx], "xt", from, "leader_elected", leader_run);
                             }
                         }
                     } else if (followers_changed) {
@@ -2252,14 +2288,18 @@ pub fn main(init: std.process.Init) !void {
                     }
                 } else {
                     if (same_run and m.term > 0 and xt_term > 0 and m.term < xt_term) continue;
-                    if (same_run and m.term > xt_term) xt_term = m.term;
+                    if (same_run) {
+                        xt_term = advanceTermOnNonLeader(xt_term, xt_leader.slice(), from, m.term);
+                    }
                     if (xt_leader.eql(from)) {
                         clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                        xt_leader_from_control = false;
                         hud_dirty = true;
                     } else if (m.leader) |l| {
-                        if (xt_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
+                        if ((same_run or xt_run.isEmpty()) and xt_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
                             xt_leader.set(l);
                             xt_leader_elected_ms = t;
+                            xt_leader_from_control = false;
                         }
                     }
                 }
@@ -2605,6 +2645,7 @@ pub fn main(init: std.process.Init) !void {
                 logError("XT_RECOVERY_RESTART startup Xt election timeout ({d}ms) — staggered Xt restart", .{boot_age_ms});
                 logCallout("[demo] >>> XT_RECOVERY_RESTART (startup timeout {d}ms) — staggered Xt restart <<<", .{boot_age_ms});
                 clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                xt_leader_from_control = false;
                 sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, &xt_node_live_ms, t);
                 hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
                 hud_dirty = true;
@@ -2616,6 +2657,7 @@ pub fn main(init: std.process.Init) !void {
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
             clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+            xt_leader_from_control = false;
             actuator_voters = 0;
             last_control_samples = 0;
             hud_dirty = true;
@@ -2649,6 +2691,7 @@ pub fn main(init: std.process.Init) !void {
                 });
                 logCallout("[demo] >>> XT_RECOVERY_RESTART ({d}ms blackout) — staggered Xt restart <<<", .{total_ms});
                 clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                xt_leader_from_control = false;
                 sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, &xt_node_live_ms, t);
                 hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
                 hud_dirty = true;
@@ -2793,9 +2836,20 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (ft_maneuver_inflight_ms) |at| {
-            if ((t -| at) >= 1000) {
+            if ((t -| at) >= FT_MANEUVER_INFLIGHT_TIMEOUT_MS) {
                 ft_maneuver_inflight_ms = null;
                 pending_show_advance = false;
+            }
+        }
+
+        if (pending_crash_orbit_reset) {
+            show_idle_since_ms = null;
+            if (!ft_leader.isEmpty() and ft_maneuver_inflight_ms == null) {
+                if (nodeIndex(ft_leader.slice())) |ft_idx| {
+                    pending_show_advance = false;
+                    ft_maneuver_inflight_ms = t;
+                    sendFtIssueManeuver(ft_udp, cfg.ft_addrs[ft_idx], MODE_ORBIT, 15.0, last_ft_mission_seq + 1);
+                }
             }
         }
 
@@ -2803,7 +2857,7 @@ pub fn main(init: std.process.Init) !void {
         // If ORBIT/IDLE ever finds itself above 12,000 ft (up to hard_ceil 24,000 ft),
         // dispatch a standalone NOSE DIVE after a short 2.5s beat instead of idling.
         const need_dive = sim.alt_ft > 12000.0 and sim.alt_ft <= 24000.0;
-        if (control_fresh and pending_rf_cmd == null and !ft_leader.isEmpty() and (insideStartBox(sim.alt_ft) or need_dive)) {
+        if (control_fresh and !pending_crash_orbit_reset and pending_rf_cmd == null and !ft_leader.isEmpty() and (insideStartBox(sim.alt_ft) or need_dive)) {
             if (last_control) |out| {
                 if (out.phase == PHASE_IDLE) {
                     const idle_start = show_idle_since_ms orelse blk: {
@@ -3001,6 +3055,7 @@ pub fn main(init: std.process.Init) !void {
                             hud_dirty = true;
                             sendJson(dir_udp, cfg.xt_addrs[xt_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
                             clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                            xt_leader_from_control = false;
                             chaos_busy_until_ms = t + 5000;
                         }
                     },
@@ -3389,8 +3444,30 @@ test "Raft term filtering rejects deposed Ft and Xt leaders even with stale foll
     try std.testing.expect(isStaleXtLeader(true, "2", 3, 2, true, "1", 2, 2));
     // New Xt leader on same run at term 4 is accepted immediately.
     try std.testing.expect(!isStaleXtLeader(true, "2", 3, 2, true, "3", 4, 0));
-    // New non-retired Xt run resets term comparison.
-    try std.testing.expect(!isStaleXtLeader(false, "2", 9, 2, true, "1", 1, 0));
+    // Unretired 0-follower minority on a different run cannot hijack an active leader with fresh control.
+    try std.testing.expect(isStaleXtLeader(false, "2", 9, 2, true, "1", 1, 0));
+    // Different run IS accepted once old control goes stale or the new run already has a follower.
+    try std.testing.expect(!isStaleXtLeader(false, "2", 9, 2, false, "1", 1, 0));
+    try std.testing.expect(!isStaleXtLeader(false, "2", 9, 2, true, "1", 1, 1));
+}
+
+test "non-leader candidate term inflation does not poison Ft or Xt leader term" {
+    // Partitioned Ft follower "2" cycling elections to term 10 must not raise ft_term above active leader "1" at term 5.
+    var ft_term_state: i64 = 5;
+    ft_term_state = advanceTermOnNonLeader(ft_term_state, "1", "2", 10);
+    try std.testing.expectEqual(@as(i64, 5), ft_term_state);
+    try std.testing.expect(!isStaleFtLeader("1", ft_term_state, 40, 2, 100, "1", 5, 41, 2));
+
+    // When active leader "1" itself steps down to term 6, the watermark updates so delayed term 5 packets are rejected.
+    ft_term_state = advanceTermOnNonLeader(ft_term_state, "1", "1", 6);
+    try std.testing.expectEqual(@as(i64, 6), ft_term_state);
+    try std.testing.expect(isStaleFtLeader("1", ft_term_state, 40, 2, 100, "1", 5, 41, 2));
+
+    // Same invariant holds for partitioned Xt candidate "3" on the same run.
+    var xt_term_state: i64 = 4;
+    xt_term_state = advanceTermOnNonLeader(xt_term_state, "1", "3", 12);
+    try std.testing.expectEqual(@as(i64, 4), xt_term_state);
+    try std.testing.expect(!isStaleXtLeader(true, "1", xt_term_state, 2, true, "1", 4, 2));
 }
 
 test "cooldownElapsed allows immediate firing on freshly booted hosts when last_ms is zero" {

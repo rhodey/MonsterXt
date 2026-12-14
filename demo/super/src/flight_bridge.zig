@@ -413,7 +413,6 @@ pub fn main(init: std.process.Init) !void {
 
         // 2. Receive Xt super-node messages: 2-of-3 actuator vote before moving X-Plane surfaces + mirror to `demo`.
         while (sys.udpRecv(xt_udp, &udp_buf)) |pkt| {
-            sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
             defer _ = json_arena.reset(.{ .retain_with_limit = 64 * 1024 });
 
             const Out = struct {
@@ -433,115 +432,132 @@ pub fn main(init: std.process.Init) !void {
                 seq: i64 = -1,
                 output: ?Out = null,
             };
-            const m = std.json.parseFromSliceLeaky(XtCtrl, json_arena.allocator(), pkt, .{ .ignore_unknown_fields = true }) catch continue;
-            if (std.mem.eql(u8, m.type, "control")) {
-                if (m.output) |out| {
-                    const from = m.from orelse continue;
-                    const run = m.run orelse continue;
-                    const vote = actuator_voter.submit(from, run, m.seq, .{
-                        .roll = out.roll,
-                        .pitch = out.pitch,
-                        .yaw = out.yaw,
-                        .throttle = out.throttle,
-                        .mode = out.mode,
-                        .phase = out.phase,
-                        .mission_seq = out.mission_seq,
-                        .crc32 = out.crc32,
-                    });
-                    if (vote.crc_bad) {
-                        if ((t -| last_crc_warn_ms) >= 2000) {
-                            last_crc_warn_ms = t;
-                            std.debug.print(
-                                "[BRIDGE] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped\n",
-                                .{ from, m.seq },
-                            );
-                        }
-                        continue;
-                    }
-                    const outlier_node = voter_mod.firstNodeFromMask(vote.outlier_mask);
-                    if (outlier_node) |bad_id| {
-                        if ((t -| last_disagree_warn_ms) >= 2000) {
-                            last_disagree_warn_ms = t;
-                            std.debug.print(
-                                "[BRIDGE] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)\n",
-                                .{ bad_id, m.seq },
-                            );
-                        }
-                    }
-                    if (vote.apply_now) {
-                        last_control_ms = t;
-                        failsafe_last_ms = null;
-                        if (!state.paused) {
-                            xp.setYoke(vote.cmd.roll, vote.cmd.pitch, vote.cmd.yaw);
-                            xp.setThrottle(vote.cmd.throttle);
-                        }
-                        if (outlier_node) |bad_id| {
-                            sendJson(
-                                xt_udp,
-                                cfg.director_addr,
-                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":true,\"outlier\":\"{s}\"," ++
-                                    "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
-                                .{
-                                    run,
-                                    m.seq,
-                                    vote.voters,
-                                    bad_id,
-                                    vote.cmd.roll,
-                                    vote.cmd.pitch,
-                                    vote.cmd.yaw,
-                                    vote.cmd.throttle,
-                                    vote.cmd.mode,
-                                    vote.cmd.phase,
-                                    vote.cmd.mission_seq,
-                                    vote.cmd.crc32,
-                                },
-                            );
-                        } else {
-                            sendJson(
-                                xt_udp,
-                                cfg.director_addr,
-                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":true," ++
-                                    "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
-                                .{
-                                    run,
-                                    m.seq,
-                                    vote.voters,
-                                    vote.cmd.roll,
-                                    vote.cmd.pitch,
-                                    vote.cmd.yaw,
-                                    vote.cmd.throttle,
-                                    vote.cmd.mode,
-                                    vote.cmd.phase,
-                                    vote.cmd.mission_seq,
-                                    vote.cmd.crc32,
-                                },
-                            );
-                        }
-                    } else if (vote.voters >= 2) {
-                        if (outlier_node) |bad_id| {
-                            sendJson(
-                                xt_udp,
-                                cfg.director_addr,
-                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":false,\"outlier\":\"{s}\"}}",
-                                .{ run, m.seq, vote.voters, bad_id },
-                            );
-                        } else {
-                            sendJson(
-                                xt_udp,
-                                cfg.director_addr,
-                                "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":false}}",
-                                .{ run, m.seq, vote.voters },
-                            );
-                        }
-                    } else if (outlier_node) |bad_id| {
-                        sendJson(
-                            xt_udp,
-                            cfg.director_addr,
-                            "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":0,\"applied\":false,\"outlier\":\"{s}\"}}",
-                            .{ run, m.seq, bad_id },
-                        );
-                    }
+            const m = std.json.parseFromSliceLeaky(XtCtrl, json_arena.allocator(), pkt, .{ .ignore_unknown_fields = true }) catch {
+                sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
+                continue;
+            };
+            if (!std.mem.eql(u8, m.type, "control")) {
+                sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
+                continue;
+            }
+            const out = m.output orelse {
+                sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
+                continue;
+            };
+            const from = m.from orelse {
+                sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
+                continue;
+            };
+            const run = m.run orelse {
+                sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
+                continue;
+            };
+            const vote = actuator_voter.submit(from, run, m.seq, .{
+                .roll = out.roll,
+                .pitch = out.pitch,
+                .yaw = out.yaw,
+                .throttle = out.throttle,
+                .mode = out.mode,
+                .phase = out.phase,
+                .mission_seq = out.mission_seq,
+                .crc32 = out.crc32,
+            });
+            if (vote.crc_bad) {
+                if ((t -| last_crc_warn_ms) >= 2000) {
+                    last_crc_warn_ms = t;
+                    std.debug.print(
+                        "[BRIDGE] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped\n",
+                        .{ from, m.seq },
+                    );
                 }
+                sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
+                continue;
+            }
+            const outlier_node = voter_mod.firstNodeFromMask(vote.outlier_mask);
+            if (outlier_node) |bad_id| {
+                if ((t -| last_disagree_warn_ms) >= 2000) {
+                    last_disagree_warn_ms = t;
+                    std.debug.print(
+                        "[BRIDGE] ACTUATOR DISAGREE from=xt-{s} :{d} — outlier rejected (2/3 majority flying)\n",
+                        .{ bad_id, m.seq },
+                    );
+                }
+            }
+            if (vote.apply_now) {
+                last_control_ms = t;
+                failsafe_last_ms = null;
+                if (!state.paused) {
+                    xp.setYoke(vote.cmd.roll, vote.cmd.pitch, vote.cmd.yaw);
+                    xp.setThrottle(vote.cmd.throttle);
+                }
+                if (outlier_node) |bad_id| {
+                    sendJson(
+                        xt_udp,
+                        cfg.director_addr,
+                        "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":true,\"outlier\":\"{s}\"," ++
+                            "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
+                        .{
+                            run,
+                            m.seq,
+                            vote.voters,
+                            bad_id,
+                            vote.cmd.roll,
+                            vote.cmd.pitch,
+                            vote.cmd.yaw,
+                            vote.cmd.throttle,
+                            vote.cmd.mode,
+                            vote.cmd.phase,
+                            vote.cmd.mission_seq,
+                            vote.cmd.crc32,
+                        },
+                    );
+                } else {
+                    sendJson(
+                        xt_udp,
+                        cfg.director_addr,
+                        "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":true," ++
+                            "\"output\":{{\"roll\":{d},\"pitch\":{d},\"yaw\":{d},\"throttle\":{d},\"mode\":{d},\"phase\":{d},\"mission_seq\":{d},\"crc32\":{d}}}}}",
+                        .{
+                            run,
+                            m.seq,
+                            vote.voters,
+                            vote.cmd.roll,
+                            vote.cmd.pitch,
+                            vote.cmd.yaw,
+                            vote.cmd.throttle,
+                            vote.cmd.mode,
+                            vote.cmd.phase,
+                            vote.cmd.mission_seq,
+                            vote.cmd.crc32,
+                        },
+                    );
+                }
+            } else if (vote.voters >= 2) {
+                if (outlier_node) |bad_id| {
+                    sendJson(
+                        xt_udp,
+                        cfg.director_addr,
+                        "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":false,\"outlier\":\"{s}\"}}",
+                        .{ run, m.seq, vote.voters, bad_id },
+                    );
+                } else {
+                    sendJson(
+                        xt_udp,
+                        cfg.director_addr,
+                        "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":{d},\"applied\":false}}",
+                        .{ run, m.seq, vote.voters },
+                    );
+                }
+            } else if (outlier_node) |bad_id| {
+                sendJson(
+                    xt_udp,
+                    cfg.director_addr,
+                    "{{\"type\":\"actuator_voted\",\"run\":\"{s}\",\"seq\":{d},\"voters\":0,\"applied\":false,\"outlier\":\"{s}\"}}",
+                    .{ run, m.seq, bad_id },
+                );
+            }
+            if (!vote.is_outlier) {
+                sys.udpSendTo(xt_udp, pkt, cfg.director_addr);
             }
         }
 
