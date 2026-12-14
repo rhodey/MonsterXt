@@ -2,9 +2,6 @@
 
 Internal architecture, transports, supervision, recovery, and build/run reference for the 24/7 F-14 **X-Plane 12** fault-tolerance demo.
 
-- [README.md](README.md) — Project overview and the 24-fault Chaos Director menu
-- [REVIEW.md](REVIEW.md) — 5-area periodic hardening & review guide
-
 ---
 
 ## Architecture
