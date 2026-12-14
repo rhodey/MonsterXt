@@ -7,6 +7,9 @@ not lost. The Ft 3-node cluster runs Ground Control while the Xt 3-node cluster 
 Autopilot. IMU sensor readings, actuator controls, and an RF link are all simulated
 too.
 
+### Stunts
+(`ORBIT`, `ROLL`, `BARREL`, `LOOP`, `TURN`, `DIVE`)
+
 ### MonsterXt Faults (12)
 - **IMU Bad** — `+90°` roll spike on 1 Xt follower for 4 s; rejected by triplex median voting in `step.c`.
 - **IMU CRC Bad** — Flips CRC32 on 1 Xt follower's IMU stream for 4 s; dropped by `step.c` CRC32 check under `SYNC`.
