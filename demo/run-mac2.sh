@@ -77,9 +77,17 @@ if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/n
         sleep 0.1
         i=$((i + 1))
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -Eq "$pid_pat"; then
         echo "Demo did not exit within 12s; sending SIGKILL..."
         kill -KILL "$pid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 20 ]; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
     fi
 fi
 
@@ -145,7 +153,7 @@ elif [ "$stop_mode" -eq 1 ] || [ "$had_prev" -eq 1 ]; then
     echo "ERROR: ./demo/super/zig-out/bin/demo is missing; cannot run --cleanup-tmp" >&2
     exit 1
 fi
-rm -f demo.pid
+rm -f demo.pid demo.pid.tmp
 EOF
 }
 
@@ -230,9 +238,17 @@ if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/n
         sleep 0.1
         i=$((i + 1))
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -Eq "$super_pat"; then
         echo "pi${id} super-node did not exit within 5s; sending SIGKILL..."
         kill -KILL "$pid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 20 ]; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
     fi
 fi
 
@@ -477,6 +493,13 @@ stop_mode=0
 nl=$(printf '\n_')
 nl=${nl%_}
 
+case "$host" in
+    *"$nl"*)
+        echo "ERROR: host must not contain newlines" >&2
+        exit 2
+        ;;
+esac
+
 arg_count=$#
 i=0
 while [ "$i" -lt "$arg_count" ]; do
@@ -515,16 +538,20 @@ if [ "$stop_mode" -eq 1 ]; then
     remote_stop_previous 1 || stop_rc=$?
     echo "Fetching logs from $host into $caller_pwd..."
     fetch_host_rc=0
-    present=$(ssh $ssh_opts -- "$host" sh -s -- "$remote_rel" "$local_host" "$local_pwd" <<'EOF'
+    present_raw=$(ssh $ssh_opts -- "$host" sh -s -- "$remote_rel" "$local_host" "$local_pwd" <<'EOF'
 set -eu
-cd "$HOME/$1" 2>/dev/null || exit 0
-if [ "$(uname -n)" = "$2" ] && [ "$(pwd -P)" = "$3" ]; then
-    printf '%s\n' "__SAME_DIR__"
+if ! cd "$HOME/$1" 2>/dev/null; then
+    printf '%s\n' "__RUN_MAC2_NO_DIR__"
     exit 0
 fi
+if [ "$(uname -n)" = "$2" ] && [ "$(pwd -P)" = "$3" ]; then
+    printf '%s\n' "__RUN_MAC2_SAME_DIR__"
+    exit 0
+fi
+printf '%s\n' "__RUN_MAC2_READY__"
 for f in log.txt error.txt log.txt.1 error.txt.1; do
     if [ -e "$f" ]; then
-        printf '%s\n' "$f"
+        printf '__RUN_MAC2_FILE__|%s\n' "$f"
     fi
 done
 EOF
@@ -532,11 +559,17 @@ EOF
         echo "WARNING: failed to query logs from $host" >&2
         fetch_host_rc=1
         stop_rc=1
-        present=""
+        present_raw=""
     }
-    if [ "$fetch_host_rc" -eq 0 ] && [ "$present" = "__SAME_DIR__" ]; then
+    if [ "$fetch_host_rc" -eq 0 ] && printf '%s\n' "$present_raw" | grep -Fxq "__RUN_MAC2_SAME_DIR__"; then
         echo "Logs are already in $caller_pwd (same host and directory)."
+    elif [ "$fetch_host_rc" -eq 0 ] && printf '%s\n' "$present_raw" | grep -Fxq "__RUN_MAC2_NO_DIR__"; then
+        echo "Note: ~/$remote_rel not present on $host; keeping any local logs." >&2
+    elif [ "$fetch_host_rc" -eq 0 ] && ! printf '%s\n' "$present_raw" | grep -Fxq "__RUN_MAC2_READY__"; then
+        echo "WARNING: unexpected log query output from $host; keeping any local logs." >&2
+        stop_rc=1
     elif [ "$fetch_host_rc" -eq 0 ]; then
+        present=$(printf '%s\n' "$present_raw" | sed -n 's/^__RUN_MAC2_FILE__|//p')
         for f in log.txt error.txt; do
             case "
 $present
@@ -778,27 +811,40 @@ if ! kill -0 "$pid" 2>/dev/null; then
     fi
     echo '--- log.txt ---' >&2
     tail -n 30 log.txt >&2 || true
-    rm -f demo.pid
+    rm -f demo.pid demo.pid.tmp
     exit 1
 fi
 if [ -s error.txt ]; then
     echo 'WARNING: error.txt already has entries 1s after launch:' >&2
     tail -n 20 error.txt >&2 || true
 fi
-printf '%s\n%s\n%s\n' "$pid" "$(uname -n)" "$abs_dir"
+printf '__RUN_MAC2_LAUNCH__|%s|%s|%s\n' "$pid" "$(uname -n)" "$abs_dir"
 EOF
 ) || launch_rc=$?
 
+remote_pid=""
+remote_host=""
+remote_dir=""
+if [ "$launch_rc" -eq 0 ]; then
+    launch_line=$(printf '%s\n' "$launch_info" | grep '^__RUN_MAC2_LAUNCH__|' | tail -n 1 || true)
+    if [ -n "$launch_line" ]; then
+        IFS='|' read -r _launch_tag remote_pid remote_host remote_dir <<EOF
+$launch_line
+EOF
+    fi
+    if [ -z "$remote_pid" ] || [ -z "$remote_host" ] || [ -z "$remote_dir" ]; then
+        echo "ERROR: failed to parse remote launch metadata from $host; cleaning up..." >&2
+        launch_rc=1
+    fi
+fi
+
 if [ "$launch_rc" -ne 0 ]; then
+    remote_stop_previous 0 || true
     if [ "$pi_mode" -eq 1 ]; then
         stop_all_pis "$pi1_ip" "$pi2_ip" "$pi3_ip" || true
     fi
     exit "$launch_rc"
 fi
-
-remote_pid=$(printf '%s\n' "$launch_info" | sed -n '1p')
-remote_host=$(printf '%s\n' "$launch_info" | sed -n '2p')
-remote_dir=$(printf '%s\n' "$launch_info" | sed -n '3p')
 
 if [ "$remote_host" != "$local_host" ] || [ "$remote_dir" != "$local_pwd" ]; then
     rm -f "$caller_pwd/log.txt" "$caller_pwd/log.txt.1" "$caller_pwd/error.txt" "$caller_pwd/error.txt.1"

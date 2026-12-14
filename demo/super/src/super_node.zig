@@ -180,6 +180,7 @@ const SuperNode = struct {
     rogue_out_until_ms: u64 = 0,
     pending_disk_fault: DiskFault = .none,
     next_rotate_check_ms: u64 = 0,
+    log_file_tracked_fd: ?sys.fd_t = null,
     rotate_thread: ?std.Thread = null,
     rotate_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(RotateJobState.idle)),
     rotate_path_buf: [4096]u8 = @splat(0),
@@ -1464,17 +1465,20 @@ const SuperNode = struct {
         }
     }
 
-    fn ensureLogFileAppend(log_file: ?[]const u8) void {
-        const lf = log_file orelse return;
+    fn ensureLogFileAppend(self: *SuperNode) void {
+        self.log_file_tracked_fd = null;
+        const lf = self.cfg.log_file orelse return;
         if (lf.len == 0 or lf.len > 4090) return;
         var p_buf: [4096]u8 = @splat(0);
         @memcpy(p_buf[0..lf.len], lf);
         const path: [:0]const u8 = p_buf[0..lf.len :0];
         if (sys.fdMatchesPath(posix.STDERR_FILENO, path)) {
             sys.ensureAppendMode(posix.STDERR_FILENO);
+            self.log_file_tracked_fd = posix.STDERR_FILENO;
         }
         if (sys.fdMatchesPath(posix.STDOUT_FILENO, path)) {
             sys.ensureAppendMode(posix.STDOUT_FILENO);
+            if (self.log_file_tracked_fd == null) self.log_file_tracked_fd = posix.STDOUT_FILENO;
         }
     }
 
@@ -1544,6 +1548,22 @@ const SuperNode = struct {
 
         const lf = self.cfg.log_file orelse return;
         if (now < self.next_rotate_check_ms) return;
+        if (self.log_file_tracked_fd) |tfd| {
+            if (lf.len > 0 and lf.len <= 4090) {
+                var p_buf: [4096]u8 = @splat(0);
+                @memcpy(p_buf[0..lf.len], lf);
+                const path: [:0]const u8 = p_buf[0..lf.len :0];
+                if (!sys.fdMatchesPath(tfd, path)) {
+                    std.debug.print("[super-{s}-{s}] log file was moved/deleted — exiting\n", .{
+                        self.tagPrefix(), self.cfg.id,
+                    });
+                    self.sendFault("log_rotate_failed", "super-node log file moved/deleted — exiting");
+                    self.fatal_exit = true;
+                    sys.stop_requested.store(true, .release);
+                    return;
+                }
+            }
+        }
         if (lf.len == 0 or lf.len > 4090 or (logFileSize(lf) orelse 0) < max_bytes) {
             self.next_rotate_check_ms = now +| 5_000;
             return;
@@ -1686,6 +1706,7 @@ const SuperNode = struct {
         while (!sys.stop_requested.load(.acquire)) {
             const now = sys.nowMs();
             self.maybeRotateLog(now);
+            if (sys.stop_requested.load(.acquire)) break;
 
             // 1. Non-blocking child lifecycle state machine: reap, eof_grace, killing, draining_pgroup, spawn.
             if (!self.stepChildLifecycle(now)) break;
@@ -2099,7 +2120,7 @@ fn usage() noreturn {
         \\  --peer ID=uart:///dev/ttySC0@921600  Add UART peer link (repeatable)
         \\  --parent-fd FD                  Optional inherited parent lifeline pipe fd
         \\  --pi-115200                     Set MONSTERXT_PI_115200=1 for 115200-baud Pi UART tuning
-        \\  --log-file PATH                 Rotate stdout/stderr log file at 50 MiB (.1 backup)
+        \\  --log-file PATH                 Rotate stdout/stderr log file at 20 MiB (.1 backup)
         \\
     , .{});
     std.process.exit(2);
@@ -2217,7 +2238,7 @@ pub fn main(init: std.process.Init) !void {
         .prng = std.Random.DefaultPrng.init(sys.nowMs() ^ (@as(u64, cfg.bridge_bind.port) << 16)),
     };
 
-    SuperNode.ensureLogFileAppend(cfg.log_file);
+    node.ensureLogFileAppend();
 
     const run_res = node.run();
     const fatal = node.fatal_exit;
@@ -3576,4 +3597,73 @@ test "beginFinishDeadChild exit=72 crash-loop preserves crash_streak and uses 10
     try std.testing.expect(st != null);
     try std.testing.expectEqual(@as(u8, 3), node.crash_streak);
     try std.testing.expectEqual(now + 4_000, node.next_spawn_ms);
+}
+
+test "maybeRotateLogAt exits fast and alerts when tracked log file is unlinked" {
+    const gpa = std.testing.allocator;
+    const prev_stop = sys.stop_requested.swap(false, .acq_rel);
+    defer sys.stop_requested.store(prev_stop, .release);
+
+    const fault_rx = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sys.closeFd(fault_rx);
+    var sa: posix.sockaddr.in = undefined;
+    var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(fault_rx, @ptrCast(&sa), &slen));
+    const fault_port = std.mem.bigToNative(u16, sa.port);
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_missing_log_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+    _ = c.unlink(path.ptr);
+    defer _ = c.unlink(path.ptr);
+
+    const log_fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer sys.closeFd(log_fd);
+
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{
+            .kind = .xt,
+            .id = "2",
+            .out_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+            .director_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+            .log_file = p_s,
+        },
+        .bridge_udp_fd = bridge_udp,
+        .next_rotate_check_ms = 1_000,
+        .log_file_tracked_fd = log_fd,
+        .prng = std.Random.DefaultPrng.init(28),
+    };
+    defer node.deinit();
+
+    // While file exists at the tracked inode, rotation check passes cleanly without stopping.
+    node.maybeRotateLogAt(1_000, 1024 * 1024);
+    try std.testing.expect(!node.fatal_exit);
+    try std.testing.expect(!sys.stop_requested.load(.acquire));
+
+    // Delete the log file externally -> next check triggers fast-exit + fault alert without rotating.
+    try std.testing.expectEqual(@as(c_int, 0), c.unlink(path.ptr));
+    node.maybeRotateLogAt(6_000, 1024 * 1024);
+    try std.testing.expect(node.fatal_exit);
+    try std.testing.expect(sys.stop_requested.load(.acquire));
+    try std.testing.expect(node.rotate_thread == null);
+
+    var pfd: [1]posix.pollfd = .{.{ .fd = fault_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd, 200);
+    var pkt_buf: [512]u8 = undefined;
+    const pkt = sys.udpRecv(fault_rx, &pkt_buf) orelse return error.MissingRotateFault;
+    try std.testing.expect(std.mem.indexOf(u8, pkt, "\"type\":\"fault\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pkt, "\"kind\":\"log_rotate_failed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pkt, "moved/deleted") != null);
 }
