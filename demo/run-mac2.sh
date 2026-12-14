@@ -788,9 +788,9 @@ remote_dir=$(printf '%s\n' "$launch_info" | sed -n '3p')
 
 if [ "$remote_host" != "$local_host" ] || [ "$remote_dir" != "$local_pwd" ]; then
     rm -f "$caller_pwd/log.txt" "$caller_pwd/log.txt.1" "$caller_pwd/error.txt" "$caller_pwd/error.txt.1"
-    if [ "$pi_mode" -eq 1 ]; then
-        rm -f "$caller_pwd/pi1.log" "$caller_pwd/pi1.log.1" "$caller_pwd/pi2.log" "$caller_pwd/pi2.log.1" "$caller_pwd/pi3.log" "$caller_pwd/pi3.log.1"
-    fi
+fi
+if [ "$pi_mode" -eq 1 ]; then
+    rm -f "$caller_pwd/pi1.log" "$caller_pwd/pi1.log.1" "$caller_pwd/pi2.log" "$caller_pwd/pi2.log.1" "$caller_pwd/pi3.log" "$caller_pwd/pi3.log.1"
 fi
 if [ "$pi_mode" -eq 1 ]; then
     printf 'Detached demo running on %s (pid=%s) with Raspberry Pis (pi1=%s, pi2=%s, pi3=%s). Stop and fetch logs with: %s %s --stop --pi\n' \

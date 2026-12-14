@@ -29,7 +29,15 @@ const IMU_CACHE_TTL_MS: u64 = 500;
 const XT_PEER_TX_CAP_BYTES: usize = 2 * 1024 * 1024;
 const FT_PEER_TX_CAP_BYTES: usize = wire.MAX_FRAME_BYTES;
 const JSON_ARENA_RETAIN_LIMIT_BYTES: usize = 64 * 1024;
-const LOG_ROTATE_BYTES: u64 = 50 * 1024 * 1024;
+const LOG_ROTATE_BYTES: u64 = 20 * 1024 * 1024;
+
+const RotateJobState = enum(u8) {
+    idle = 0,
+    running = 1,
+    rotated = 2,
+    skipped = 3,
+    failed = 4,
+};
 
 const PeerKind = union(enum) {
     tcp: sys.SockAddrV4,
@@ -171,6 +179,10 @@ const SuperNode = struct {
     rogue_out_until_ms: u64 = 0,
     pending_disk_fault: DiskFault = .none,
     next_rotate_check_ms: u64 = 0,
+    rotate_thread: ?std.Thread = null,
+    rotate_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(RotateJobState.idle)),
+    rotate_path_buf: [4096]u8 = @splat(0),
+    rotate_path_len: usize = 0,
     prng: std.Random.DefaultPrng,
 
     // Scratch buffers reused across frames to avoid churn.
@@ -200,6 +212,10 @@ const SuperNode = struct {
 
     fn deinit(self: *SuperNode) void {
         self.stopChildGraceful();
+        if (self.rotate_thread) |t| {
+            t.join();
+            self.rotate_thread = null;
+        }
         if (self.child_lifeline) |*lp| {
             lp.close();
             self.child_lifeline = null;
@@ -1435,19 +1451,76 @@ const SuperNode = struct {
         return sys.rotateFileInPlace(path, backup, max_bytes);
     }
 
+    fn logFileSize(log_file: []const u8) ?u64 {
+        if (log_file.len == 0 or log_file.len > 4090) return null;
+        var p_buf: [4096]u8 = @splat(0);
+        @memcpy(p_buf[0..log_file.len], log_file);
+        const path: [:0]const u8 = p_buf[0..log_file.len :0];
+        return sys.getFileSize(path);
+    }
+
+    fn runRotateWorker(self: *SuperNode, max_bytes: u64) void {
+        const res = rotateLogFileAt(self.rotate_path_buf[0..self.rotate_path_len], max_bytes);
+        const next_state: RotateJobState = switch (res) {
+            .rotated => .rotated,
+            .skipped => .skipped,
+            .failed => .failed,
+        };
+        self.rotate_state.store(@intFromEnum(next_state), .release);
+    }
+
     fn maybeRotateLog(self: *SuperNode, now: u64) void {
-        const lf = self.cfg.log_file orelse return;
-        if (now < self.next_rotate_check_ms) return;
-        switch (rotateLogFileAt(lf, LOG_ROTATE_BYTES)) {
-            .skipped, .rotated => self.next_rotate_check_ms = now +| 5_000,
+        self.maybeRotateLogAt(now, LOG_ROTATE_BYTES);
+    }
+
+    fn maybeRotateLogAt(self: *SuperNode, now: u64, max_bytes: u64) void {
+        const job: RotateJobState = @enumFromInt(self.rotate_state.load(.acquire));
+        switch (job) {
+            .running => return,
+            .rotated, .skipped => {
+                if (self.rotate_thread) |t| {
+                    t.join();
+                    self.rotate_thread = null;
+                }
+                self.rotate_state.store(@intFromEnum(RotateJobState.idle), .release);
+                self.next_rotate_check_ms = now +| 5_000;
+                return;
+            },
             .failed => {
+                if (self.rotate_thread) |t| {
+                    t.join();
+                    self.rotate_thread = null;
+                }
+                self.rotate_state.store(@intFromEnum(RotateJobState.idle), .release);
                 std.debug.print("[super-{s}-{s}] warning: log rotation failed; retrying in 60s\n", .{
                     self.tagPrefix(), self.cfg.id,
                 });
                 self.sendFault("log_rotate_failed", "super-node log rotation failed; retrying in 60s");
                 self.next_rotate_check_ms = now +| 60_000;
+                return;
             },
+            .idle => {},
         }
+
+        const lf = self.cfg.log_file orelse return;
+        if (now < self.next_rotate_check_ms) return;
+        if (lf.len == 0 or lf.len > 4090 or (logFileSize(lf) orelse 0) < max_bytes) {
+            self.next_rotate_check_ms = now +| 5_000;
+            return;
+        }
+
+        @memcpy(self.rotate_path_buf[0..lf.len], lf);
+        self.rotate_path_len = lf.len;
+        self.rotate_state.store(@intFromEnum(RotateJobState.running), .release);
+        self.rotate_thread = std.Thread.spawn(.{}, runRotateWorker, .{ self, max_bytes }) catch {
+            self.rotate_state.store(@intFromEnum(RotateJobState.idle), .release);
+            std.debug.print("[super-{s}-{s}] warning: log rotation failed; retrying in 60s\n", .{
+                self.tagPrefix(), self.cfg.id,
+            });
+            self.sendFault("log_rotate_failed", "super-node log rotation thread spawn failed; retrying in 60s");
+            self.next_rotate_check_ms = now +| 60_000;
+            return;
+        };
     }
 
     fn stepChildLifecycle(self: *SuperNode, now: u64) bool {
@@ -3329,4 +3402,66 @@ test "tryStartPeerConnect reports sustained UART open failures to director with 
     _ = try posix.poll(&pfd2, 200);
     const pkt2 = sys.udpRecv(fault_rx, &buf) orelse return error.MissingUartOpenRepeatFault;
     try std.testing.expect(std.mem.indexOf(u8, pkt2, "\"kind\":\"uart_open_failed\"") != null);
+}
+
+test "maybeRotateLogAt skips background thread below threshold and rotates asynchronously above threshold" {
+    const gpa = std.testing.allocator;
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    var b_buf: [96]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_async_rot_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+    const b_s = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "/tmp/mxt_async_rot_{d}.log.1", .{pid});
+    b_buf[b_s.len] = 0;
+    const backup: [:0]const u8 = b_buf[0..b_s.len :0];
+    _ = c.unlink(path.ptr);
+    _ = c.unlink(backup.ptr);
+    defer _ = c.unlink(path.ptr);
+    defer _ = c.unlink(backup.ptr);
+
+    const fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer sys.closeFd(fd);
+    sys.ensureAppendMode(fd);
+    const payload = "0123456789abcdef";
+    try std.testing.expectEqual(@as(isize, payload.len), c.write(fd, payload.ptr, payload.len));
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{
+            .kind = .xt,
+            .id = "1",
+            .log_file = p_s,
+        },
+        .bridge_udp_fd = bridge_udp,
+        .next_rotate_check_ms = 1_000,
+        .prng = std.Random.DefaultPrng.init(25),
+    };
+    defer node.deinit();
+
+    // Below threshold: fast stat only, no background thread spawned, next check in 5s.
+    node.maybeRotateLogAt(1_000, payload.len + 1);
+    try std.testing.expect(node.rotate_thread == null);
+    try std.testing.expectEqual(@as(u64, 6_000), node.next_rotate_check_ms);
+
+    // At/above threshold: spawns background rotation worker, completes asynchronously, joins cleanly.
+    node.maybeRotateLogAt(6_000, payload.len);
+    try std.testing.expect(node.rotate_thread != null);
+    var tries: usize = 0;
+    while (node.rotate_thread != null and tries < 200) : (tries += 1) {
+        sys.sleepMs(5);
+        node.maybeRotateLogAt(6_010 + tries * 5, payload.len);
+    }
+    try std.testing.expect(node.rotate_thread == null);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(RotateJobState.idle)), node.rotate_state.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, 0), sys.getFileSize(path));
+    try std.testing.expectEqual(@as(?u64, payload.len), sys.getFileSize(backup));
 }
