@@ -99,6 +99,7 @@ pub const StreamBuf = struct {
 
     pub const SHRINK_THRESHOLD_BYTES: usize = 256 * 1024;
     pub const SHRINK_TAIL_LIMIT_BYTES: usize = 4096;
+    pub const STREAM_READ_BUDGET_BYTES: usize = 512 * 1024;
     pub const UART_RX_MAX_BYTES: usize = MAX_UART_FRAME_BYTES * 2;
     pub const UART_READ_BUDGET_BYTES: usize = 64 * 1024;
 
@@ -180,7 +181,7 @@ pub const StreamBuf = struct {
     /// Returns `.eof` if the peer closed cleanly (after appending any available bytes to `rx`),
     /// or `.err` on read/overflow error.
     pub fn readFromFd(self: *StreamBuf, alloc: std.mem.Allocator, fd: sys.fd_t) ReadStatus {
-        return self.readFromFdOpts(alloc, fd, false, MAX_FRAME_BYTES * 2, null);
+        return self.readFromFdOpts(alloc, fd, false, MAX_FRAME_BYTES * 2, STREAM_READ_BUDGET_BYTES);
     }
 
     /// Drain available bytes from a non-blocking UART tty fd into `rx` with a UART-sized cap
@@ -557,4 +558,81 @@ test "StreamBuf sliding cursors handle multi-frame bursts, partial writes, and U
     const st1 = uart_buf.readFromUartFd(gpa, uart_sp.child);
     try std.testing.expectEqual(StreamBuf.ReadStatus.ok, st1);
     try std.testing.expect(uart_buf.rxLen() <= StreamBuf.UART_READ_BUDGET_BYTES);
+}
+
+test "readFromFd enforces per-call budget and streams frames cleanly without overflowing rx" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 512 * 1024), StreamBuf.STREAM_READ_BUDGET_BYTES);
+
+    // 1. Small explicit budget on a pre-filled SocketPair stops at the budget and still yields all frames.
+    var sp = try sys.SocketPair.open();
+    defer sp.close();
+
+    var tx_buf: StreamBuf = .{};
+    defer tx_buf.deinit(gpa);
+    var payload: [508]u8 = undefined;
+    for (0..8) |i| {
+        @memset(&payload, @as(u8, @intCast('A' + i)));
+        try tx_buf.pushLenFrame(gpa, &payload);
+    }
+    try std.testing.expectEqual(@as(usize, 4096), tx_buf.txLen());
+    try std.testing.expect(tx_buf.flushToFd(sp.parent));
+    try std.testing.expectEqual(@as(usize, 0), tx_buf.txLen());
+    sys.closeFd(sp.parent);
+    sp.parent = -1;
+
+    var rx_buf: StreamBuf = .{};
+    defer rx_buf.deinit(gpa);
+    try std.testing.expectEqual(
+        StreamBuf.ReadStatus.ok,
+        rx_buf.readFromFdOpts(gpa, sp.child, false, MAX_FRAME_BYTES * 2, 1024),
+    );
+    try std.testing.expectEqual(@as(usize, 1024), rx_buf.rxLen());
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var popped: usize = 0;
+    while (true) {
+        const st = rx_buf.readFromFdOpts(gpa, sp.child, false, MAX_FRAME_BYTES * 2, 1024);
+        while (try rx_buf.popLenFrame(gpa, &out)) {
+            try std.testing.expectEqual(@as(usize, 508), out.items.len);
+            try std.testing.expectEqual(@as(u8, @intCast('A' + popped)), out.items[0]);
+            popped += 1;
+        }
+        rx_buf.maybeShrink(gpa);
+        if (st == .eof) break;
+        try std.testing.expectEqual(StreamBuf.ReadStatus.ok, st);
+    }
+    try std.testing.expectEqual(@as(usize, 8), popped);
+    try std.testing.expectEqual(@as(usize, 0), rx_buf.rxLen());
+
+    // 2. Interleaved multi-frame streaming through production readFromFd() drains and shrinks cleanly.
+    var sp2 = try sys.SocketPair.open();
+    defer sp2.close();
+    var rx2: StreamBuf = .{};
+    defer rx2.deinit(gpa);
+    var big_payload: [4092]u8 = @splat(0x3C);
+    var streamed_out: usize = 0;
+    for (0..12) |i| {
+        big_payload[0] = @intCast(i);
+        try tx_buf.pushLenFrame(gpa, &big_payload);
+        try std.testing.expect(tx_buf.flushToFd(sp2.parent));
+        try std.testing.expectEqual(StreamBuf.ReadStatus.ok, rx2.readFromFd(gpa, sp2.child));
+        while (try rx2.popLenFrame(gpa, &out)) {
+            try std.testing.expectEqual(@as(usize, 4092), out.items.len);
+            try std.testing.expectEqual(@as(u8, @intCast(streamed_out)), out.items[0]);
+            streamed_out += 1;
+        }
+        rx2.maybeShrink(gpa);
+    }
+    sys.closeFd(sp2.parent);
+    sp2.parent = -1;
+    const eof_st = rx2.readFromFd(gpa, sp2.child);
+    try std.testing.expectEqual(StreamBuf.ReadStatus.eof, eof_st);
+    while (try rx2.popLenFrame(gpa, &out)) {
+        streamed_out += 1;
+    }
+    rx2.maybeShrink(gpa);
+    try std.testing.expectEqual(@as(usize, 12), streamed_out);
+    try std.testing.expectEqual(@as(usize, 0), rx2.rxLen());
 }

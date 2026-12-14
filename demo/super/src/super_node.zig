@@ -152,6 +152,7 @@ const SuperNode = struct {
     // Cluster peer links (outbound TCP or full-duplex UART) + inbound TCP peers.
     peers: std.ArrayList(PeerLink) = .empty,
     inbounds: std.ArrayList(InboundTcp) = .empty,
+    inbounds_gen: u64 = 0,
 
     // Cached peripheral state served on embedded-style POLL_REQ from the child.
     latest_imu_buf: [2048]u8 = undefined,
@@ -576,6 +577,7 @@ const SuperNode = struct {
             inb.buf.deinit(self.alloc);
         }
         self.inbounds.clearRetainingCapacity();
+        self.inbounds_gen +%= 1;
     }
 
     /// Sudden power-pull simulation (SIGKILL child process group immediately, non-blocking reap).
@@ -620,17 +622,24 @@ const SuperNode = struct {
     /// `TAG_OUT_SEND` (e.g. final shutdown faults) to `out_addr` without replying or touching peers.
     /// Returns false once the socket hits EOF/error/corrupt framing.
     fn drainChildOutOnly(self: *SuperNode, fd: sys.fd_t) bool {
-        const read_st = self.child_buf.readFromFd(self.alloc, fd);
-        if (read_st == .err) return false;
-        while (true) {
-            const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch return false;
-            if (!got) break;
-            const raw = self.frame_scratch.items;
-            if (raw.len > 1 and raw[0] == wire.TAG_OUT_SEND) {
-                sys.udpSendTo(self.bridge_udp_fd, raw[1..], self.outSendDest(raw[1..]));
+        var passes: usize = 0;
+        while (passes < 4) : (passes += 1) {
+            const prev_rx = self.child_buf.rxLen();
+            const read_st = self.child_buf.readFromFd(self.alloc, fd);
+            if (read_st == .err) return false;
+            const got_bytes = self.child_buf.rxLen() > prev_rx;
+            while (true) {
+                const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch return false;
+                if (!got) break;
+                const raw = self.frame_scratch.items;
+                if (raw.len > 1 and raw[0] == wire.TAG_OUT_SEND) {
+                    sys.udpSendTo(self.bridge_udp_fd, raw[1..], self.outSendDest(raw[1..]));
+                }
             }
+            if (read_st != .ok) return false;
+            if (!got_bytes) return true;
         }
-        return read_st == .ok;
+        return true;
     }
 
     fn stopChildGraceful(self: *SuperNode) void {
@@ -1730,7 +1739,7 @@ const SuperNode = struct {
                 if (p.connecting) {
                     if (p.pfd_idx) |pi| {
                         const pfd = pollfds[pi];
-                        if (pfd.fd == fd and (pfd.revents & (posix.POLL.OUT | posix.POLL.ERR | posix.POLL.HUP)) != 0) {
+                        if (pfd.fd == fd and (pfd.revents & (posix.POLL.OUT | posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) {
                             if (sys.tcpConnectOk(fd)) {
                                 p.connecting = false;
                                 p.connect_start_ms = 0;
@@ -1848,6 +1857,7 @@ const SuperNode = struct {
     }
 
     fn serviceInbounds(self: *SuperNode, pollfds: []const posix.pollfd, now: u64) void {
+        const inbounds_gen = self.inbounds_gen;
         var idx: usize = 0;
         while (idx < self.inbounds.items.len) {
             var inb = &self.inbounds.items[idx];
@@ -1882,7 +1892,7 @@ const SuperNode = struct {
                 inb.last_rx_ms = now;
             }
             var dead = (inb_read_st == .eof);
-            var child_dropped = false;
+            var inbounds_reset = false;
             while (true) {
                 const got = inb.buf.popLenFrame(self.alloc, &self.frame_scratch) catch {
                     dead = true;
@@ -1900,9 +1910,9 @@ const SuperNode = struct {
                             const had_child = (self.child_fd != null);
                             if (had_child) {
                                 self.deliverToChild(cluster_frame);
-                                if (self.child_fd == null) {
-                                    // deliverToChild may have aborted/killed the child and reset `self.inbounds`.
-                                    child_dropped = true;
+                                if (self.inbounds_gen != inbounds_gen) {
+                                    // deliverToChild reset `self.inbounds` (e.g. abortChildLink -> beginKillChild).
+                                    inbounds_reset = true;
                                     break;
                                 }
                             }
@@ -1910,7 +1920,7 @@ const SuperNode = struct {
                     }
                 }
             }
-            if (child_dropped) break;
+            if (inbounds_reset) break;
             inb.buf.maybeShrink(self.alloc);
             if (dead) {
                 sys.closeFd(inb.fd);
@@ -3145,4 +3155,101 @@ test "child_kill_timeout keeps standalone node alive with rate-limited alerts an
     _ = try posix.poll(&pfd2, 200);
     const pkt2 = sys.udpRecv(fault_rx, &buf) orelse return error.MissingSupervisedKillTimeoutFault;
     try std.testing.expect(std.mem.indexOf(u8, pkt2, "\"kind\":\"child_kill_timeout\"") != null);
+}
+
+test "serviceInbounds shrinks buffers and closes EOF peers when deliverToChild enters eof_grace" {
+    const gpa = std.testing.allocator;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1" },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(23),
+    };
+    defer node.deinit();
+
+    const dummy = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const dummy_pid = dummy.id orelse return error.SpawnNoPid;
+
+    // 1. Open inbound with oversized rx capacity: deliverToChild hits EPIPE -> eof_grace
+    //    without resetting inbounds, and serviceInbounds must still maybeShrink the inbound rx buf.
+    var child_sp1 = try sys.SocketPair.open();
+    defer child_sp1.close();
+    sys.closeFd(child_sp1.child);
+    child_sp1.child = -1;
+    node.child_fd = child_sp1.parent;
+    child_sp1.parent = -1;
+    node.child_pid = dummy_pid;
+    node.child_state = .running;
+
+    var in_sp1 = try sys.SocketPair.open();
+    defer in_sp1.close();
+    var tx_tmp: wire.StreamBuf = .{};
+    defer tx_tmp.deinit(gpa);
+    try tx_tmp.pushLenFrame(gpa, &.{ 1, '2', 'h', 'i' });
+    try std.testing.expect(tx_tmp.flushToFd(in_sp1.parent));
+
+    var inb1 = InboundTcp{
+        .fd = in_sp1.child,
+        .last_rx_ms = 10_000,
+        .pfd_idx = 0,
+    };
+    in_sp1.child = -1;
+    try inb1.buf.rx.ensureTotalCapacity(gpa, wire.StreamBuf.SHRINK_THRESHOLD_BYTES + 4096);
+    try node.inbounds.append(gpa, inb1);
+
+    const pollfds_one = [_]posix.pollfd{
+        .{ .fd = node.inbounds.items[0].fd, .events = posix.POLL.IN, .revents = posix.POLL.IN },
+    };
+    node.serviceInbounds(&pollfds_one, 10_000);
+    try std.testing.expectEqual(ChildState.eof_grace, node.child_state);
+    try std.testing.expectEqual(@as(?sys.fd_t, null), node.child_fd);
+    try std.testing.expectEqual(@as(usize, 1), node.inbounds.items.len);
+    try std.testing.expect(node.inbounds.items[0].buf.rx.capacity <= wire.StreamBuf.SHRINK_TAIL_LIMIT_BYTES);
+
+    // 2. When the first inbound hits EOF after deliverToChild -> eof_grace, serviceInbounds
+    //    must close & remove the EOF socket immediately and still service subsequent inbounds.
+    var child_sp2 = try sys.SocketPair.open();
+    defer child_sp2.close();
+    sys.closeFd(child_sp2.child);
+    child_sp2.child = -1;
+    node.child_fd = child_sp2.parent;
+    child_sp2.parent = -1;
+    node.child_state = .running;
+
+    var in_sp_eof = try sys.SocketPair.open();
+    defer in_sp_eof.close();
+    try tx_tmp.pushLenFrame(gpa, &.{ 1, '3', 'o', 'k' });
+    try std.testing.expect(tx_tmp.flushToFd(in_sp_eof.parent));
+    sys.closeFd(in_sp_eof.parent);
+    in_sp_eof.parent = -1;
+
+    node.inbounds.items[0].pfd_idx = 0;
+    const kept_fd = node.inbounds.items[0].fd;
+    const eof_inb = InboundTcp{
+        .fd = in_sp_eof.child,
+        .last_rx_ms = 20_000,
+        .pfd_idx = 1,
+    };
+    in_sp_eof.child = -1;
+    // Place the EOF socket at index 1 and the already-open socket at index 0, then trigger EOF
+    // via deliverToChild on index 1 -> swapped/removed cleanly without disturbing kept_fd.
+    try node.inbounds.append(gpa, eof_inb);
+
+    const pollfds_two = [_]posix.pollfd{
+        .{ .fd = kept_fd, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = node.inbounds.items[1].fd, .events = posix.POLL.IN, .revents = posix.POLL.IN | posix.POLL.HUP },
+    };
+    node.serviceInbounds(&pollfds_two, 20_000);
+    try std.testing.expectEqual(ChildState.eof_grace, node.child_state);
+    try std.testing.expectEqual(@as(usize, 1), node.inbounds.items.len);
+    try std.testing.expectEqual(kept_fd, node.inbounds.items[0].fd);
 }

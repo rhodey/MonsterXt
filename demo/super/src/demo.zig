@@ -1355,6 +1355,7 @@ pub fn main(init: std.process.Init) !void {
     var gcs_dir_name: ?[]const u8 = null;
     defer {
         stopAll(spawned.items);
+        lifeline.close();
         spawned.deinit(alloc);
         waitNodeLocksReleased(gcs_dir_name, super_slots[0..super_slot_count], has_local_xt, 2_200);
         cleanupDemoTmpDirs(io, has_local_xt);
