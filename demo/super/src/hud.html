@@ -768,6 +768,11 @@
         roleTxt = 'FLW';
         detailTxt = hasNote ? n.note : defaultFollowerText;
         detailWarn = hasNote;
+      } else if (n.role === 'electing') {
+        dotClass += hasNote ? 'warn' : 'follower';
+        roleTxt = hasNote ? 'REC' : 'ELC';
+        detailTxt = hasNote ? n.note : 'electing';
+        detailWarn = hasNote;
       } else {
         const isRecovering = hasNote && n.note !== 'down' && n.note !== 'killed';
         dotClass += isRecovering ? 'warn' : 'offline';

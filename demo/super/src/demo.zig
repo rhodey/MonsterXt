@@ -94,6 +94,9 @@ const BRIDGE_HANG_BOOT_TICKS: u32 = 20; // 10.0s active boot grace
 const HEALTHY_RESET_TICKS: u32 = 20; // 10.0s active healthy time resets crash_streak
 const CHILD_UNREAPABLE_LOG_TICKS: u32 = 10; // 5.0s active time unreapable after SIGKILL
 const CHILD_KILL_RETRY_MS: u64 = 250;
+const HUD_NODE_LIVE_TTL_MS: u64 = 3_500;
+const HUD_ELECTION_GRACE_MS: u64 = 3_000;
+const HUD_JOIN_GRACE_MS: u64 = 1_000;
 
 fn modeName(mode: u32) []const u8 {
     return switch (mode) {
@@ -443,6 +446,33 @@ fn setFollowerMask(mask: *[3]bool, list: []const []const u8) void {
     }
 }
 
+fn clearClusterLeader(
+    leader: *SmallStr,
+    followers: *SmallStr,
+    mask: *[3]bool,
+    lost_ms: *u64,
+    now_ms: u64,
+) void {
+    if (!leader.isEmpty()) lost_ms.* = now_ms;
+    leader.clear();
+    followers.clear();
+    mask.* = .{ false, false, false };
+}
+
+fn markFollowersLive(live_ms: *[3]u64, list: []const []const u8, now_ms: u64) void {
+    for (list) |item| {
+        if (nodeIndex(item)) |idx| live_ms[idx] = now_ms;
+    }
+}
+
+fn nodeLiveMask(live_ms: [3]u64, now_ms: u64) [3]bool {
+    var out: [3]bool = .{ false, false, false };
+    for (live_ms, 0..) |at, idx| {
+        out[idx] = at > 0 and (now_ms -| at) < HUD_NODE_LIVE_TTL_MS;
+    }
+    return out;
+}
+
 fn formatLogLine(buf: *[512]u8, comptime fmt: []const u8, args: anytype) []const u8 {
     var ts: [11]u8 = undefined;
     var w: std.Io.Writer = .fixed(buf);
@@ -481,11 +511,17 @@ const HudSnapshotArgs = struct {
     active_dir: f32,
     ft_leader: []const u8,
     ft_followers: [3]bool,
+    ft_live: [3]bool = .{ false, false, false },
+    ft_leader_lost_ms: u64 = 0,
+    ft_leader_elected_ms: u64 = 0,
     ft_seq: i64,
     ft_missions: i64,
     ft_notes: *const [3]hud_mod.NodeNote,
     xt_leader: []const u8,
     xt_followers: [3]bool,
+    xt_live: [3]bool = .{ false, false, false },
+    xt_leader_lost_ms: u64 = 0,
+    xt_leader_elected_ms: u64 = 0,
     xt_seq: i64,
     xt_lat_us: u64,
     xt_imu: u32,
@@ -498,20 +534,30 @@ fn writeClusterNodesJson(
     w: *std.Io.Writer,
     leader: []const u8,
     followers: [3]bool,
+    live: [3]bool,
     notes: *const [3]hud_mod.NodeNote,
+    leader_lost_ms: u64,
+    leader_elected_ms: u64,
     now_ms: u64,
 ) std.Io.Writer.Error!void {
+    const in_election_grace = leader.len == 0 and (now_ms -| leader_lost_ms) < HUD_ELECTION_GRACE_MS;
+    const in_join_grace = leader.len > 0 and leader_elected_ms > 0 and (now_ms -| leader_elected_ms) < HUD_JOIN_GRACE_MS;
     try w.writeByte('[');
     for (NODE_IDS, 0..) |id, idx| {
         if (idx > 0) try w.writeByte(',');
+        const note = notes[idx].slice(now_ms);
         const role: []const u8 = if (leader.len > 0 and std.mem.eql(u8, leader, id))
             "leader"
         else if (followers[idx])
             "follower"
+        else if (in_election_grace and live[idx])
+            "electing"
+        else if (in_join_grace and live[idx] and note.len == 0)
+            "follower"
         else
             "offline";
         try w.print("{{\"id\":\"{s}\",\"role\":\"{s}\",\"note\":", .{ id, role });
-        try hud_mod.writeJsonEscaped(w, notes[idx].slice(now_ms));
+        try hud_mod.writeJsonEscaped(w, note);
         try w.writeByte('}');
     }
     try w.writeByte(']');
@@ -550,13 +596,13 @@ fn formatHudSnapshot(buf: []u8, a: HudSnapshotArgs, logs: *const hud_mod.LogRing
             a.ft_missions,
         },
     ) catch return null;
-    writeClusterNodesJson(&w, a.ft_leader, a.ft_followers, a.ft_notes, a.now_ms) catch return null;
+    writeClusterNodesJson(&w, a.ft_leader, a.ft_followers, a.ft_live, a.ft_notes, a.ft_leader_lost_ms, a.ft_leader_elected_ms, a.now_ms) catch return null;
 
     w.print(
         "}},\"xt\":{{\"seq\":{d},\"lat_ms\":{d:.2},\"imu\":{d},\"out\":{d},\"nodes\":",
         .{ a.xt_seq, lat_ms, a.xt_imu, a.xt_out },
     ) catch return null;
-    writeClusterNodesJson(&w, a.xt_leader, a.xt_followers, a.xt_notes, a.now_ms) catch return null;
+    writeClusterNodesJson(&w, a.xt_leader, a.xt_followers, a.xt_live, a.xt_notes, a.xt_leader_lost_ms, a.xt_leader_elected_ms, a.now_ms) catch return null;
 
     if (a.toast.isActive(a.now_ms)) {
         w.print("}},\"toast\":{{\"active\":true,\"kind\":\"{s}\",\"title\":", .{a.toast.kind.str()}) catch return null;
@@ -674,7 +720,14 @@ fn cooldownElapsed(now_ms: u64, last_ms: u64, cooldown_ms: u64) bool {
     return last_ms == 0 or (now_ms -| last_ms) >= cooldown_ms;
 }
 
-fn sendStaggeredXtRestart(dir_udp: sys.fd_t, xt_addrs: [3]sys.SockAddrV4, xt_node_notes: *[3]hud_mod.NodeNote, t: u64) void {
+fn sendStaggeredXtRestart(
+    dir_udp: sys.fd_t,
+    xt_addrs: [3]sys.SockAddrV4,
+    xt_node_notes: *[3]hud_mod.NodeNote,
+    xt_node_live_ms: *[3]u64,
+    t: u64,
+) void {
+    xt_node_live_ms.* = .{ 0, 0, 0 };
     for (xt_addrs, 0..) |addr, x_idx| {
         const delay_ms: u64 = 500 + x_idx * 700;
         sendJson(dir_udp, addr, "{{\"type\":\"kill_node\",\"restart_ms\":{d}}}", .{delay_ms});
@@ -1382,6 +1435,9 @@ pub fn main(init: std.process.Init) !void {
     var xt_followers: SmallStr = .{};
     var xt_follower_mask: [3]bool = .{ false, false, false };
     var xt_node_notes: [3]hud_mod.NodeNote = @splat(.{});
+    var xt_node_live_ms: [3]u64 = .{ 0, 0, 0 };
+    var xt_leader_lost_ms: u64 = start_ms;
+    var xt_leader_elected_ms: u64 = 0;
     var last_control: ?ControlOutput = null;
     var last_control_from: SmallStr = .{};
     var last_control_seq: i64 = 0;
@@ -1402,6 +1458,9 @@ pub fn main(init: std.process.Init) !void {
     var ft_followers: SmallStr = .{};
     var ft_follower_mask: [3]bool = .{ false, false, false };
     var ft_node_notes: [3]hud_mod.NodeNote = @splat(.{});
+    var ft_node_live_ms: [3]u64 = .{ 0, 0, 0 };
+    var ft_leader_lost_ms: u64 = start_ms;
+    var ft_leader_elected_ms: u64 = 0;
     var ft_follower_count: usize = 0;
     var ft_missions: i64 = 0;
     var ft_seq: i64 = 0;
@@ -1585,6 +1644,7 @@ pub fn main(init: std.process.Init) !void {
             const from = m.from orelse "?";
 
             if (std.mem.eql(u8, m.type, "ft_change")) {
+                if (nodeIndex(from)) |idx| ft_node_live_ms[idx] = t;
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
                     if (isStaleFtLeader(
                         ft_leader.slice(),
@@ -1609,6 +1669,7 @@ pub fn main(init: std.process.Init) !void {
                     ft_leader.set(from);
                     ft_followers = f_str;
                     setFollowerMask(&ft_follower_mask, m.followers);
+                    markFollowersLive(&ft_node_live_ms, m.followers, t);
                     ft_follower_count = m.followers.len;
                     if (m.seq > ft_seq) ft_seq = m.seq;
                     if (ft_blackout_alerted) {
@@ -1621,6 +1682,7 @@ pub fn main(init: std.process.Init) !void {
                         ft_blackout_alerted = false;
                     }
                     if (leader_changed) {
+                        ft_leader_elected_ms = t;
                         ft_maneuver_inflight_ms = null;
                         pending_show_advance = false;
                         logLine("[FT-GCS] NEW LEADER ft-{s} seq={d} followers={s}", .{ from, m.seq, f_str.slice() });
@@ -1633,18 +1695,19 @@ pub fn main(init: std.process.Init) !void {
                     if (m.term > 0 and ft_term > 0 and m.term < ft_term) continue;
                     if (m.term > ft_term) ft_term = m.term;
                     if (ft_leader.eql(from)) {
-                        ft_leader.clear();
+                        clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, t);
                         ft_follower_count = 0;
-                        ft_follower_mask = .{ false, false, false };
                         hud_dirty = true;
                     } else if (m.leader) |l| {
                         if (ft_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
                             ft_leader.set(l);
+                            ft_leader_elected_ms = t;
                         }
                     }
                 }
             } else if (std.mem.eql(u8, m.type, "maneuver_committed")) {
                 if (m.mission_seq == 0) continue;
+                if (nodeIndex(from)) |idx| ft_node_live_ms[idx] = t;
                 if (ft_leader.eql(from)) {
                     last_ft_activity_ms = t;
                     ft_recovery_attempts = 0;
@@ -1704,6 +1767,7 @@ pub fn main(init: std.process.Init) !void {
                     pending_rf_cmd = rf_cmd;
                 }
             } else if (std.mem.eql(u8, m.type, "black_box_stats")) {
+                if (nodeIndex(from)) |idx| ft_node_live_ms[idx] = t;
                 if (m.missions > ft_missions) ft_missions = m.missions;
                 if (m.ft_seq > ft_seq) ft_seq = m.ft_seq;
                 if (ft_leader.eql(from)) {
@@ -1796,13 +1860,21 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, m.type, "super_hb")) {
                 const k = m.kind orelse "";
                 const sid = m.id orelse "";
+                var matched_local = false;
                 for (super_slots[0..super_slot_count]) |*slot| {
                     if (std.mem.eql(u8, slot.kind, k) and std.mem.eql(u8, slot.id, sid)) {
+                        matched_local = true;
                         const cur_pid = spawned.items[slot.spawned_idx];
                         if (cur_pid <= 0 or slot.killing or m.super_pid != cur_pid) break;
                         slot.hb_seen_this_tick = true;
                         slot.silent_ticks = 0;
                         slot.gate_open = m.gate_open;
+                        const live_at: u64 = if (m.gate_open) t else 0;
+                        if (std.mem.eql(u8, k, "xt")) {
+                            xt_node_live_ms[slot.idx] = live_at;
+                        } else if (std.mem.eql(u8, k, "ft")) {
+                            ft_node_live_ms[slot.idx] = live_at;
+                        }
                         if (m.child_pid > 0) {
                             slot.last_child_pid = m.child_pid;
                             slot.pgroup_wait_since_ms = 0;
@@ -1814,6 +1886,11 @@ pub fn main(init: std.process.Init) !void {
                             slot.healthy_ticks = 0;
                         }
                         break;
+                    }
+                }
+                if (!matched_local and cfg.external_xt_spec != null and std.mem.eql(u8, k, "xt")) {
+                    if (nodeIndex(sid)) |idx| {
+                        xt_node_live_ms[idx] = if (m.gate_open) t else 0;
                     }
                 }
                 continue;
@@ -1983,6 +2060,7 @@ pub fn main(init: std.process.Init) !void {
                             }
                             continue;
                         }
+                        if (nodeIndex(from)) |idx| xt_node_live_ms[idx] = t;
                         if (voter_mod.firstNodeFromMask(vote.outlier_mask)) |bad_id| {
                             if ((t -| last_out_disagree_log_ms) >= 2000) {
                                 last_out_disagree_log_ms = t;
@@ -2024,6 +2102,7 @@ pub fn main(init: std.process.Init) !void {
                         if (m.sample_count > 0 and vote.voters > 0 and !vote.is_outlier) {
                             if (xt_leader.isEmpty() and nodeIndex(from) != null) {
                                 xt_leader.set(from);
+                                xt_leader_elected_ms = t;
                             }
                             last_control_from.set(from);
                             last_control_lat_us = m.latency_us;
@@ -2040,10 +2119,12 @@ pub fn main(init: std.process.Init) !void {
                             continue;
                         }
                         if (run_s.len > 0 and synth_voter.isRetiredRun(run_s)) continue;
+                        if (nodeIndex(from)) |idx| xt_node_live_ms[idx] = t;
                         const is_known_outlier = (last_outlier_seq == m.seq and last_outlier_node.eql(from));
                         if (m.sample_count > 0 and !is_known_outlier) {
                             if (xt_leader.isEmpty() and nodeIndex(from) != null) {
                                 xt_leader.set(from);
+                                xt_leader_elected_ms = t;
                             }
                             last_control_from.set(from);
                             last_control_lat_us = m.latency_us;
@@ -2055,6 +2136,7 @@ pub fn main(init: std.process.Init) !void {
                 if (m.run) |r| {
                     if (r.len > 0 and synth_voter.isRetiredRun(r)) continue;
                 }
+                if (nodeIndex(from)) |idx| xt_node_live_ms[idx] = t;
                 const run_s = m.run orelse "-";
                 const same_run = !xt_run.isEmpty() and xt_run.eql(run_s);
                 if (std.mem.eql(u8, m.state orelse "", "leader")) {
@@ -2079,9 +2161,11 @@ pub fn main(init: std.process.Init) !void {
                     formatFollowers(&f_str, m.followers);
                     const run_changed = !xt_run.eql(run_s);
                     const logged_run_changed = !xt_logged_run.eql(run_s);
-                    const changed = !xt_leader.eql(from) or run_changed or logged_run_changed;
+                    const leader_changed = !xt_leader.eql(from);
+                    const changed = leader_changed or run_changed or logged_run_changed;
                     const followers_changed = !xt_followers.eql(f_str.slice());
                     xt_leader.set(from);
+                    if (leader_changed) xt_leader_elected_ms = t;
                     xt_run.set(run_s);
                     xt_logged_run.set(run_s);
                     if (run_changed) {
@@ -2093,6 +2177,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                     xt_followers = f_str;
                     setFollowerMask(&xt_follower_mask, m.followers);
+                    markFollowersLive(&xt_node_live_ms, m.followers, t);
                     if (changed) {
                         show_idle_since_ms = null;
                         logLine(
@@ -2113,13 +2198,12 @@ pub fn main(init: std.process.Init) !void {
                     if (same_run and m.term > 0 and xt_term > 0 and m.term < xt_term) continue;
                     if (same_run and m.term > xt_term) xt_term = m.term;
                     if (xt_leader.eql(from)) {
-                        xt_leader.clear();
-                        xt_followers.clear();
-                        xt_follower_mask = .{ false, false, false };
+                        clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
                         hud_dirty = true;
                     } else if (m.leader) |l| {
                         if (xt_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
                             xt_leader.set(l);
+                            xt_leader_elected_ms = t;
                         }
                     }
                 }
@@ -2309,6 +2393,11 @@ pub fn main(init: std.process.Init) !void {
                     spawned.items[slot.spawned_idx] = 0;
                     slot.next_spawn_ms = t +| nextBackoffMs(1000, &slot.crash_streak, slot.healthy_ticks);
                     slot.gate_open = false;
+                    if (std.mem.eql(u8, slot.kind, "xt")) {
+                        xt_node_live_ms[slot.idx] = 0;
+                    } else if (std.mem.eql(u8, slot.kind, "ft")) {
+                        ft_node_live_ms[slot.idx] = 0;
+                    }
                     slot.healthy_ticks = 0;
                     slot.hb_seen_this_tick = false;
                     slot.silent_ticks = 0;
@@ -2400,6 +2489,11 @@ pub fn main(init: std.process.Init) !void {
                     slot.last_child_pid = 0;
                     slot.pgroup_wait_since_ms = 0;
                     slot.gate_open = false;
+                    if (std.mem.eql(u8, slot.kind, "xt")) {
+                        xt_node_live_ms[slot.idx] = 0;
+                    } else if (std.mem.eql(u8, slot.kind, "ft")) {
+                        ft_node_live_ms[slot.idx] = 0;
+                    }
                     slot.healthy_ticks = 0;
                     slot.hb_seen_this_tick = false;
                     slot.silent_ticks = 0;
@@ -2454,10 +2548,8 @@ pub fn main(init: std.process.Init) !void {
                 last_xt_recovery_ms = t;
                 logError("XT_RECOVERY_RESTART startup Xt election timeout ({d}ms) — staggered Xt restart", .{boot_age_ms});
                 logCallout("[demo] >>> XT_RECOVERY_RESTART (startup timeout {d}ms) — staggered Xt restart <<<", .{boot_age_ms});
-                xt_leader.clear();
-                xt_followers.clear();
-                xt_follower_mask = .{ false, false, false };
-                sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, t);
+                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, &xt_node_live_ms, t);
                 hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
                 hud_dirty = true;
             }
@@ -2467,9 +2559,7 @@ pub fn main(init: std.process.Init) !void {
         const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
         if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
-            xt_leader.clear();
-            xt_followers.clear();
-            xt_follower_mask = .{ false, false, false };
+            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
             actuator_voters = 0;
             last_control_samples = 0;
             hud_dirty = true;
@@ -2501,10 +2591,8 @@ pub fn main(init: std.process.Init) !void {
                     sim.alt_ft,
                 });
                 logCallout("[demo] >>> XT_RECOVERY_RESTART ({d}ms blackout) — staggered Xt restart <<<", .{total_ms});
-                xt_leader.clear();
-                xt_followers.clear();
-                xt_follower_mask = .{ false, false, false };
-                sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, t);
+                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, &xt_node_live_ms, t);
                 hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
                 hud_dirty = true;
             }
@@ -2536,10 +2624,9 @@ pub fn main(init: std.process.Init) !void {
                     last_ft_recovery_ms = t;
                     ft_recovery_attempts +|= 1;
                     const ft_total_ms = t -| ft_blackout_since_ms;
-                    ft_leader.clear();
-                    ft_followers.clear();
+                    clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, t);
                     ft_follower_count = 0;
-                    ft_follower_mask = .{ false, false, false };
+                    ft_node_live_ms = .{ 0, 0, 0 };
                     if (ft_recovery_attempts >= 3) {
                         ft_term = 0;
                         ft_seq = 0;
@@ -2594,11 +2681,17 @@ pub fn main(init: std.process.Init) !void {
                     .active_dir = active_maneuver_dir,
                     .ft_leader = ft_leader.slice(),
                     .ft_followers = ft_follower_mask,
+                    .ft_live = nodeLiveMask(ft_node_live_ms, t),
+                    .ft_leader_lost_ms = ft_leader_lost_ms,
+                    .ft_leader_elected_ms = ft_leader_elected_ms,
                     .ft_seq = ft_seq,
                     .ft_missions = ft_missions,
                     .ft_notes = &ft_node_notes,
                     .xt_leader = xt_leader.slice(),
                     .xt_followers = xt_follower_mask,
+                    .xt_live = nodeLiveMask(xt_node_live_ms, t),
+                    .xt_leader_lost_ms = xt_leader_lost_ms,
+                    .xt_leader_elected_ms = xt_leader_elected_ms,
                     .xt_seq = last_control_seq,
                     .xt_lat_us = last_control_lat_us,
                     .xt_imu = last_control_samples,
@@ -2832,6 +2925,7 @@ pub fn main(init: std.process.Init) !void {
                     .xt_power_off_follower => {
                         logCallout("[CHAOS] >>> POWER-OFF Xt FOLLOWER node {s} (3s via super-node) <<<", .{xt_f});
                         xt_node_notes[xt_f_idx].set("power-off", t, 4200);
+                        xt_node_live_ms[xt_f_idx] = 0;
                         const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Xt Follower xt-{s}", .{xt_f}) catch "CHAOS: Power-Off Follower";
                         hud_toast.show(.warn, ttl_txt, "", t, 5000);
                         hud_dirty = true;
@@ -2843,13 +2937,12 @@ pub fn main(init: std.process.Init) !void {
                         if (nodeIndex(xt_l)) |xt_l_idx| {
                             logCallout("[CHAOS] >>> POWER-OFF Xt LEADER node {s} (3s mid-flight failover) <<<", .{xt_l});
                             xt_node_notes[xt_l_idx].set("power-off", t, 4200);
+                            xt_node_live_ms[xt_l_idx] = 0;
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Xt Leader xt-{s}", .{xt_l}) catch "CHAOS: Power-Off Leader";
                             hud_toast.show(.warn, ttl_txt, "", t, 5000);
                             hud_dirty = true;
                             sendJson(dir_udp, cfg.xt_addrs[xt_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
-                            xt_leader.clear();
-                            xt_followers.clear();
-                            xt_follower_mask = .{ false, false, false };
+                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
                             chaos_busy_until_ms = t + 5000;
                         }
                     },
@@ -2924,6 +3017,7 @@ pub fn main(init: std.process.Init) !void {
                         if (nodeIndex(ft_f)) |ft_f_idx| {
                             logCallout("[CHAOS] >>> POWER-OFF Ft FOLLOWER node {s} (SQLite 2/3, 4s restart) <<<", .{ft_f});
                             ft_node_notes[ft_f_idx].set("power-off", t, 4500);
+                            ft_node_live_ms[ft_f_idx] = 0;
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Follower ft-{s}", .{ft_f}) catch "CHAOS: Power-Off Ft";
                             hud_toast.show(.warn, ttl_txt, "", t, 5000);
                             hud_dirty = true;
@@ -2939,13 +3033,13 @@ pub fn main(init: std.process.Init) !void {
                         if (nodeIndex(ft_l)) |ft_l_idx| {
                             logCallout("[CHAOS] >>> POWER-OFF Ft LEADER node {s} (SQLite failover, 4s restart) <<<", .{ft_l});
                             ft_node_notes[ft_l_idx].set("power-off", t, 4500);
+                            ft_node_live_ms[ft_l_idx] = 0;
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Power-Off Ft Leader ft-{s}", .{ft_l}) catch "CHAOS: Power-Off Ft Leader";
                             hud_toast.show(.warn, ttl_txt, "", t, 5000);
                             hud_dirty = true;
                             sendJson(ft_udp, cfg.ft_addrs[ft_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
-                            ft_leader.clear();
+                            clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, t);
                             ft_follower_count = 0;
-                            ft_follower_mask = .{ false, false, false };
                             chaos_busy_until_ms = t + 6500;
                         }
                     },
@@ -2955,6 +3049,7 @@ pub fn main(init: std.process.Init) !void {
                         if (nodeIndex(ft_f)) |ft_f_idx| {
                             logCallout("[CHAOS] >>> SQLITE DISK GONE on Ft node {s} (wiping DB files, online peer rebuild) <<<", .{ft_f});
                             ft_node_notes[ft_f_idx].set("disk gone", t, 6000);
+                            ft_node_live_ms[ft_f_idx] = 0;
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Gone on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Gone";
                             hud_toast.show(.warn, ttl_txt, "", t, 5500);
                             hud_dirty = true;
@@ -2971,6 +3066,7 @@ pub fn main(init: std.process.Init) !void {
                         if (nodeIndex(ft_f)) |ft_f_idx| {
                             logCallout("[CHAOS] >>> SQLITE DISK DAMAGE on Ft node {s} (corrupting DB2, online repair) <<<", .{ft_f});
                             ft_node_notes[ft_f_idx].set("disk dmg", t, 6000);
+                            ft_node_live_ms[ft_f_idx] = 0;
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Damage on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Damage";
                             hud_toast.show(.warn, ttl_txt, "", t, 5500);
                             hud_dirty = true;
@@ -3051,11 +3147,17 @@ pub fn main(init: std.process.Init) !void {
                 .active_dir = active_maneuver_dir,
                 .ft_leader = ft_leader.slice(),
                 .ft_followers = ft_follower_mask,
+                .ft_live = nodeLiveMask(ft_node_live_ms, t),
+                .ft_leader_lost_ms = ft_leader_lost_ms,
+                .ft_leader_elected_ms = ft_leader_elected_ms,
                 .ft_seq = ft_seq,
                 .ft_missions = ft_missions,
                 .ft_notes = &ft_node_notes,
                 .xt_leader = xt_leader.slice(),
                 .xt_followers = xt_follower_mask,
+                .xt_live = nodeLiveMask(xt_node_live_ms, t),
+                .xt_leader_lost_ms = xt_leader_lost_ms,
+                .xt_leader_elected_ms = xt_leader_elected_ms,
                 .xt_seq = last_control_seq,
                 .xt_lat_us = last_control_lat_us,
                 .xt_imu = last_control_samples,
@@ -3293,4 +3395,73 @@ test "isSlotChildPgroupDraining waits on live pgroup and bounds wait against PID
     slot.last_child_pid = 99_999_999;
     try std.testing.expect(!isSlotChildPgroupDraining(&slot, 5_000));
     try std.testing.expectEqual(@as(sys.pid_t, 0), slot.last_child_pid);
+}
+
+test "writeClusterNodesJson keeps live healthy nodes electing or joining during Raft transitions" {
+    var notes: [3]hud_mod.NodeNote = @splat(.{});
+    var buf: [512]u8 = undefined;
+
+    // 1. Election after leader-1 power-off: live nodes 2 & 3 are electing, dead node 1 is offline.
+    notes[0].set("power-off", 1_000, 4_200);
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeClusterNodesJson(&w, "", .{ false, false, false }, .{ false, true, true }, &notes, 1_000, 0, 1_500);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    try std.testing.expectEqualStrings("offline", parsed.value.array.items[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("power-off", parsed.value.array.items[0].object.get("note").?.string);
+    try std.testing.expectEqualStrings("electing", parsed.value.array.items[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("electing", parsed.value.array.items[2].object.get("role").?.string);
+    parsed.deinit();
+
+    // 2. Post-cut-net election: all 3 live gates emit electing while cut-net retains its note.
+    notes = @splat(.{});
+    notes[0].set("cut-net", 1_000, 4_500);
+    w = .fixed(&buf);
+    try writeClusterNodesJson(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, 5_200);
+    parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    try std.testing.expectEqualStrings("electing", parsed.value.array.items[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("cut-net", parsed.value.array.items[0].object.get("note").?.string);
+    try std.testing.expectEqualStrings("electing", parsed.value.array.items[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("electing", parsed.value.array.items[2].object.get("role").?.string);
+    parsed.deinit();
+
+    // 3. New leader elected at 5_500 reporting only follower [1]: healthy live node 3 stays follower
+    // within HUD_JOIN_GRACE_MS, whereas faulted node 1 still reflects followers[0]=true -> follower
+    // and faulted node 1 if unjoined or dead node stays offline.
+    notes = @splat(.{});
+    notes[0].set("cut-net", 1_000, 4_500);
+    w = .fixed(&buf);
+    // Leader="2", followers=[true, false, false], live=[true, true, true]: node 3 (live, clean note) -> follower within grace.
+    try writeClusterNodesJson(&w, "2", .{ true, false, false }, .{ true, true, true }, &notes, 5_000, 5_500, 5_600);
+    parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    try std.testing.expectEqualStrings("follower", parsed.value.array.items[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("leader", parsed.value.array.items[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings("follower", parsed.value.array.items[2].object.get("role").?.string);
+    parsed.deinit();
+
+    // Unjoined node with an active fault note or dead gate during join grace is offline (not promoted).
+    notes = @splat(.{});
+    notes[0].set("power-off", 5_400, 4_200);
+    w = .fixed(&buf);
+    try writeClusterNodesJson(&w, "2", .{ false, false, true }, .{ false, true, true }, &notes, 5_000, 5_500, 5_600);
+    parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    try std.testing.expectEqualStrings("offline", parsed.value.array.items[0].object.get("role").?.string);
+    parsed.deinit();
+
+    // After HUD_JOIN_GRACE_MS expires, an unjoined node reverts to offline.
+    notes = @splat(.{});
+    w = .fixed(&buf);
+    try writeClusterNodesJson(&w, "2", .{ true, false, false }, .{ true, true, true }, &notes, 5_000, 5_500, 5_500 + HUD_JOIN_GRACE_MS);
+    parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    try std.testing.expectEqualStrings("offline", parsed.value.array.items[2].object.get("role").?.string);
+    parsed.deinit();
+
+    // 4. Expired HUD_ELECTION_GRACE_MS (real blackout): live nodes fall through to offline.
+    notes = @splat(.{});
+    w = .fixed(&buf);
+    try writeClusterNodesJson(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, 5_000 + HUD_ELECTION_GRACE_MS);
+    parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    for (parsed.value.array.items) |item| {
+        try std.testing.expectEqualStrings("offline", item.object.get("role").?.string);
+    }
+    parsed.deinit();
 }
