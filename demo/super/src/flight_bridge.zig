@@ -134,6 +134,14 @@ fn cooldownElapsed(now_ms: u64, last_ms: u64, cooldown_ms: u64) bool {
     return last_ms == 0 or (now_ms -| last_ms) >= cooldown_ms;
 }
 
+fn shouldApplyActuator(paused: bool, now_ms: u64, settle_until_ms: u64) bool {
+    return !paused and now_ms >= settle_until_ms;
+}
+
+fn postCrashGraceUntil(now_ms: u64, current_grace_until_ms: u64) u64 {
+    return @max(current_grace_until_ms, now_ms +| 500);
+}
+
 fn rrefIsUnhealthy(state: xplane.FlightState, rref_silent: bool) bool {
     return rref_silent or !state.hasCoreFlightState();
 }
@@ -494,7 +502,7 @@ pub fn main(init: std.process.Init) !void {
             if (vote.apply_now) {
                 last_control_ms = t;
                 failsafe_last_ms = null;
-                if (!state.paused) {
+                if (shouldApplyActuator(state.paused, t, crash_settle_until_ms)) {
                     xp.setYoke(vote.cmd.roll, vote.cmd.pitch, vote.cmd.yaw);
                     xp.setThrottle(vote.cmd.throttle);
                 }
@@ -786,6 +794,8 @@ pub fn main(init: std.process.Init) !void {
                     state.onground_any = false;
                     last_step_ms = null;
                     crash_settle_until_ms = t + 300;
+                    unpaused_grace_until_ms = postCrashGraceUntil(t, unpaused_grace_until_ms);
+                    failsafe_last_ms = null;
                     gear_retracted = false;
                     gear_retract_at_ms = t + 1000;
                     xp.setJoystickOverride(true);
@@ -1018,4 +1028,13 @@ test "rrefIsUnhealthy ignores missing crash datarefs when core flight telemetry 
     try std.testing.expect(cooldownElapsed(2_000, 0, 10_000));
     try std.testing.expect(!cooldownElapsed(8_000, 2_000, 10_000));
     try std.testing.expect(cooldownElapsed(12_000, 2_000, 10_000));
+}
+
+test "crash reset helpers hold actuator writes and extend failsafe grace window" {
+    try std.testing.expect(!shouldApplyActuator(true, 1_000, 0));
+    try std.testing.expect(!shouldApplyActuator(false, 1_299, 1_300));
+    try std.testing.expect(shouldApplyActuator(false, 1_300, 1_300));
+
+    try std.testing.expectEqual(@as(u64, 1_500), postCrashGraceUntil(1_000, 0));
+    try std.testing.expectEqual(@as(u64, 1_900), postCrashGraceUntil(1_000, 1_900));
 }

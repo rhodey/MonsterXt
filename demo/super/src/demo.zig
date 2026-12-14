@@ -460,9 +460,13 @@ fn clearClusterLeader(
     followers: *SmallStr,
     mask: *[3]bool,
     lost_ms: *u64,
+    cleared_leader: *SmallStr,
     now_ms: u64,
 ) void {
-    if (!leader.isEmpty()) lost_ms.* = now_ms;
+    if (!leader.isEmpty()) {
+        lost_ms.* = now_ms;
+        cleared_leader.set(leader.slice());
+    }
     leader.clear();
     followers.clear();
     mask.* = .{ false, false, false };
@@ -736,6 +740,50 @@ fn xtNonLeaderAppliesToRun(cur_run: []const u8, msg_run: ?[]const u8) bool {
     const r = msg_run orelse return true;
     if (r.len == 0) return true;
     return std.mem.eql(u8, cur_run, r);
+}
+
+fn shouldIgnoreActuatorVotedRun(voter: *const voter_mod.ActuatorVoter, run: ?[]const u8) bool {
+    const r = run orelse return false;
+    return r.len > 0 and voter.isRetiredRun(r);
+}
+
+fn canAdoptFollowerLeader(
+    msg_leader: []const u8,
+    from: []const u8,
+    cleared_leader: []const u8,
+    lost_ms: u64,
+    now_ms: u64,
+) bool {
+    if (nodeIndex(msg_leader) == null or std.mem.eql(u8, msg_leader, from)) return false;
+    if (cleared_leader.len > 0 and std.mem.eql(u8, msg_leader, cleared_leader) and (now_ms -| lost_ms) < 5_000) {
+        return false;
+    }
+    return true;
+}
+
+fn shouldAcceptMirroredControlMeta(
+    from: []const u8,
+    sample_count: u32,
+    is_known_outlier: bool,
+    cleared_leader: []const u8,
+    lost_ms: u64,
+    now_ms: u64,
+) bool {
+    if (sample_count == 0 or is_known_outlier) return false;
+    if (cleared_leader.len > 0 and std.mem.eql(u8, from, cleared_leader) and (now_ms -| lost_ms) < 5_000) {
+        return false;
+    }
+    return true;
+}
+
+fn isXtLeaderFresh(
+    cur_leader_live_ms: u64,
+    last_control_ms: ?u64,
+    now_ms: u64,
+) bool {
+    const live_fresh = cur_leader_live_ms > 0 and (now_ms -| cur_leader_live_ms) < 3_000;
+    const ctrl_fresh = if (last_control_ms) |at| (now_ms -| at) < 3_000 else false;
+    return live_fresh or ctrl_fresh;
 }
 
 fn isSimActive(paused: bool, no_xplane: bool, bridge_ready_sent: bool) bool {
@@ -1556,7 +1604,9 @@ pub fn main(init: std.process.Init) !void {
     var xt_node_notes: [3]hud_mod.NodeNote = @splat(.{});
     var xt_node_live_ms: [3]u64 = .{ 0, 0, 0 };
     var xt_leader_lost_ms: u64 = start_ms;
+    var xt_cleared_leader: SmallStr = .{};
     var xt_leader_elected_ms: u64 = 0;
+    var last_xt_leader_activity_ms: u64 = 0;
     var last_control: ?ControlOutput = null;
     var last_control_from: SmallStr = .{};
     var last_control_meta_seq: i64 = -1;
@@ -1581,6 +1631,7 @@ pub fn main(init: std.process.Init) !void {
     var ft_node_notes: [3]hud_mod.NodeNote = @splat(.{});
     var ft_node_live_ms: [3]u64 = .{ 0, 0, 0 };
     var ft_leader_lost_ms: u64 = start_ms;
+    var ft_cleared_leader: SmallStr = .{};
     var ft_leader_elected_ms: u64 = 0;
     var ft_follower_count: usize = 0;
     var ft_missions: i64 = 0;
@@ -1798,6 +1849,7 @@ pub fn main(init: std.process.Init) !void {
                     const leader_changed = !ft_leader.eql(from);
                     const followers_changed = !ft_followers.eql(f_str.slice());
                     ft_leader.set(from);
+                    ft_cleared_leader.clear();
                     ft_followers = f_str;
                     setFollowerMask(&ft_follower_mask, m.followers);
                     markFollowersLive(&ft_node_live_ms, m.followers, t);
@@ -1830,11 +1882,11 @@ pub fn main(init: std.process.Init) !void {
                     if (m.term > 0 and ft_term > 0 and m.term < ft_term) continue;
                     ft_term = advanceTermOnNonLeader(ft_term, ft_leader.slice(), from, m.term);
                     if (ft_leader.eql(from)) {
-                        clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, t);
+                        clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, &ft_cleared_leader, t);
                         ft_follower_count = 0;
                         hud_dirty = true;
                     } else if (m.leader) |l| {
-                        if (ft_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
+                        if (ft_leader.isEmpty() and canAdoptFollowerLeader(l, from, ft_cleared_leader.slice(), ft_leader_lost_ms, t)) {
                             ft_leader.set(l);
                             ft_leader_elected_ms = t;
                         }
@@ -2149,6 +2201,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, m.type, "actuator_voted")) {
                 bridge_rx_this_tick = true;
                 bridge_silent_ticks = 0;
+                if (shouldIgnoreActuatorVotedRun(&synth_voter, m.run)) continue;
                 if (m.outlier) |bad_id| {
                     last_outlier_seq = m.seq;
                     last_outlier_node.set(bad_id);
@@ -2157,7 +2210,8 @@ pub fn main(init: std.process.Init) !void {
                         last_control_samples = 0;
                         last_control_meta_seq = -1;
                         if (xt_leader_from_control and xt_leader.eql(bad_id)) {
-                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+                            last_xt_leader_activity_ms = 0;
                             xt_leader_from_control = false;
                             hud_dirty = true;
                         }
@@ -2175,10 +2229,13 @@ pub fn main(init: std.process.Init) !void {
                     if (run_s.len > 0) {
                         synth_voter.observeAppliedRun(run_s, m.seq);
                         if (!xt_run.eql(run_s)) {
-                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+                            last_xt_leader_activity_ms = 0;
                             xt_leader_from_control = false;
                             xt_run.set(run_s);
                             xt_term = 0;
+                            last_outlier_seq = -1;
+                            last_outlier_node.clear();
                             last_sync_log_seq = -1;
                             show_idle_since_ms = null;
                             hud_dirty = true;
@@ -2237,10 +2294,13 @@ pub fn main(init: std.process.Init) !void {
                         }
                         if (vote.apply_now) {
                             if (run_s.len > 0 and !xt_run.eql(run_s)) {
-                                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+                                last_xt_leader_activity_ms = 0;
                                 xt_leader_from_control = false;
                                 xt_run.set(run_s);
                                 xt_term = 0;
+                                last_outlier_seq = -1;
+                                last_outlier_node.clear();
                                 last_sync_log_seq = -1;
                                 show_idle_since_ms = null;
                                 hud_dirty = true;
@@ -2270,7 +2330,7 @@ pub fn main(init: std.process.Init) !void {
                         }
                         if (vote.voters >= 2) actuator_voters = vote.voters;
                         if (m.sample_count > 0 and vote.voters > 0 and !vote.is_outlier) {
-                            if (xt_leader.isEmpty() and nodeIndex(from) != null) {
+                            if (xt_leader.isEmpty() and nodeIndex(from) != null and !(xt_cleared_leader.eql(from) and (t -| xt_leader_lost_ms) < 5_000)) {
                                 xt_leader.set(from);
                                 xt_leader_elected_ms = t;
                             }
@@ -2291,7 +2351,7 @@ pub fn main(init: std.process.Init) !void {
                         if (run_s.len > 0 and synth_voter.isRetiredRun(run_s)) continue;
                         if (nodeIndex(from)) |idx| xt_node_live_ms[idx] = t;
                         const is_known_outlier = (last_outlier_seq == m.seq and last_outlier_node.eql(from));
-                        if (m.sample_count > 0 and !is_known_outlier) {
+                        if (shouldAcceptMirroredControlMeta(from, m.sample_count, is_known_outlier, xt_cleared_leader.slice(), xt_leader_lost_ms, t)) {
                             if (xt_leader.isEmpty() and nodeIndex(from) != null) {
                                 xt_leader.set(from);
                                 xt_leader_elected_ms = t;
@@ -2318,13 +2378,13 @@ pub fn main(init: std.process.Init) !void {
                     for (xt_follower_mask) |b| {
                         if (b) cur_xt_followers += 1;
                     }
-                    const xt_ctrl_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
+                    const xt_leader_fresh = isXtLeaderFresh(last_xt_leader_activity_ms, last_control_ms, t);
                     if (isStaleXtLeader(
                         same_run,
                         xt_leader.slice(),
                         xt_term,
                         cur_xt_followers,
-                        xt_ctrl_fresh,
+                        xt_leader_fresh,
                         from,
                         m.term,
                         m.followers.len,
@@ -2342,13 +2402,17 @@ pub fn main(init: std.process.Init) !void {
                         synth_voter.retireRun(xt_run.slice());
                     }
                     xt_leader.set(from);
+                    xt_cleared_leader.clear();
                     xt_leader_from_control = false;
+                    if (m.followers.len >= 1) last_xt_leader_activity_ms = t;
                     if (leader_changed) xt_leader_elected_ms = t;
                     xt_run.set(leader_run);
                     xt_logged_run.set(leader_run);
                     if (run_changed) {
                         xt_term = m.term;
                         last_control_seq = 0;
+                        last_outlier_seq = -1;
+                        last_outlier_node.clear();
                         last_sync_log_seq = -1;
                     } else if (m.term > xt_term) {
                         xt_term = m.term;
@@ -2378,11 +2442,12 @@ pub fn main(init: std.process.Init) !void {
                         xt_term = advanceTermOnNonLeader(xt_term, xt_leader.slice(), from, m.term);
                     }
                     if (xtNonLeaderAppliesToRun(xt_run.slice(), m.run) and xt_leader.eql(from)) {
-                        clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                        clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+                        last_xt_leader_activity_ms = 0;
                         xt_leader_from_control = false;
                         hud_dirty = true;
                     } else if (m.leader) |l| {
-                        if ((same_run or xt_run.isEmpty()) and xt_leader.isEmpty() and nodeIndex(l) != null and !std.mem.eql(u8, l, from)) {
+                        if ((same_run or xt_run.isEmpty()) and xt_leader.isEmpty() and canAdoptFollowerLeader(l, from, xt_cleared_leader.slice(), xt_leader_lost_ms, t)) {
                             xt_leader.set(l);
                             xt_leader_elected_ms = t;
                             xt_leader_from_control = false;
@@ -2751,7 +2816,8 @@ pub fn main(init: std.process.Init) !void {
                 last_xt_recovery_ms = t;
                 logError("XT_RECOVERY_RESTART startup Xt election timeout ({d}ms) — staggered Xt restart", .{boot_age_ms});
                 logCallout("[demo] >>> XT_RECOVERY_RESTART (startup timeout {d}ms) — staggered Xt restart <<<", .{boot_age_ms});
-                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+                last_xt_leader_activity_ms = 0;
                 xt_leader_from_control = false;
                 sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, &xt_node_live_ms, t);
                 hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
@@ -2765,7 +2831,8 @@ pub fn main(init: std.process.Init) !void {
         const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
         if (sim_active and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
-            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+            last_xt_leader_activity_ms = 0;
             xt_leader_from_control = false;
             actuator_voters = 0;
             last_control_samples = 0;
@@ -2800,7 +2867,8 @@ pub fn main(init: std.process.Init) !void {
                     sim.alt_ft,
                 });
                 logCallout("[demo] >>> XT_RECOVERY_RESTART ({d}ms blackout) — staggered Xt restart <<<", .{total_ms});
-                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+                last_xt_leader_activity_ms = 0;
                 xt_leader_from_control = false;
                 sendStaggeredXtRestart(dir_udp, cfg.xt_addrs, &xt_node_notes, &xt_node_live_ms, t);
                 hud_toast.show(.warn, "RECOVERY: Staggered Xt Restart", "", t, 5000);
@@ -2834,10 +2902,11 @@ pub fn main(init: std.process.Init) !void {
                     last_ft_recovery_ms = t;
                     ft_recovery_attempts +|= 1;
                     const ft_total_ms = t -| ft_blackout_since_ms;
-                    clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, t);
+                    clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, &ft_cleared_leader, t);
                     ft_follower_count = 0;
                     ft_node_live_ms = .{ 0, 0, 0 };
                     if (ft_recovery_attempts >= 3) {
+                        ft_cleared_leader.clear();
                         ft_term = 0;
                         ft_seq = 0;
                         ft_maneuver_inflight_ms = null;
@@ -3168,7 +3237,8 @@ pub fn main(init: std.process.Init) !void {
                             hud_toast.show(.warn, ttl_txt, "", t, 5000);
                             hud_dirty = true;
                             sendJson(dir_udp, cfg.xt_addrs[xt_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":3000}}", .{});
-                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
+                            last_xt_leader_activity_ms = 0;
                             xt_leader_from_control = false;
                             chaos_busy_until_ms = t + 5000;
                         }
@@ -3265,7 +3335,7 @@ pub fn main(init: std.process.Init) !void {
                             hud_toast.show(.warn, ttl_txt, "", t, 5000);
                             hud_dirty = true;
                             sendJson(ft_udp, cfg.ft_addrs[ft_l_idx], "{{\"type\":\"kill_node\",\"restart_ms\":4000}}", .{});
-                            clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, t);
+                            clearClusterLeader(&ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, &ft_cleared_leader, t);
                             ft_follower_count = 0;
                             chaos_busy_until_ms = t + 6500;
                         }
@@ -3868,4 +3938,44 @@ test "cleanupDemoTmpDirs removes >128 IPC dirs across batches while keeping lock
         const dname = try std.fmt.bufPrint(&name_buf, "{s}{d:0>3}", .{ xt_pfx, idx });
         try std.testing.expectError(error.FileNotFound, tmp.openDir(io, dname, .{}));
     }
+}
+
+test "shouldIgnoreActuatorVotedRun drops retired runs" {
+    var voter: voter_mod.ActuatorVoter = .{};
+    voter.observeAppliedRun("run-1", 10);
+    voter.retireRun("run-1");
+    voter.observeAppliedRun("run-2", 11);
+
+    try std.testing.expect(shouldIgnoreActuatorVotedRun(&voter, "run-1"));
+    try std.testing.expect(!shouldIgnoreActuatorVotedRun(&voter, "run-2"));
+    try std.testing.expect(!shouldIgnoreActuatorVotedRun(&voter, null));
+    try std.testing.expect(!shouldIgnoreActuatorVotedRun(&voter, ""));
+}
+
+test "canAdoptFollowerLeader rejects recently cleared leader hearsay for 5s" {
+    try std.testing.expect(!canAdoptFollowerLeader("1", "2", "1", 10_000, 12_000));
+    try std.testing.expect(!canAdoptFollowerLeader("1", "1", "", 10_000, 12_000));
+    try std.testing.expect(!canAdoptFollowerLeader("bad", "2", "", 10_000, 12_000));
+    try std.testing.expect(canAdoptFollowerLeader("1", "2", "1", 10_000, 15_000));
+    try std.testing.expect(canAdoptFollowerLeader("3", "2", "1", 10_000, 12_000));
+}
+
+test "shouldAcceptMirroredControlMeta drops outlier, empty, and recently cleared leader" {
+    try std.testing.expect(!shouldAcceptMirroredControlMeta("1", 0, false, "", 10_000, 12_000));
+    try std.testing.expect(!shouldAcceptMirroredControlMeta("1", 3, true, "", 10_000, 12_000));
+    try std.testing.expect(!shouldAcceptMirroredControlMeta("1", 3, false, "1", 10_000, 14_999));
+    try std.testing.expect(shouldAcceptMirroredControlMeta("1", 3, false, "1", 10_000, 15_000));
+    try std.testing.expect(shouldAcceptMirroredControlMeta("2", 3, false, "1", 10_000, 12_000));
+}
+
+test "isXtLeaderFresh preserves quorum protection while paused or at 10Hz UART" {
+    // Paused: last_control_ms is old, but leader status arrived 1s ago -> fresh.
+    try std.testing.expect(isXtLeaderFresh(19_000, 5_000, 20_000));
+    // UART 10Hz gap or slow control with recent leader status -> fresh.
+    try std.testing.expect(isXtLeaderFresh(17_500, null, 20_000));
+    // Control packet arrived 2.5s ago even without leader status timestamp -> fresh.
+    try std.testing.expect(isXtLeaderFresh(0, 17_500, 20_000));
+    // Both timestamps >= 3s old -> stale.
+    try std.testing.expect(!isXtLeaderFresh(17_000, 17_000, 20_000));
+    try std.testing.expect(!isXtLeaderFresh(0, null, 20_000));
 }
