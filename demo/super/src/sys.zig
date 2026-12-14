@@ -690,11 +690,23 @@ pub fn rotateFileInPlace(
 
     _ = c.unlink(tmp_path.ptr);
     const cloned = if (builtin.os.tag == .macos) clonefile(path.ptr, tmp_path.ptr, 0) == 0 else false;
-    if (!cloned) {
-        if (!copyFileFallback(path, tmp_path, size)) {
+    if (cloned) {
+        const tmp_fd = posix.openat(posix.AT.FDCWD, tmp_path, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+        }, 0) catch {
+            _ = c.unlink(tmp_path.ptr);
+            return .failed;
+        };
+        const synced = fsyncFd(tmp_fd);
+        closeFd(tmp_fd);
+        if (!synced) {
             _ = c.unlink(tmp_path.ptr);
             return .failed;
         }
+    } else if (!copyFileFallback(path, tmp_path, size)) {
+        _ = c.unlink(tmp_path.ptr);
+        return .failed;
     }
     if (c.rename(tmp_path.ptr, backup_path.ptr) != 0) {
         _ = c.unlink(tmp_path.ptr);

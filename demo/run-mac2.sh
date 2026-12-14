@@ -304,40 +304,104 @@ stop_all_pis() {
     return "$_rc"
 }
 
+fetch_one_pi_log() {
+    _id=$1
+    _ip=$2
+    _stage=$3
+    _files=$(ssh $pi_ssh_opts -- "${pi_user}@${_ip}" sh -s <<'EOF'
+set -eu
+for f in mxt-pi.log mxt-pi.log.1; do
+    if [ -e "/tmp/$f" ]; then
+        printf '%s\n' "$f"
+    fi
+done
+EOF
+    ) || {
+        echo "WARNING: failed to query logs from pi${_id} (${_ip})" >&2
+        return 1
+    }
+    for _f in $_files; do
+        case "$_f" in
+            mxt-pi.log)
+                if ! rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip}:/tmp/mxt-pi.log" "$_stage/pi${_id}.log"; then
+                    echo "WARNING: failed to fetch /tmp/mxt-pi.log from pi${_id} (${_ip})" >&2
+                    return 1
+                fi
+                ;;
+            mxt-pi.log.1)
+                if ! rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip}:/tmp/mxt-pi.log.1" "$_stage/pi${_id}.log.1"; then
+                    echo "WARNING: failed to fetch /tmp/mxt-pi.log.1 from pi${_id} (${_ip})" >&2
+                    return 1
+                fi
+                ;;
+        esac
+    done
+    return 0
+}
+
 fetch_pi_logs() {
     _ip1=$1
     _ip2=$2
     _ip3=$3
     pi_stage_dir=$(mktemp -d "$caller_pwd/.run-mac2-pilogs.XXXXXX")
     cleanup_pi_stage() { rm -rf "$pi_stage_dir"; }
-    trap cleanup_pi_stage EXIT INT TERM
+    trap cleanup_pi_stage EXIT
+    trap 'cleanup_pi_stage; exit 130' INT
+    trap 'cleanup_pi_stage; exit 143' TERM
     _lp1=""
     _lp2=""
     _lp3=""
+    _ok1=0
+    _ok2=0
+    _ok3=0
+    _rc=0
     if [ -n "$_ip1" ]; then
-        rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip1}:/tmp/mxt-pi.log" "$pi_stage_dir/pi1.log" 2>/dev/null &
+        fetch_one_pi_log 1 "$_ip1" "$pi_stage_dir" &
         _lp1=$!
+    else
+        echo "WARNING: skipping log fetch for unresolved pi1 (keeping any local pi1.log)" >&2
+        _rc=1
     fi
     if [ -n "$_ip2" ]; then
-        rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip2}:/tmp/mxt-pi.log" "$pi_stage_dir/pi2.log" 2>/dev/null &
+        fetch_one_pi_log 2 "$_ip2" "$pi_stage_dir" &
         _lp2=$!
+    else
+        echo "WARNING: skipping log fetch for unresolved pi2 (keeping any local pi2.log)" >&2
+        _rc=1
     fi
     if [ -n "$_ip3" ]; then
-        rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip3}:/tmp/mxt-pi.log" "$pi_stage_dir/pi3.log" 2>/dev/null &
+        fetch_one_pi_log 3 "$_ip3" "$pi_stage_dir" &
         _lp3=$!
+    else
+        echo "WARNING: skipping log fetch for unresolved pi3 (keeping any local pi3.log)" >&2
+        _rc=1
     fi
-    if [ -n "$_lp1" ]; then wait "$_lp1" || true; fi
-    if [ -n "$_lp2" ]; then wait "$_lp2" || true; fi
-    if [ -n "$_lp3" ]; then wait "$_lp3" || true; fi
-    for _pf in pi1.log pi2.log pi3.log; do
-        if [ -e "$pi_stage_dir/$_pf" ]; then
-            mv -f "$pi_stage_dir/$_pf" "$caller_pwd/$_pf"
-        else
-            rm -f "$caller_pwd/$_pf"
+    if [ -n "$_lp1" ]; then
+        if wait "$_lp1"; then _ok1=1; else _rc=1; fi
+    fi
+    if [ -n "$_lp2" ]; then
+        if wait "$_lp2"; then _ok2=1; else _rc=1; fi
+    fi
+    if [ -n "$_lp3" ]; then
+        if wait "$_lp3"; then _ok3=1; else _rc=1; fi
+    fi
+    for _pair in "1:$_ok1" "2:$_ok2" "3:$_ok3"; do
+        _n=${_pair%%:*}
+        _ok=${_pair##*:}
+        if [ "$_ok" -eq 1 ]; then
+            for _sfx in "" ".1"; do
+                _pf="pi${_n}.log${_sfx}"
+                if [ -e "$pi_stage_dir/$_pf" ]; then
+                    mv -f "$pi_stage_dir/$_pf" "$caller_pwd/$_pf"
+                else
+                    rm -f "$caller_pwd/$_pf"
+                fi
+            done
         fi
     done
     rm -rf "$pi_stage_dir"
     trap - EXIT INT TERM
+    return "$_rc"
 }
 
 sync_pi_node() {
@@ -366,26 +430,29 @@ peer1=$3
 peer2=$4
 out_addr=$5
 dir_addr=$6
-rm -rf "/tmp/mxt-pi-${id}" /tmp/mxt-demo-* /tmp/mxt-pi.log
-nohup "$HOME/monsterxt/super-node" \
+abs_home=$(cd "$HOME" && pwd -P)
+rm -rf "/tmp/mxt-pi-${id}" /tmp/mxt-demo-* /tmp/mxt-pi.log /tmp/mxt-pi.log.1 /tmp/mxt-pi.log.1.tmp
+: > /tmp/mxt-pi.log
+nohup "$abs_home/monsterxt/super-node" \
     --kind xt \
     --id "$id" \
-    --child-bin "$HOME/monsterxt/xt-node" \
-    --wasm "$HOME/monsterxt/step.wasm" \
+    --child-bin "$abs_home/monsterxt/xt-node" \
+    --wasm "$abs_home/monsterxt/step.wasm" \
     --bridge-bind 0.0.0.0:49101 \
     --out-addr "$out_addr" \
     --director-addr "$dir_addr" \
     --peer "$peer1" \
     --peer "$peer2" \
     --pi-115200 \
-    >/tmp/mxt-pi.log 2>&1 </dev/null &
+    --log-file /tmp/mxt-pi.log \
+    >>/tmp/mxt-pi.log 2>&1 </dev/null &
 pid=$!
-printf '%s\n' "$pid" > "$HOME/monsterxt/super.pid.tmp" && mv "$HOME/monsterxt/super.pid.tmp" "$HOME/monsterxt/super.pid"
+printf '%s\n' "$pid" > "$abs_home/monsterxt/super.pid.tmp" && mv "$abs_home/monsterxt/super.pid.tmp" "$abs_home/monsterxt/super.pid"
 sleep 1
 if ! kill -0 "$pid" 2>/dev/null; then
     echo "ERROR: pi${id} (${ip}) super-node exited immediately after launch:" >&2
     tail -n 30 /tmp/mxt-pi.log >&2 || true
-    rm -f "$HOME/monsterxt/super.pid"
+    rm -f "$abs_home/monsterxt/super.pid"
     exit 1
 fi
 EOF
@@ -470,7 +537,9 @@ $f
         done
         stage_dir=$(mktemp -d "$caller_pwd/.run-mac2-logs.XXXXXX")
         cleanup_stage() { rm -rf "$stage_dir"; }
-        trap cleanup_stage EXIT INT TERM
+        trap cleanup_stage EXIT
+        trap 'cleanup_stage; exit 130' INT
+        trap 'cleanup_stage; exit 143' TERM
         rsync_host_ok=1
         if [ -n "$present" ]; then
             if ! printf '%s\n' "$present" | rsync -az --files-from=- -e "ssh $ssh_opts" "$host:$remote_rel/" "$stage_dir/"; then
@@ -499,7 +568,7 @@ $f
         echo "Stopping Raspberry Pi Xt super-nodes (pi1=${pi1_ip:-unresolved}, pi2=${pi2_ip:-unresolved}, pi3=${pi3_ip:-unresolved})..."
         stop_all_pis "$pi1_ip" "$pi2_ip" "$pi3_ip" || stop_rc=$?
         echo "Fetching Pi logs into $caller_pwd (pi1.log, pi2.log, pi3.log)..."
-        fetch_pi_logs "$pi1_ip" "$pi2_ip" "$pi3_ip"
+        fetch_pi_logs "$pi1_ip" "$pi2_ip" "$pi3_ip" || stop_rc=1
     fi
 
     if [ "$stop_rc" -ne 0 ]; then
@@ -719,7 +788,7 @@ remote_dir=$(printf '%s\n' "$launch_info" | sed -n '3p')
 if [ "$remote_host" != "$local_host" ] || [ "$remote_dir" != "$local_pwd" ]; then
     rm -f "$caller_pwd/log.txt" "$caller_pwd/log.txt.1" "$caller_pwd/error.txt" "$caller_pwd/error.txt.1"
     if [ "$pi_mode" -eq 1 ]; then
-        rm -f "$caller_pwd/pi1.log" "$caller_pwd/pi2.log" "$caller_pwd/pi3.log"
+        rm -f "$caller_pwd/pi1.log" "$caller_pwd/pi1.log.1" "$caller_pwd/pi2.log" "$caller_pwd/pi2.log.1" "$caller_pwd/pi3.log" "$caller_pwd/pi3.log.1"
     fi
 fi
 if [ "$pi_mode" -eq 1 ]; then

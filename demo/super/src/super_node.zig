@@ -26,6 +26,7 @@ const IMU_CACHE_TTL_MS: u64 = 500;
 const XT_PEER_TX_CAP_BYTES: usize = 2 * 1024 * 1024;
 const FT_PEER_TX_CAP_BYTES: usize = wire.MAX_FRAME_BYTES;
 const JSON_ARENA_RETAIN_LIMIT_BYTES: usize = 64 * 1024;
+const LOG_ROTATE_BYTES: u64 = 50 * 1024 * 1024;
 
 const PeerKind = union(enum) {
     tcp: sys.SockAddrV4,
@@ -102,6 +103,7 @@ const Config = struct {
     listen_tcp: ?sys.SockAddrV4 = null,
     parent_fd: ?sys.fd_t = null,
     pi_115200: bool = false,
+    log_file: ?[]const u8 = null,
 };
 
 const SuperNode = struct {
@@ -161,6 +163,7 @@ const SuperNode = struct {
     corrupt_out_crc_until_ms: u64 = 0,
     rogue_out_until_ms: u64 = 0,
     pending_disk_fault: DiskFault = .none,
+    next_rotate_check_ms: u64 = 0,
     prng: std.Random.DefaultPrng,
 
     // Scratch buffers reused across frames to avoid churn.
@@ -1369,11 +1372,53 @@ const SuperNode = struct {
         }
     }
 
+    fn ensureLogFileAppend(log_file: ?[]const u8) void {
+        const lf = log_file orelse return;
+        if (lf.len == 0 or lf.len > 4090) return;
+        var p_buf: [4096]u8 = @splat(0);
+        @memcpy(p_buf[0..lf.len], lf);
+        const path: [:0]const u8 = p_buf[0..lf.len :0];
+        if (sys.fdMatchesPath(posix.STDERR_FILENO, path)) {
+            sys.ensureAppendMode(posix.STDERR_FILENO);
+        }
+        if (sys.fdMatchesPath(posix.STDOUT_FILENO, path)) {
+            sys.ensureAppendMode(posix.STDOUT_FILENO);
+        }
+    }
+
+    fn rotateLogFileAt(log_file: []const u8, max_bytes: u64) sys.RotateStatus {
+        if (log_file.len == 0 or log_file.len > 4090) return .skipped;
+        var p_buf: [4096]u8 = @splat(0);
+        var b_buf: [4098]u8 = @splat(0);
+        @memcpy(p_buf[0..log_file.len], log_file);
+        const path: [:0]const u8 = p_buf[0..log_file.len :0];
+        @memcpy(b_buf[0..log_file.len], log_file);
+        b_buf[log_file.len] = '.';
+        b_buf[log_file.len + 1] = '1';
+        const backup: [:0]const u8 = b_buf[0 .. log_file.len + 2 :0];
+        return sys.rotateFileInPlace(path, backup, max_bytes);
+    }
+
+    fn maybeRotateLog(self: *SuperNode, now: u64) void {
+        const lf = self.cfg.log_file orelse return;
+        if (now < self.next_rotate_check_ms) return;
+        switch (rotateLogFileAt(lf, LOG_ROTATE_BYTES)) {
+            .skipped, .rotated => self.next_rotate_check_ms = now +| 5_000,
+            .failed => {
+                std.debug.print("[super-{s}-{s}] warning: log rotation failed; retrying in 60s\n", .{
+                    self.tagPrefix(), self.cfg.id,
+                });
+                self.next_rotate_check_ms = now +| 60_000;
+            },
+        }
+    }
+
     fn run(self: *SuperNode) !void {
         // Open UART devices immediately if configured.
         const start_ms = sys.nowMs();
         self.last_fast_tick_ms = start_ms;
         self.last_slow_tick_ms = start_ms;
+        self.next_rotate_check_ms = start_ms +| 5_000;
         for (self.peers.items) |*p| {
             if (p.kind == .uart) {
                 self.tryStartPeerConnect(p, start_ms);
@@ -1402,6 +1447,7 @@ const SuperNode = struct {
 
         while (!sys.stop_requested.load(.acquire)) {
             const now = sys.nowMs();
+            self.maybeRotateLog(now);
 
             // 1. Non-blocking child lifecycle state machine: reap, eof_grace, killing, draining_pgroup, spawn.
             switch (self.child_state) {
@@ -1878,6 +1924,7 @@ fn usage() noreturn {
         \\  --peer ID=uart:///dev/ttySC0@921600  Add UART peer link (repeatable)
         \\  --parent-fd FD                  Optional inherited parent lifeline pipe fd
         \\  --pi-115200                     Set MONSTERXT_PI_115200=1 for 115200-baud Pi UART tuning
+        \\  --log-file PATH                 Rotate stdout/stderr log file at 50 MiB (.1 backup)
         \\
     , .{});
     std.process.exit(2);
@@ -1937,6 +1984,13 @@ pub fn main(init: std.process.Init) !void {
             cfg.parent_fd = pfd;
         } else if (std.mem.eql(u8, a, "--pi-115200")) {
             cfg.pi_115200 = true;
+        } else if (std.mem.eql(u8, a, "--log-file")) {
+            const lf = next(args, &i);
+            if (lf.len == 0 or lf.len > 4090) {
+                std.debug.print("invalid --log-file: length must be 1..4090 bytes\n", .{});
+                return error.InvalidLogFile;
+            }
+            cfg.log_file = lf;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             usage();
         } else {
@@ -1971,6 +2025,8 @@ pub fn main(init: std.process.Init) !void {
         .peers = peers,
         .prng = std.Random.DefaultPrng.init(sys.nowMs() ^ (@as(u64, cfg.bridge_bind.port) << 16)),
     };
+
+    SuperNode.ensureLogFileAppend(cfg.log_file);
 
     const run_res = node.run();
     const fatal = node.fatal_exit;
@@ -2830,4 +2886,39 @@ test "outSendDest routes Xt fault frames directly to director_addr and control f
     };
     defer ft_node.deinit();
     try std.testing.expectEqual(ft_out, ft_node.outSendDest(fault_json));
+}
+
+test "rotateLogFileAt rotates oversize log in place to .1 and preserves O_APPEND fd" {
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    var b_buf: [98]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_super_rot_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path_z: [:0]const u8 = p_buf[0..p_s.len :0];
+    const b_s = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "{s}.1", .{p_s});
+    b_buf[b_s.len] = 0;
+    const backup_z: [:0]const u8 = b_buf[0..b_s.len :0];
+    _ = c.unlink(path_z.ptr);
+    _ = c.unlink(backup_z.ptr);
+    defer {
+        _ = c.unlink(path_z.ptr);
+        _ = c.unlink(backup_z.ptr);
+    }
+
+    const fd = try posix.openat(posix.AT.FDCWD, path_z, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .TRUNC = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer sys.closeFd(fd);
+
+    try std.testing.expectEqual(@as(isize, 10), c.write(fd, "0123456789", 10));
+    try std.testing.expectEqual(sys.RotateStatus.rotated, SuperNode.rotateLogFileAt(p_s, 10));
+    try std.testing.expectEqual(@as(?u64, 10), sys.getFileSize(backup_z));
+    try std.testing.expectEqual(@as(?u64, 0), sys.getFileSize(path_z));
+
+    try std.testing.expectEqual(@as(isize, 5), c.write(fd, "after", 5));
+    try std.testing.expectEqual(@as(?u64, 5), sys.getFileSize(path_z));
 }
