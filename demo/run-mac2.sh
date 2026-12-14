@@ -95,10 +95,10 @@ if pgrep -f "$demo_pat" >/dev/null 2>&1; then
     fi
 fi
 
-# Allow children up to 2.5s to finish self-teardown via LifelinePipe (pausing X-Plane and
+# Allow children up to 3.5s to finish self-teardown via LifelinePipe (pausing X-Plane and
 # unlinking macOS shm) before escalating to SIGKILL on any stragglers.
 i=0
-while [ "$i" -lt 25 ]; do
+while [ "$i" -lt 35 ]; do
     if ! pgrep -f "$zig_pat" >/dev/null 2>&1 && ! pgrep -f "$rust_pat" >/dev/null 2>&1; then
         break
     fi

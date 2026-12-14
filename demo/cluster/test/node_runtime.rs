@@ -4,12 +4,13 @@ use monsterxt_demo_cluster::{
         ActiveIpc, CleanupInFlightGuard, CloseOutcome, EXIT_CLOSE_TIMEOUT, EXIT_CRASH_LOOP,
         EXIT_HEALTH_TIMEOUT, EXIT_LINK_IO, EXIT_POLL_TIMEOUT, EmergencyCleanup,
         WorkerFaultController, acquire_exclusive_lock, emergency_kill_and_reap_pids,
-        fatal_exit_code, finish_parent_process, finish_worker_owner, forward_ipc_to_worker,
-        is_fd_closed_nonblock, parse_parent_args, reap_remaining_children_until,
-        record_attempt_is_crash_loop, spawn_parent_lifeline_watcher,
+        fatal_exit_code, finish_parent_process, finish_parent_shutdown, finish_worker_owner,
+        forward_ipc_to_worker, is_fd_closed_nonblock, parse_parent_args,
+        reap_remaining_children_until, record_attempt_is_crash_loop,
+        remove_dir_all_ignore_not_found, spawn_parent_lifeline_watcher,
     },
     protocol::FaultInject,
-    superlink::DisconnectReason,
+    superlink::{DisconnectReason, SuperLink},
 };
 use std::{
     cell::Cell,
@@ -341,4 +342,54 @@ fn emergency_kill_and_reap_pids_kills_and_reaps_own_pgroup_child() {
     assert_eq!(rc, -1);
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     let _ = child.try_wait();
+}
+
+#[test]
+fn remove_dir_all_ignore_not_found_succeeds_for_missing_and_existing_dirs() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    std::fs::write(dir.join("file.txt"), b"ok").unwrap();
+    remove_dir_all_ignore_not_found(&dir).expect("existing dir removed");
+    assert!(!dir.exists());
+    remove_dir_all_ignore_not_found(&dir).expect("missing dir ignored");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finish_parent_shutdown_skips_close_when_driver_done_and_drains_superlink() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (a, b) = tokio::io::duplex(1024);
+            let (a_rd, a_wr) = tokio::io::split(a);
+            let (link, tasks) = SuperLink::spawn_io(a_rd, a_wr, 1024);
+
+            let close_polled = Rc::new(Cell::new(false));
+            let close_polled_flag = close_polled.clone();
+            let close_fut = async move {
+                close_polled_flag.set(true);
+                Err::<(), &'static str>("Supervisor API queue is full or stopped")
+            };
+
+            let mut driver_task = tokio::task::spawn_local(async {});
+            let _ = (&mut driver_task).await;
+
+            let mut shutdown_err_called = false;
+            let (outcome, join_err) = finish_parent_shutdown(
+                "test-node",
+                close_fut,
+                true,
+                &mut driver_task,
+                &link,
+                Some(tasks),
+                |_| shutdown_err_called = true,
+            )
+            .await;
+
+            assert!(matches!(outcome, CloseOutcome::Ok));
+            assert!(join_err.is_none());
+            assert!(!close_polled.get());
+            assert!(!shutdown_err_called);
+            assert!(link.is_closed());
+            drop(b);
+        })
+        .await;
 }

@@ -642,6 +642,14 @@ pub fn create_attempt_ipc_dir(
     Ok((directory, shm_prefix))
 }
 
+pub fn remove_dir_all_ignore_not_found(path: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Complete parent process teardown after `LocalSet::run_until` has dropped all Tokio tasks and
 /// `tokio::process::Child` handles, while the exclusive node flock is still held in `main()`.
 /// Returns `true` if a `spawn_blocking` IPC cleanup task is still in flight after `rt.shutdown_timeout()`.
@@ -660,7 +668,7 @@ where
             return true;
         }
         cleanup_ns(&ipc.dir, &ipc.prefix);
-        let _ = std::fs::remove_dir_all(&ipc.dir);
+        let _ = remove_dir_all_ignore_not_found(&ipc.dir);
     }
     false
 }
@@ -749,22 +757,26 @@ where
 {
     super_link.clear_peer_handler();
     super_link.clear_fault_handler();
-    let close_outcome = match tokio::time::timeout(PARENT_CLOSE_TIMEOUT, close_fut).await {
-        Ok(Ok(())) => CloseOutcome::Ok,
-        Ok(Err(err)) => {
-            let detail = format!("supervisor.close(false) failed: {err}");
-            eprintln!("[{log_prefix}] {detail}");
-            on_shutdown_error(&detail);
-            CloseOutcome::Err(err)
-        }
-        Err(_) => {
-            let detail = format!(
-                "supervisor.close(false) timed out after {}ms",
-                PARENT_CLOSE_TIMEOUT.as_millis()
-            );
-            eprintln!("[{log_prefix}] {detail}");
-            on_shutdown_error(&detail);
-            CloseOutcome::TimedOut
+    let close_outcome = if driver_done {
+        CloseOutcome::Ok
+    } else {
+        match tokio::time::timeout(PARENT_CLOSE_TIMEOUT, close_fut).await {
+            Ok(Ok(())) => CloseOutcome::Ok,
+            Ok(Err(err)) => {
+                let detail = format!("supervisor.close(false) failed: {err}");
+                eprintln!("[{log_prefix}] {detail}");
+                on_shutdown_error(&detail);
+                CloseOutcome::Err(err)
+            }
+            Err(_) => {
+                let detail = format!(
+                    "supervisor.close(false) timed out after {}ms",
+                    PARENT_CLOSE_TIMEOUT.as_millis()
+                );
+                eprintln!("[{log_prefix}] {detail}");
+                on_shutdown_error(&detail);
+                CloseOutcome::TimedOut
+            }
         }
     };
     let mut driver_join_err = None;

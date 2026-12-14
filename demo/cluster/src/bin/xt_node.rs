@@ -26,7 +26,8 @@ use monsterxt_demo_cluster::{
         NODES, ParentArgs, WORKER_DRAIN_DELAY, WorkerFaultController, create_attempt_ipc_dir,
         disconnect_error_message, endpoints, fatal_exit_code, finish_parent_process,
         finish_parent_shutdown, finish_worker_owner, forward_ipc_to_worker, parse_parent_args,
-        pi_115200_enabled, prepare_parent_process, record_attempt_is_crash_loop, run_health_loop,
+        pi_115200_enabled, prepare_parent_process, record_attempt_is_crash_loop,
+        remove_dir_all_ignore_not_found, run_health_loop,
     },
     protocol::{
         FaultInject, NodeToSim, PollXtReply, SamplePayload, decode_sample_wire, encode_imu_sample,
@@ -719,8 +720,10 @@ async fn setup_attempt(
             let guard = CleanupInFlightGuard::enter(attempt_cleanup_flag);
             let ns_res = match tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let _guard = guard;
-                cleanup_namespace(&ns_for_cleanup)?;
-                std::fs::remove_dir_all(&dir_for_cleanup)?;
+                let ns_res = cleanup_namespace(&ns_for_cleanup);
+                let dir_res = remove_dir_all_ignore_not_found(&dir_for_cleanup);
+                ns_res?;
+                dir_res?;
                 Ok(())
             })
             .await
@@ -1171,6 +1174,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
     let mut open_done = false;
     let mut open_driver_done = false;
     let mut health_done = false;
+    let mut open_driver_join_err: Option<Error> = None;
     let mut open_driver_err: Option<Error> = None;
     {
         let open_fut = supervisor.open();
@@ -1208,7 +1212,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
             res = &mut driver_task => {
                 open_driver_done = true;
                 if let Err(err) = res {
-                    open_driver_err = Some(join_error(err));
+                    open_driver_join_err = Some(join_error(err));
                 } else {
                     open_driver_err = Some(error("supervisor driver exited during open"));
                 }
@@ -1234,7 +1238,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
             &fatal_fault_sent,
             open_driver_done,
             &mut driver_task,
-            None,
+            open_driver_join_err,
             open_driver_err,
         )
         .await;
@@ -1561,13 +1565,16 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
             }
         }
         res = &mut poll_task => {
-            if let Some(reason) = super_link.disconnect_reason() {
+            if let Err(err) = res {
+                eprintln!("[{id}] poll_task failed unexpectedly: {err}");
+                task_exited_err = Some(join_error(err));
+            } else if let Some(reason) = super_link.disconnect_reason() {
                 if let Some(msg) = disconnect_error_message(reason) {
                     eprintln!("[{id}] {msg} — exiting");
                     task_exited_err = Some(error(msg));
                 }
             } else {
-                eprintln!("[{id}] SuperLink poll task exited unexpectedly: {res:?}");
+                eprintln!("[{id}] SuperLink poll task exited unexpectedly");
                 task_exited_err = Some(error("poll_task exited unexpectedly"));
             }
         }

@@ -600,6 +600,7 @@ fn fsyncParentDir(path: [:0]const u8) void {
 }
 
 fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8, max_copy_bytes: u64) bool {
+    if (stop_requested.load(.acquire)) return false;
     const src_fd = posix.openat(posix.AT.FDCWD, src_path, .{
         .ACCMODE = .RDONLY,
         .CLOEXEC = true,
@@ -617,6 +618,7 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8, max_copy_byt
     if (builtin.os.tag == .linux) {
         const FICLONE: u32 = 0x40049409;
         if (std.os.linux.ioctl(dst_fd, FICLONE, @as(usize, @intCast(src_fd))) == 0) {
+            if (stop_requested.load(.acquire)) return false;
             return fsyncFd(dst_fd);
         }
     }
@@ -624,6 +626,7 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8, max_copy_byt
     var buf: [65536]u8 = undefined;
     var remaining: u64 = max_copy_bytes;
     while (remaining > 0) {
+        if (stop_requested.load(.acquire)) return false;
         const to_read: usize = @intCast(@min(remaining, buf.len));
         const n = c.read(src_fd, &buf, to_read);
         if (n == 0) break;
@@ -634,6 +637,7 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8, max_copy_byt
         var off: usize = 0;
         const limit: usize = @intCast(n);
         while (off < limit) {
+            if (stop_requested.load(.acquire)) return false;
             const w = c.write(dst_fd, buf[off..limit].ptr, limit - off);
             if (w < 0) {
                 if (c.errno(w) == .INTR) continue;
@@ -644,6 +648,7 @@ fn copyFileFallback(src_path: [:0]const u8, dst_path: [:0]const u8, max_copy_byt
         }
         remaining -= @as(u64, @intCast(limit));
     }
+    if (stop_requested.load(.acquire)) return false;
     return fsyncFd(dst_fd);
 }
 
@@ -686,6 +691,7 @@ pub fn rotateFileInPlace(
     backup_path: [:0]const u8,
     max_bytes: u64,
 ) RotateStatus {
+    if (stop_requested.load(.acquire)) return .skipped;
     const size = getFileSize(path) orelse return .skipped;
     if (size < max_bytes) return .skipped;
 
@@ -714,7 +720,11 @@ pub fn rotateFileInPlace(
         }
     } else if (!copyFileFallback(path, tmp_path, size)) {
         _ = c.unlink(tmp_path.ptr);
-        return .failed;
+        return if (stop_requested.load(.acquire)) .skipped else .failed;
+    }
+    if (stop_requested.load(.acquire)) {
+        _ = c.unlink(tmp_path.ptr);
+        return .skipped;
     }
     if (c.rename(tmp_path.ptr, backup_path.ptr) != 0) {
         _ = c.unlink(tmp_path.ptr);
@@ -1263,4 +1273,53 @@ test "isFileFlocked detects active flock without creating or unlinking lock file
     closeFd(fd);
     closed = true;
     try std.testing.expect(!isFileFlocked(path));
+}
+
+test "rotateFileInPlace aborts cleanly without tmp file or clobber when stop_requested is set" {
+    const pid = c.getpid();
+    var p_buf: [96]u8 = @splat(0);
+    var b_buf: [96]u8 = @splat(0);
+    var t_buf: [100]u8 = @splat(0);
+    const p_s = try std.fmt.bufPrint(p_buf[0 .. p_buf.len - 1], "/tmp/mxt_rot_stop_{d}.log", .{pid});
+    p_buf[p_s.len] = 0;
+    const path: [:0]const u8 = p_buf[0..p_s.len :0];
+    const b_s = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "/tmp/mxt_rot_stop_{d}.log.1", .{pid});
+    b_buf[b_s.len] = 0;
+    const backup: [:0]const u8 = b_buf[0..b_s.len :0];
+    const t_s = try std.fmt.bufPrint(t_buf[0 .. t_buf.len - 1], "/tmp/mxt_rot_stop_{d}.log.1.tmp", .{pid});
+    t_buf[t_s.len] = 0;
+    const tmp_path: [:0]const u8 = t_buf[0..t_s.len :0];
+
+    _ = c.unlink(path.ptr);
+    _ = c.unlink(backup.ptr);
+    _ = c.unlink(tmp_path.ptr);
+    defer _ = c.unlink(path.ptr);
+    defer _ = c.unlink(backup.ptr);
+    defer _ = c.unlink(tmp_path.ptr);
+
+    const p_fd = try posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    try std.testing.expectEqual(@as(isize, 10), c.write(p_fd, "0123456789", 10));
+    closeFd(p_fd);
+
+    const b_fd = try posix.openat(posix.AT.FDCWD, backup, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    try std.testing.expectEqual(@as(isize, 4), c.write(b_fd, "prev", 4));
+    closeFd(b_fd);
+
+    const prev_stop = stop_requested.swap(true, .acq_rel);
+    defer stop_requested.store(prev_stop, .release);
+
+    try std.testing.expectEqual(RotateStatus.skipped, rotateFileInPlace(path, backup, 5));
+    try std.testing.expectEqual(@as(?u64, 10), getFileSize(path));
+    try std.testing.expectEqual(@as(?u64, 4), getFileSize(backup));
+    try std.testing.expectEqual(@as(?u64, null), getFileSize(tmp_path));
 }
