@@ -766,14 +766,23 @@ static void fly_aerobatic(
             done_deg = 165.0f;
         } else if (state.mode == MODE_DIVE) {
             /* MODE_DIVE: dramatic steep (-68 deg) wings-level nose dive at idle throttle
-               down to a speed-scaled pull-out floor (~8,000-9,200 ft -> bottoms ~6,300 ft). */
-            target_p = clampf(1.8f * wrap180(0.0f - s->roll_deg), -55.0f, 55.0f);
-            float dive_pitch = -68.0f;
-            if (s->ias_kt > 450.0f) {
-                dive_pitch += clampf((s->ias_kt - 450.0f) * 0.85f, 0.0f, 43.0f);
+               down to a speed-scaled pull-out floor (~8,000-9,200 ft -> bottoms ~6,300 ft).
+               If steep bank/inversion develops during dive entry, roll upright and unload pitch first. */
+            float abs_roll = fabsf_local(wrap180(s->roll_deg));
+            if (abs_roll >= 60.0f) {
+                target_p = clampf(1.8f * wrap180(0.0f - s->roll_deg), -75.0f, 75.0f);
+                target_q = 0.0f;
+                target_r = 0.0f;
+                state.pitch_rate_int *= 0.8f;
+            } else {
+                target_p = clampf(1.8f * wrap180(0.0f - s->roll_deg), -55.0f, 55.0f);
+                float dive_pitch = -68.0f;
+                if (s->ias_kt > 450.0f) {
+                    dive_pitch += clampf((s->ias_kt - 450.0f) * 0.85f, 0.0f, 43.0f);
+                }
+                target_q = clampf(1.5f * (dive_pitch - s->pitch_deg), -30.0f, 35.0f);
+                target_r = coordinated_yaw_rate(s);
             }
-            target_q = clampf(1.5f * (dive_pitch - s->pitch_deg), -30.0f, 35.0f);
-            target_r = coordinated_yaw_rate(s);
             thr = 0.02f;
             done_deg = 1e9f;
         } else {

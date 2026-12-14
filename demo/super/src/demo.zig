@@ -730,6 +730,13 @@ fn isStaleXtLeader(
     return false;
 }
 
+fn xtNonLeaderAppliesToRun(cur_run: []const u8, msg_run: ?[]const u8) bool {
+    if (cur_run.len == 0) return true;
+    const r = msg_run orelse return true;
+    if (r.len == 0) return true;
+    return std.mem.eql(u8, cur_run, r);
+}
+
 fn isSimActive(paused: bool, no_xplane: bool, bridge_ready_sent: bool) bool {
     return !paused and (no_xplane or bridge_ready_sent);
 }
@@ -2122,6 +2129,8 @@ pub fn main(init: std.process.Init) !void {
                     if (run_s.len > 0) {
                         synth_voter.observeAppliedRun(run_s, m.seq);
                         if (!xt_run.eql(run_s)) {
+                            clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                            xt_leader_from_control = false;
                             xt_run.set(run_s);
                             xt_term = 0;
                             last_sync_log_seq = -1;
@@ -2182,6 +2191,8 @@ pub fn main(init: std.process.Init) !void {
                         }
                         if (vote.apply_now) {
                             if (run_s.len > 0 and !xt_run.eql(run_s)) {
+                                clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
+                                xt_leader_from_control = false;
                                 xt_run.set(run_s);
                                 xt_term = 0;
                                 last_sync_log_seq = -1;
@@ -2281,6 +2292,9 @@ pub fn main(init: std.process.Init) !void {
                     const leader_changed = !xt_leader.eql(from);
                     const changed = leader_changed or run_changed or logged_run_changed;
                     const followers_changed = !xt_followers.eql(f_str.slice());
+                    if (run_changed and !xt_run.isEmpty() and m.followers.len >= 1) {
+                        synth_voter.retireRun(xt_run.slice());
+                    }
                     xt_leader.set(from);
                     xt_leader_from_control = false;
                     if (leader_changed) xt_leader_elected_ms = t;
@@ -2317,7 +2331,7 @@ pub fn main(init: std.process.Init) !void {
                     if (same_run) {
                         xt_term = advanceTermOnNonLeader(xt_term, xt_leader.slice(), from, m.term);
                     }
-                    if (xt_leader.eql(from)) {
+                    if (xtNonLeaderAppliesToRun(xt_run.slice(), m.run) and xt_leader.eql(from)) {
                         clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
                         xt_leader_from_control = false;
                         hud_dirty = true;
@@ -2938,6 +2952,8 @@ pub fn main(init: std.process.Init) !void {
                     show_idle_since_ms = null;
                 }
             }
+        } else {
+            show_idle_since_ms = null;
         }
 
         // 8. 24-Fault Chaos Director: fires only when both clusters are healthy & prior fault settled.
@@ -3694,4 +3710,21 @@ test "isSimActive stays false before bridge_ready_sent even if X-Plane initially
     try std.testing.expect(!isSimActive(true, false, true));
     try std.testing.expect(isSimActive(false, false, true));
     try std.testing.expect(isSimActive(false, true, false));
+}
+
+test "xtNonLeaderAppliesToRun blocks delayed other-run non-leader status from clearing live leader" {
+    try std.testing.expect(xtNonLeaderAppliesToRun("", "runA"));
+    try std.testing.expect(xtNonLeaderAppliesToRun("runB", null));
+    try std.testing.expect(xtNonLeaderAppliesToRun("runB", ""));
+    try std.testing.expect(xtNonLeaderAppliesToRun("runB", "runB"));
+    try std.testing.expect(!xtNonLeaderAppliesToRun("runB", "runA"));
+}
+
+test "quorum leader run transition retires previous run against paused delayed leader status" {
+    var v: voter_mod.ActuatorVoter = .{};
+    // Simulate active runA before any actuator_voted arrives (e.g. paused), then quorum switches to runB.
+    try std.testing.expect(!v.isRetiredRun("runA"));
+    v.retireRun("runA");
+    try std.testing.expect(v.isRetiredRun("runA"));
+    try std.testing.expect(!v.isRetiredRun("runB"));
 }

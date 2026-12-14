@@ -183,20 +183,24 @@ pub const ActuatorVoter = struct {
         return false;
     }
 
-    fn retireCurrentRun(self: *ActuatorVoter) void {
-        if (self.last_run_len == 0) return;
+    pub fn retireRun(self: *ActuatorVoter, run: []const u8) void {
+        if (run.len == 0 or run.len > 32 or self.isRetiredRun(run)) return;
         const idx = self.retired_head;
-        @memcpy(self.retired_runs[idx][0..self.last_run_len], self.last_run_buf[0..self.last_run_len]);
-        self.retired_run_lens[idx] = @intCast(self.last_run_len);
+        @memcpy(self.retired_runs[idx][0..run.len], run);
+        self.retired_run_lens[idx] = @intCast(run.len);
         self.retired_head = (self.retired_head + 1) % self.retired_runs.len;
+    }
+
+    fn retireCurrentRun(self: *ActuatorVoter) void {
+        self.retireRun(self.last_run_buf[0..self.last_run_len]);
     }
 
     /// Record an authoritative applied `(run, seq)` observed from `flight-bridge` so
     /// `isRetiredRun()` stays aligned without running a duplicate voter in `demo`.
     pub fn observeAppliedRun(self: *ActuatorVoter, run: []const u8, seq: i64) void {
         if (run.len == 0 or run.len > 32 or seq < 0) return;
+        if (self.isRetiredRun(run)) return;
         const same_run = self.last_run_len > 0 and std.mem.eql(u8, self.last_run_buf[0..self.last_run_len], run);
-        if (!same_run and self.isRetiredRun(run)) return;
         if (!same_run) {
             self.retireCurrentRun();
             @memcpy(self.last_run_buf[0..run.len], run);
@@ -218,10 +222,10 @@ pub const ActuatorVoter = struct {
             return .{ .crc_bad = true };
         }
 
-        const same_run = self.last_run_len > 0 and std.mem.eql(u8, self.last_run_buf[0..self.last_run_len], run);
-        if (!same_run and self.isRetiredRun(run)) {
+        if (self.isRetiredRun(run)) {
             return .{};
         }
+        const same_run = self.last_run_len > 0 and std.mem.eql(u8, self.last_run_buf[0..self.last_run_len], run);
         if (same_run and seq < self.last_seq) {
             return .{};
         }
@@ -504,4 +508,13 @@ test "voter accurately attributes outlier regardless of arrival order and reject
     v.observeAppliedRun("runB", 1);
     try std.testing.expect(v.isRetiredRun("runA"));
     try std.testing.expect(!v.isRetiredRun("runB"));
+
+    // retireRun retires a run idempotently without consuming duplicate ring slots and blocks late votes.
+    v.retireRun("runB");
+    const head_after_first = v.retired_head;
+    v.retireRun("runB");
+    try std.testing.expectEqual(head_after_first, v.retired_head);
+    try std.testing.expect(v.isRetiredRun("runB"));
+    _ = v.submit("1", "runB", 5, good);
+    try std.testing.expect(!v.submit("2", "runB", 5, good).apply_now);
 }

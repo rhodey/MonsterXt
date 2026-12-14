@@ -883,3 +883,63 @@ fn inverted_stall_loop_apex_departure_and_orbit_reset() {
     raw[32..36].copy_from_slice(&sum2.to_le_bytes());
     assert!(decode_control_output(&raw).is_err());
 }
+
+#[test]
+fn mode_dive_unloads_pitch_when_steeply_banked_or_inverted() {
+    let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+    ap.send_command(MODE_DIVE, 1, 0.0, 0.0, 1.0).unwrap();
+    let entry = ImuSample {
+        roll_deg: 0.0,
+        pitch_deg: -5.0,
+        heading_deg: 90.0,
+        ias_kt: 320.0,
+        alt_ft: 14000.0,
+        ..Default::default()
+    };
+    let out_e = ap.step_sensor(0.05, &[entry]).unwrap();
+    assert_eq!(out_e.mode, MODE_DIVE);
+    assert_eq!(out_e.phase, PHASE_EXEC);
+
+    // Inverted/steeply banked during fast dive (roll=120 deg, ias=485 kt, pitch=-68 deg):
+    // must roll aggressively left toward wings-level and unload pitch rather than pulling
+    // earth-frame up while steeply banked/inverted.
+    let banked_dive = ImuSample {
+        roll_deg: 120.0,
+        pitch_deg: -68.0,
+        ias_kt: 485.0,
+        alt_ft: 13000.0,
+        ..entry
+    };
+    let mut out_inv = out_e;
+    for _ in 0..8 {
+        out_inv = ap.step_sensor(0.05, &[banked_dive]).unwrap();
+    }
+    assert_eq!(out_inv.mode, MODE_DIVE);
+    assert_eq!(out_inv.phase, PHASE_EXEC);
+    assert!(
+        out_inv.roll < -0.15,
+        "steeply banked dive must roll aggressively toward wings-level, got roll={}",
+        out_inv.roll
+    );
+    assert!(
+        out_inv.pitch.abs() < 0.05,
+        "steeply banked dive must unload pitch before pulling up, got pitch={}",
+        out_inv.pitch
+    );
+
+    // Once rolled upright, overspeed dive pull-up resumes normally.
+    let upright_dive = ImuSample {
+        roll_deg: 10.0,
+        ..banked_dive
+    };
+    let mut out_up = out_inv;
+    for _ in 0..6 {
+        out_up = ap.step_sensor(0.05, &[upright_dive]).unwrap();
+    }
+    assert_eq!(out_up.mode, MODE_DIVE);
+    assert!(
+        out_up.pitch > 0.15,
+        "upright fast dive should resume shallowing pull-up, got pitch={}",
+        out_up.pitch
+    );
+}
