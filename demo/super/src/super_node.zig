@@ -453,6 +453,13 @@ const SuperNode = struct {
             self.cfg.out_addr;
     }
 
+    fn outSendDest(self: *const SuperNode, payload: []const u8) sys.SockAddrV4 {
+        if (self.cfg.kind == .xt and std.mem.indexOf(u8, payload, "\"type\":\"fault\"") != null) {
+            return self.faultDest();
+        }
+        return self.cfg.out_addr;
+    }
+
     fn writeJsonEscapedBounded(w: *std.Io.Writer, s: []const u8, reserve_tail: usize) void {
         const max_end = w.buffer.len -| reserve_tail;
         for (s) |ch| {
@@ -604,7 +611,7 @@ const SuperNode = struct {
             if (!got) break;
             const raw = self.frame_scratch.items;
             if (raw.len > 1 and raw[0] == wire.TAG_OUT_SEND) {
-                sys.udpSendTo(self.bridge_udp_fd, raw[1..], self.cfg.out_addr);
+                sys.udpSendTo(self.bridge_udp_fd, raw[1..], self.outSendDest(raw[1..]));
             }
         }
         return read_st == .ok;
@@ -988,14 +995,15 @@ const SuperNode = struct {
     }
 
     fn forwardOutSend(self: *SuperNode, payload: []const u8, now: u64) void {
+        const dest = self.outSendDest(payload);
         const want_crc_bad = now < self.corrupt_out_crc_until_ms;
         const want_rogue = now < self.rogue_out_until_ms;
         if (!want_crc_bad and !want_rogue) {
-            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            sys.udpSendTo(self.bridge_udp_fd, payload, dest);
             return;
         }
         if (std.mem.indexOf(u8, payload, "\"type\":\"control\"") == null) {
-            sys.udpSendTo(self.bridge_udp_fd, payload, self.cfg.out_addr);
+            sys.udpSendTo(self.bridge_udp_fd, payload, dest);
             return;
         }
 
@@ -2788,4 +2796,38 @@ test "PeerLink closeOnError escalates UART backoff and enforces TCP retry cooldo
 
     tcp_peer.closeOnError(gpa, 1_000);
     try std.testing.expectEqual(@as(u64, 1_050), tcp_peer.next_retry_ms);
+}
+
+test "outSendDest routes Xt fault frames directly to director_addr and control frames to out_addr" {
+    const gpa = std.testing.allocator;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    const out_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49100 };
+    const dir_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49300 };
+    var xt_node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1", .out_addr = out_addr, .director_addr = dir_addr },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(1),
+    };
+    defer xt_node.deinit();
+
+    const fault_json = "{\"type\":\"fault\",\"from\":\"1\",\"kind\":\"supervisor_fatal\",\"detail\":\"boom\"}";
+    const ctrl_json = "{\"type\":\"control\",\"from\":\"1\",\"run\":\"r1\",\"seq\":1}";
+    try std.testing.expectEqual(dir_addr, xt_node.outSendDest(fault_json));
+    try std.testing.expectEqual(out_addr, xt_node.outSendDest(ctrl_json));
+
+    const ft_out: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49200 };
+    const ft_bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var ft_node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .ft, .id = "1", .out_addr = ft_out, .director_addr = dir_addr },
+        .bridge_udp_fd = ft_bridge_udp,
+        .prng = std.Random.DefaultPrng.init(2),
+    };
+    defer ft_node.deinit();
+    try std.testing.expectEqual(ft_out, ft_node.outSendDest(fault_json));
 }

@@ -101,6 +101,8 @@ const HUD_JOIN_GRACE_MS: u64 = 1_000;
 const FT_MANEUVER_INFLIGHT_TIMEOUT_MS: u64 = 3_000;
 const XT_BLACKOUT_ALERT_MS: u64 = 2_500;
 const XT_BLACKOUT_ALERT_PI_115200_MS: u64 = 5_000;
+const EXT_XT_SILENT_MS: u64 = 10_000;
+const EXT_XT_BOOT_GRACE_MS: u64 = 15_000;
 
 fn modeName(mode: u32) []const u8 {
     return switch (mode) {
@@ -346,6 +348,7 @@ const RotateResult = struct {
     ok: bool = true,
     attempted: bool = false,
     missing: bool = false,
+    error_log_missing: bool = false,
 };
 
 fn rotateLogsIfNeeded(log_file: ?[]const u8) RotateResult {
@@ -353,6 +356,7 @@ fn rotateLogsIfNeeded(log_file: ?[]const u8) RotateResult {
     if (error_log_fd) |efd| {
         if (!sys.fdMatchesPath(efd, "error.txt")) {
             res.missing = true;
+            res.error_log_missing = true;
             return res;
         }
     }
@@ -724,6 +728,10 @@ fn isStaleXtLeader(
     if (!same_run) return false;
     if (msg_term > 0 and cur_term > 0 and msg_term < cur_term) return true;
     return false;
+}
+
+fn isSimActive(paused: bool, no_xplane: bool, bridge_ready_sent: bool) bool {
+    return !paused and (no_xplane or bridge_ready_sent);
 }
 
 fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd, drop_node: ?[]const u8) void {
@@ -1463,6 +1471,8 @@ pub fn main(init: std.process.Init) !void {
     defer hud.deinit();
     if (hud.isEnabled()) {
         logLine("[demo] HUD overlay ready at http://127.0.0.1:{d}/ (OBS Browser Source 1920x1080)", .{cfg.hud_port});
+    } else if (cfg.hud_port > 0) {
+        logError("HUD_BIND_FAIL failed to bind HUD port {d} (HUD disabled)", .{cfg.hud_port});
     }
 
     var date_buf: [10]u8 = undefined;
@@ -1581,6 +1591,9 @@ pub fn main(init: std.process.Init) !void {
     var blackout_since_ms: u64 = 0;
     var xt_boot_blackout_alerted = false;
     var last_xt_recovery_ms: u64 = 0;
+    var ext_xt_hb_ms: [3]u64 = .{ 0, 0, 0 };
+    var ext_xt_silent_alerted: [3]bool = .{ false, false, false };
+    var ext_xt_silent_since_ms: [3]u64 = .{ 0, 0, 0 };
     var ft_blackout_alerted = false;
     var ft_blackout_since_ms: u64 = 0;
     var last_ft_recovery_ms: u64 = 0;
@@ -1616,6 +1629,9 @@ pub fn main(init: std.process.Init) !void {
         if (t >= next_rotate_check_ms) {
             const rot = rotateLogsIfNeeded(cfg.log_file);
             if (rot.missing) {
+                if (!rot.error_log_missing) {
+                    logError("DEMO_FATAL log file moved/deleted — exiting", .{});
+                }
                 std.debug.print("[demo] error.txt or log file was moved/deleted — exiting\n", .{});
                 fatal_exit_err = error.LogFileMissing;
                 break;
@@ -1964,6 +1980,14 @@ pub fn main(init: std.process.Init) !void {
                 if (!matched_local and cfg.external_xt_spec != null and std.mem.eql(u8, k, "xt")) {
                     if (nodeIndex(sid)) |idx| {
                         xt_node_live_ms[idx] = if (m.gate_open) t else 0;
+                        if (ext_xt_silent_alerted[idx]) {
+                            logError("EXT_XT_RECOVERED xt-{s} super_hb resumed after {d}ms", .{
+                                sid,
+                                t -| ext_xt_silent_since_ms[idx],
+                            });
+                            ext_xt_silent_alerted[idx] = false;
+                        }
+                        ext_xt_hb_ms[idx] = t;
                     }
                 }
                 continue;
@@ -1990,7 +2014,7 @@ pub fn main(init: std.process.Init) !void {
                     .lat_deg = m.lat_deg,
                     .lon_deg = m.lon_deg,
                 };
-                if (sim.paused) {
+                if (!isSimActive(sim.paused, cfg.no_xplane, bridge_ready_sent)) {
                     unpaused_since_ms = null;
                     show_idle_since_ms = null;
                     last_control_ms = null;
@@ -2601,6 +2625,19 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        // 3c. Track remote Pi Xt super_hb silence in --external-xt mode.
+        if (cfg.external_xt_spec != null and (t -| start_ms) >= EXT_XT_BOOT_GRACE_MS) {
+            for (NODE_IDS, 0..) |id, idx| {
+                const ref_ms = if (ext_xt_hb_ms[idx] > 0) ext_xt_hb_ms[idx] else start_ms;
+                const gap_ms = t -| ref_ms;
+                if (gap_ms >= EXT_XT_SILENT_MS and !ext_xt_silent_alerted[idx]) {
+                    ext_xt_silent_alerted[idx] = true;
+                    ext_xt_silent_since_ms[idx] = ref_ms;
+                    logError("EXT_XT_SILENT xt-{s} no super_hb for {d}ms", .{ id, gap_ms });
+                }
+            }
+        }
+
         // 4. Synthesize 30 Hz IMU frames in headless --no-xplane mode.
         if (cfg.no_xplane and (t -| last_synth_ms) >= synth_period_ms) {
             last_synth_ms = t;
@@ -2622,7 +2659,7 @@ pub fn main(init: std.process.Init) !void {
                 logLine("[demo] Clusters ready — {s}auto-unpausing X-Plane", .{
                     if (cfg.teleport) "teleported to SF Bay (9000ft / 350kt), " else "",
                 });
-            } else if (sim.paused and !ever_unpaused and (t -| last_ready_send_ms) >= 1000) {
+            } else if (!ever_unpaused and (t -| last_ready_send_ms) >= 1000) {
                 last_ready_send_ms = t;
                 sendJson(dir_udp, bridge_ctrl_addr, "{{\"type\":\"ready_to_fly\"}}", .{});
             }
@@ -2634,7 +2671,7 @@ pub fn main(init: std.process.Init) !void {
             logError("XT_BOOT_RECOVERED leader xt-{s} elected after {d}ms", .{ xt_leader.slice(), t -| start_ms });
             xt_boot_blackout_alerted = false;
         }
-        if (sim.paused and !ever_unpaused and xt_leader.isEmpty()) {
+        if (!ever_unpaused and xt_leader.isEmpty()) {
             const boot_age_ms = t -| start_ms;
             if (boot_age_ms >= 15_000 and !xt_boot_blackout_alerted) {
                 xt_boot_blackout_alerted = true;
@@ -2653,8 +2690,10 @@ pub fn main(init: std.process.Init) !void {
         }
 
         // 5. Log stale control notice when flight-bridge fail-safe takes over during election.
+        const boot_ready = cfg.no_xplane or bridge_ready_sent;
+        const sim_active = isSimActive(sim.paused, cfg.no_xplane, bridge_ready_sent);
         const control_fresh = if (last_control_ms) |at| (t -| at) < 500 else false;
-        if (!sim.paused and !control_fresh and last_control_ms != null and !stale_logged) {
+        if (sim_active and !control_fresh and last_control_ms != null and !stale_logged) {
             stale_logged = true;
             clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, t);
             xt_leader_from_control = false;
@@ -2663,7 +2702,7 @@ pub fn main(init: std.process.Init) !void {
             hud_dirty = true;
             logLine("[XT-FC] NO FRESH CONTROL (>500ms) — emergency fail-safe active while cluster elects", .{});
         }
-        if (!sim.paused) {
+        if (sim_active) {
             if (unpaused_since_ms == null) unpaused_since_ms = t;
             const sim_state_fresh = cfg.no_xplane or (last_sim_state_ms > 0 and (t -| last_sim_state_ms) < 5_000);
             const telemetry_live = sim_state_fresh and !rref_stale_alerted;
@@ -2712,7 +2751,7 @@ pub fn main(init: std.process.Init) !void {
             if (ft_gap_ms >= 8_000) {
                 if (!ft_blackout_alerted) {
                     ft_blackout_alerted = true;
-                    ft_blackout_since_ms = last_ft_activity_ms;
+                    ft_blackout_since_ms = t;
                     logError("FT_BLACKOUT no Ft leader activity for {d}ms (leader={s} seq={d} m={d})", .{
                         ft_gap_ms,
                         if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
@@ -2720,7 +2759,7 @@ pub fn main(init: std.process.Init) !void {
                         ft_missions,
                     });
                 }
-                if ((t -| ft_blackout_since_ms) >= 25_000 and cooldownElapsed(t, last_ft_recovery_ms, 45_000)) {
+                if ((t -| ft_blackout_since_ms) >= 17_000 and cooldownElapsed(t, last_ft_recovery_ms, 45_000)) {
                     last_ft_recovery_ms = t;
                     ft_recovery_attempts +|= 1;
                     const ft_total_ms = t -| ft_blackout_since_ms;
@@ -2755,13 +2794,14 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (sim.paused) {
+        if (!sim_active) {
             unpaused_since_ms = null;
             if ((t -| last_print_ms) >= 1000) {
                 last_print_ms = t;
                 logLine(
-                    "PAUSED | FT[leader={s}] XT[leader={s}] | {s}",
+                    "{s} | FT[leader={s}] XT[leader={s}] | {s}",
                     .{
+                        if (!boot_ready) "BOOT" else "PAUSED",
                         if (ft_leader.isEmpty()) "electing..." else ft_leader.slice(),
                         if (xt_leader.isEmpty()) "electing..." else xt_leader.slice(),
                         if (ever_unpaused) "press 'p' in X-Plane to resume" else if (bridge_ready_sent) "waiting for X-Plane unpause..." else "waiting for clusters...",
@@ -3503,10 +3543,12 @@ test "rotateLogsIfNeeded flags missing when tracked log file is unlinked" {
 
     const ok_res = rotateLogsIfNeeded(p_s);
     try std.testing.expect(!ok_res.missing);
+    try std.testing.expect(!ok_res.error_log_missing);
 
     _ = std.c.unlink(path_z.ptr);
     const gone_res = rotateLogsIfNeeded(p_s);
     try std.testing.expect(gone_res.missing);
+    try std.testing.expect(!gone_res.error_log_missing);
 }
 
 test "formatLogLine and formatErrorLine truncate long messages with ellipsis instead of dropping" {
@@ -3643,4 +3685,11 @@ test "writeClusterNodesJson keeps live healthy nodes electing or joining during 
 test "xtListenIp binds localhost locally and 0.0.0.0 with external Xt" {
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, xtListenIp(null));
     try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, xtListenIp("1=192.168.0.207:49101"));
+}
+
+test "isSimActive stays false before bridge_ready_sent even if X-Plane initially reports unpaused" {
+    try std.testing.expect(!isSimActive(false, false, false));
+    try std.testing.expect(!isSimActive(true, false, true));
+    try std.testing.expect(isSimActive(false, false, true));
+    try std.testing.expect(isSimActive(false, true, false));
 }

@@ -815,7 +815,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (state.paused) {
+        if (state.paused or (!cfg.resume_live and !ready_to_fly)) {
             last_step_ms = null;
             if (!state.has_crashed) {
                 gear_retracted = false;
