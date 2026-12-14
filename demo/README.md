@@ -3,7 +3,9 @@
 MonsterFt and MonsterXt working together to 24/7 fly an F-14 using [X-Plane 12](https://www.x-plane.com/)
 flight simulator. The simulation drives a number of F-14 stunts while also simulating
 a large number of hardware faults ("chaos") and showing that control of the plane is
-not lost.
+not lost. The Ft 3-node cluster runs Ground Control while the Xt 3-node cluster is
+Autopilot. IMU sensor readings, actuator controls, and an RF link are all simulated
+too.
 
 ### MonsterXt Faults (12)
 - **IMU Bad** — `+90°` roll spike on 1 Xt follower for 4 s; rejected by triplex median voting in `step.c`.
