@@ -165,7 +165,8 @@ Opening GitHub issues is also encouraged.
 ### Install
 
 The software is on NPM with version `0.8.0`. You'd use [the rust/](rust/)
-pretty much in all prod cases but the JS is here for dev/prototype:
+pretty much in all prod cases but the JS is here for dev/prototype. See
+[PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 
 ```sh
 npm install monsterxt
