@@ -99,6 +99,7 @@ const HUD_ELECTION_GRACE_MS: u64 = 3_000;
 const HUD_ELECTION_GRACE_PI_115200_MS: u64 = 5_000;
 const HUD_JOIN_GRACE_MS: u64 = 1_000;
 const FT_MANEUVER_INFLIGHT_TIMEOUT_MS: u64 = 3_000;
+const FT_WIPE_IGNORE_MS: u64 = 400;
 const XT_BLACKOUT_ALERT_MS: u64 = 2_500;
 const XT_BLACKOUT_ALERT_PI_115200_MS: u64 = 5_000;
 const EXT_XT_SILENT_MS: u64 = 10_000;
@@ -739,6 +740,10 @@ fn xtNonLeaderAppliesToRun(cur_run: []const u8, msg_run: ?[]const u8) bool {
 
 fn isSimActive(paused: bool, no_xplane: bool, bridge_ready_sent: bool) bool {
     return !paused and (no_xplane or bridge_ready_sent);
+}
+
+fn isXtTelemetryLive(no_xplane: bool, bridge_alive: bool, sim_state_fresh: bool, rref_stale_alerted: bool) bool {
+    return no_xplane or (bridge_alive and sim_state_fresh and !rref_stale_alerted);
 }
 
 fn broadcastRfCommand(fd: sys.fd_t, addrs: [3]sys.SockAddrV4, cmd: PendingRfCmd, drop_node: ?[]const u8) void {
@@ -1587,6 +1592,7 @@ pub fn main(init: std.process.Init) !void {
     var bridge_seen_sim_state = false;
     var bridge_healthy_ticks: u32 = 0;
     var bridge_crash_streak: u8 = 0;
+    var bridge_restarting = false;
     var bridge_killing = false;
     var bridge_kill_hard_ticks: u32 = 0;
     var bridge_last_kill_sig_ms: u64 = 0;
@@ -1607,6 +1613,7 @@ pub fn main(init: std.process.Init) !void {
     var ft_blackout_since_ms: u64 = 0;
     var last_ft_recovery_ms: u64 = 0;
     var ft_recovery_attempts: u32 = 0;
+    var ft_wipe_ignore_until_ms: u64 = 0;
     var rref_stale_alerted = false;
     var rref_stale_since_ms: u64 = 0;
     var last_rref_stale_log_ms: u64 = 0;
@@ -1734,6 +1741,9 @@ pub fn main(init: std.process.Init) !void {
             };
             const m = std.json.parseFromSliceLeaky(FtMsg, json_arena.allocator(), pkt, .{ .ignore_unknown_fields = true }) catch continue;
             const from = m.from orelse "?";
+            if (t < ft_wipe_ignore_until_ms and !std.mem.eql(u8, m.type, "fault")) {
+                continue;
+            }
 
             if (std.mem.eql(u8, m.type, "ft_change")) {
                 if (nodeIndex(from)) |idx| ft_node_live_ms[idx] = t;
@@ -1752,8 +1762,6 @@ pub fn main(init: std.process.Init) !void {
                         continue;
                     }
                     if (m.term > ft_term) ft_term = m.term;
-                    last_ft_activity_ms = t;
-                    ft_recovery_attempts = 0;
                     var f_str: SmallStr = .{};
                     formatFollowers(&f_str, m.followers);
                     const leader_changed = !ft_leader.eql(from);
@@ -1764,14 +1772,18 @@ pub fn main(init: std.process.Init) !void {
                     markFollowersLive(&ft_node_live_ms, m.followers, t);
                     ft_follower_count = m.followers.len;
                     if (m.seq > ft_seq) ft_seq = m.seq;
-                    if (ft_blackout_alerted) {
-                        logError("FT_RECOVERED leader ft-{s} resumed after {d}ms (seq={d} m={d})", .{
-                            from,
-                            t -| ft_blackout_since_ms,
-                            ft_seq,
-                            ft_missions,
-                        });
-                        ft_blackout_alerted = false;
+                    if (m.followers.len >= 1) {
+                        last_ft_activity_ms = t;
+                        ft_recovery_attempts = 0;
+                        if (ft_blackout_alerted) {
+                            logError("FT_RECOVERED leader ft-{s} resumed after {d}ms (seq={d} m={d})", .{
+                                from,
+                                t -| ft_blackout_since_ms,
+                                ft_seq,
+                                ft_missions,
+                            });
+                            ft_blackout_alerted = false;
+                        }
                     }
                     if (leader_changed) {
                         ft_leader_elected_ms = t;
@@ -1901,6 +1913,8 @@ pub fn main(init: std.process.Init) !void {
                     logError("CHILD_KILL_TIMEOUT ft-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "pgroup_drain_timeout")) {
                     logError("PGROUP_DRAIN_TIMEOUT ft-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "log_rotate_failed")) {
+                    logError("SUPER_LOG_ROTATE_FAIL ft-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "ft_supervisor_fatal")) {
                     logError("FT_FATAL ft-{s}: {s}", .{ from, detail_s });
                 }
@@ -2008,7 +2022,8 @@ pub fn main(init: std.process.Init) !void {
                 bridge_seen_sim_state = true;
                 const sim_state_was_stale = !cfg.no_xplane and last_sim_state_ms > 0 and (t -| last_sim_state_ms) >= 5_000;
                 last_sim_state_ms = t;
-                const recovered_telemetry = rref_stale_alerted or sim_state_was_stale;
+                const recovered_telemetry = rref_stale_alerted or sim_state_was_stale or bridge_restarting;
+                bridge_restarting = false;
                 if (rref_stale_alerted) {
                     logError("XPLANE_RREF_RECOVERED telemetry resumed after {d}ms", .{t -| rref_stale_since_ms});
                     rref_stale_alerted = false;
@@ -2388,6 +2403,10 @@ pub fn main(init: std.process.Init) !void {
                     logError("CHILD_KILL_TIMEOUT xt-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "pgroup_drain_timeout")) {
                     logError("PGROUP_DRAIN_TIMEOUT xt-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "log_rotate_failed")) {
+                    logError("SUPER_LOG_ROTATE_FAIL xt-{s}: {s}", .{ from, detail_s });
+                } else if (std.mem.eql(u8, kind_s, "uart_open_failed")) {
+                    logError("XT_UART_FAIL xt-{s}: {s}", .{ from, detail_s });
                 } else if (std.mem.eql(u8, kind_s, "supervisor_fatal")) {
                     logError("XT_FATAL xt-{s}: {s}", .{ from, detail_s });
                 }
@@ -2462,6 +2481,8 @@ pub fn main(init: std.process.Init) !void {
                     bridge_healthy_ticks = 0;
                     bridge_rx_this_tick = false;
                     bridge_silent_ticks = 0;
+                    last_sim_state_ms = 0;
+                    bridge_restarting = true;
                     if (!was_killing) {
                         var st_buf: [32]u8 = undefined;
                         const st_str = sys.formatReapStatus(st, &st_buf);
@@ -2489,6 +2510,8 @@ pub fn main(init: std.process.Init) !void {
                     bridge_last_kill_sig_ms = t;
                     bridge_unreapable_logged = false;
                     bridge_silent_ticks = 0;
+                    last_sim_state_ms = 0;
+                    bridge_restarting = true;
                 }
             }
             if (spawned.items[bslot] == 0 and t >= next_bridge_spawn_ms) {
@@ -2720,8 +2743,9 @@ pub fn main(init: std.process.Init) !void {
         }
         if (sim_active) {
             if (unpaused_since_ms == null) unpaused_since_ms = t;
+            const bridge_alive = cfg.no_xplane or (if (bridge_slot) |bslot| spawned.items[bslot] > 0 and !bridge_killing else false);
             const sim_state_fresh = cfg.no_xplane or (last_sim_state_ms > 0 and (t -| last_sim_state_ms) < 5_000);
-            const telemetry_live = sim_state_fresh and !rref_stale_alerted;
+            const telemetry_live = isXtTelemetryLive(cfg.no_xplane, bridge_alive, sim_state_fresh, rref_stale_alerted);
             const control_ref_ms = last_control_ms orelse unpaused_since_ms.?;
             const gap_ms = t -| control_ref_ms;
             const xt_blackout_alert_ms: u64 = if (cfg.pi_115200) XT_BLACKOUT_ALERT_PI_115200_MS else XT_BLACKOUT_ALERT_MS;
@@ -2787,6 +2811,7 @@ pub fn main(init: std.process.Init) !void {
                         ft_seq = 0;
                         ft_maneuver_inflight_ms = null;
                         pending_show_advance = false;
+                        ft_wipe_ignore_until_ms = t +| FT_WIPE_IGNORE_MS;
                         logError("FT_RECOVERY_WIPE prolonged Ft blackout ({d}ms, attempt={d}) — staggered 3-node SQLite wipe", .{ ft_total_ms, ft_recovery_attempts });
                         logCallout("[demo] >>> FT_RECOVERY_WIPE ({d}ms blackout, attempt={d}) — wiping all 3 Ft SQLite DBs <<<", .{ ft_total_ms, ft_recovery_attempts });
                         for (cfg.ft_addrs, 0..) |addr, f_idx| {
@@ -3727,4 +3752,12 @@ test "quorum leader run transition retires previous run against paused delayed l
     v.retireRun("runA");
     try std.testing.expect(v.isRetiredRun("runA"));
     try std.testing.expect(!v.isRetiredRun("runB"));
+}
+
+test "isXtTelemetryLive requires a live flight-bridge unless in --no-xplane mode" {
+    try std.testing.expect(!isXtTelemetryLive(false, false, true, false));
+    try std.testing.expect(!isXtTelemetryLive(false, true, false, false));
+    try std.testing.expect(!isXtTelemetryLive(false, true, true, true));
+    try std.testing.expect(isXtTelemetryLive(false, true, true, false));
+    try std.testing.expect(isXtTelemetryLive(true, false, false, true));
 }

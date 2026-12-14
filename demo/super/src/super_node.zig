@@ -21,6 +21,7 @@ const PGROUP_DRAIN_TIMEOUT_TICKS: u32 = 5; // 5 active 1s ticks waiting for chil
 const CHILD_SIGTERM_WAIT_MS: u64 = 2_000;
 const CHILD_KILL_RETRY_MS: u64 = 250;
 const CHILD_KILL_ALERT_INTERVAL_MS: u64 = 10_000;
+const UART_ERR_ALERT_INTERVAL_MS: u64 = 60_000;
 const DIRECTOR_HB_INTERVAL_MS: u64 = 1_000;
 const INBOUND_IDLE_EVICT_MS: u64 = 15_000;
 const PEER_TX_STALL_MS: u64 = 3_000;
@@ -49,6 +50,7 @@ const PeerLink = struct {
     buf: wire.StreamBuf = .{},
     next_retry_ms: u64 = 0,
     uart_fail_streak: u8 = 0,
+    last_uart_err_alert_ms: u64 = 0,
     cut_until_ms: u64 = 0,
 
     fn deinit(self: *PeerLink, alloc: std.mem.Allocator) void {
@@ -940,7 +942,6 @@ const SuperNode = struct {
     }
 
     fn tryStartPeerConnect(self: *SuperNode, p: *PeerLink, now: u64) void {
-        _ = self;
         if (p.fd != null or now < p.next_retry_ms) return;
         switch (p.kind) {
             .tcp => |addr| {
@@ -956,10 +957,23 @@ const SuperNode = struct {
                     p.fd = fd;
                     p.connecting = false;
                     p.next_retry_ms = now + 50;
-                } else |_| {
+                    p.uart_fail_streak = 0;
+                    p.last_uart_err_alert_ms = 0;
+                } else |err| {
                     p.fd = null;
                     p.connecting = false;
                     p.next_retry_ms = now + nextUartRetryDelayMs(&p.uart_fail_streak);
+                    if (p.uart_fail_streak >= 2 and (p.last_uart_err_alert_ms == 0 or (now -| p.last_uart_err_alert_ms) >= UART_ERR_ALERT_INTERVAL_MS)) {
+                        p.last_uart_err_alert_ms = now;
+                        std.debug.print("[super-{s}-{s}] UART open failed for peer {s} ({s}): {s}\n", .{
+                            self.tagPrefix(), self.cfg.id, p.id, u.path, @errorName(err),
+                        });
+                        var detail_buf: [160]u8 = undefined;
+                        const detail = std.fmt.bufPrint(&detail_buf, "peer={s} dev={s} err={s}", .{
+                            p.id, u.path, @errorName(err),
+                        }) catch "uart open failed";
+                        self.sendFault("uart_open_failed", detail);
+                    }
                 }
             },
         }
@@ -1430,6 +1444,7 @@ const SuperNode = struct {
                 std.debug.print("[super-{s}-{s}] warning: log rotation failed; retrying in 60s\n", .{
                     self.tagPrefix(), self.cfg.id,
                 });
+                self.sendFault("log_rotate_failed", "super-node log rotation failed; retrying in 60s");
                 self.next_rotate_check_ms = now +| 60_000;
             },
         }
@@ -3252,4 +3267,66 @@ test "serviceInbounds shrinks buffers and closes EOF peers when deliverToChild e
     try std.testing.expectEqual(ChildState.eof_grace, node.child_state);
     try std.testing.expectEqual(@as(usize, 1), node.inbounds.items.len);
     try std.testing.expectEqual(kept_fd, node.inbounds.items[0].fd);
+}
+
+test "tryStartPeerConnect reports sustained UART open failures to director with 60s rate limit" {
+    const gpa = std.testing.allocator;
+    const fault_rx = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sys.closeFd(fault_rx);
+    var sa: posix.sockaddr.in = undefined;
+    var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(fault_rx, @ptrCast(&sa), &slen));
+    const fault_port = std.mem.bigToNative(u16, sa.port);
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{
+            .kind = .xt,
+            .id = "1",
+            .out_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+            .director_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+        },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(24),
+    };
+    defer node.deinit();
+
+    var link = PeerLink{
+        .id = "2",
+        .kind = .{ .uart = .{ .path = "/dev/mxt-nonexistent-uart-test", .baud = 115200 } },
+    };
+    defer link.deinit(gpa);
+
+    var buf: [512]u8 = undefined;
+    // First failure increments streak to 1 without emitting a fault (single-glitch tolerance).
+    node.tryStartPeerConnect(&link, 1_000);
+    try std.testing.expectEqual(@as(u8, 1), link.uart_fail_streak);
+    try std.testing.expectEqual(@as(u64, 0), link.last_uart_err_alert_ms);
+    try std.testing.expect(sys.udpRecv(fault_rx, &buf) == null);
+
+    // Second consecutive failure (streak >= 2) emits uart_open_failed to director_addr.
+    node.tryStartPeerConnect(&link, 1_100);
+    try std.testing.expectEqual(@as(u8, 2), link.uart_fail_streak);
+    try std.testing.expectEqual(@as(u64, 1_100), link.last_uart_err_alert_ms);
+    var pfd1: [1]posix.pollfd = .{.{ .fd = fault_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd1, 200);
+    const pkt1 = sys.udpRecv(fault_rx, &buf) orelse return error.MissingUartOpenFault;
+    try std.testing.expect(std.mem.indexOf(u8, pkt1, "\"kind\":\"uart_open_failed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pkt1, "/dev/mxt-nonexistent-uart-test") != null);
+
+    // Further failures inside UART_ERR_ALERT_INTERVAL_MS are rate-limited.
+    node.tryStartPeerConnect(&link, 10_000);
+    try std.testing.expectEqual(@as(u64, 1_100), link.last_uart_err_alert_ms);
+    try std.testing.expect(sys.udpRecv(fault_rx, &buf) == null);
+
+    // After UART_ERR_ALERT_INTERVAL_MS elapses, another sustained failure alerts again.
+    node.tryStartPeerConnect(&link, 1_100 + UART_ERR_ALERT_INTERVAL_MS);
+    try std.testing.expectEqual(1_100 + UART_ERR_ALERT_INTERVAL_MS, link.last_uart_err_alert_ms);
+    var pfd2: [1]posix.pollfd = .{.{ .fd = fault_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd2, 200);
+    const pkt2 = sys.udpRecv(fault_rx, &buf) orelse return error.MissingUartOpenRepeatFault;
+    try std.testing.expect(std.mem.indexOf(u8, pkt2, "\"kind\":\"uart_open_failed\"") != null);
 }
