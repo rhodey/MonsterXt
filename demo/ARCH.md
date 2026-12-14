@@ -68,7 +68,7 @@ demo/
   pi/                     # ARM64 cross-compile scripts and Pi image tooling
   autopilot/              # Pure C11 WASM autopilot (step.c -> target/step.wasm)
   cluster/                # Rust cluster engines (xt-node, ft-node, node_runtime, superlink) + tests
-  super/                  # Zig orchestration (demo, super-node, flight-bridge, voter, xplane, hud)
+  super/                  # Zig orchestration (src/: demo, super-node, flight-bridge, voter, xplane, hud; test/: unit tests)
 ```
 
 ---
