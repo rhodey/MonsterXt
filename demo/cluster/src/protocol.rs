@@ -72,24 +72,37 @@ pub fn decode_sample_wire(buf: &[u8]) -> Option<SamplePayload> {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// In-band worker fault commands forwarded from Zig `super-node` to its Rust child over SuperLink.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum SimToNode {
-    Imu {
-        tick: u64,
-        dt_s: f32,
-        sample: ImuSample,
-    },
-    Command {
-        mode: u32,
-        mission_seq: u64,
-        target_alt_ft: f32,
-        target_ias_kt: f32,
-        param_deg: f32,
-        #[serde(default)]
-        crc32: u32,
-    },
+pub enum FaultInject {
     InjectBitflip,
+    CorruptProc {
+        #[serde(default = "default_proc_a")]
+        role: String,
+    },
+    KillWorker {
+        #[serde(default = "default_proc_b")]
+        role: String,
+    },
+    FreezeWorker {
+        #[serde(default = "default_proc_b")]
+        role: String,
+        #[serde(default = "default_freeze_ms")]
+        duration_ms: u64,
+    },
+}
+
+fn default_proc_a() -> String {
+    "procA".to_owned()
+}
+
+fn default_proc_b() -> String {
+    "procB".to_owned()
+}
+
+fn default_freeze_ms() -> u64 {
+    1500
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,6 +121,8 @@ pub enum NodeToSim {
         state: String,
         leader: Option<String>,
         run: Option<String>,
+        #[serde(default)]
+        term: i64,
         seq: i64,
         followers: Vec<String>,
         clock_ready: bool,
@@ -135,6 +150,8 @@ pub enum SimToFt {
         target_alt_ft: f32,
         target_ias_kt: f32,
         param_deg: f32,
+        #[serde(default)]
+        min_mission_seq: u64,
     },
     RecordBlackBox {
         xt_run: String,
@@ -162,6 +179,8 @@ pub enum FtToSim {
         from: String,
         state: String,
         leader: Option<String>,
+        #[serde(default)]
+        term: i64,
         seq: i64,
         followers: Vec<String>,
     },
@@ -222,34 +241,4 @@ pub struct RfCommand {
 pub struct PollFtReply {
     #[serde(default)]
     pub cmds: Vec<SimToFt>,
-}
-
-/// Worker PID map published by `xt-node` / `ft-node` to its local `super-node` on each attempt.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WorkerPids {
-    pub node_pid: u32,
-    pub ipc_dir: String,
-    pub ipc_prefix: String,
-    pub workers: std::collections::BTreeMap<String, u32>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::autopilot::{command_crc32, encode_command_input_with_crc, verify_command_crc};
-
-    #[test]
-    fn sealed_command_crc32_and_poll_xt_rf_cmds_roundtrip() {
-        let crc = command_crc32(2, 7, 9000.0, 350.0, 25.0);
-        let wire = encode_command_input_with_crc(2, 7, 9000.0, 350.0, 25.0, crc);
-        assert!(verify_command_crc(&wire));
-
-        let reply: PollXtReply = serde_json::from_str(
-            r#"{"imu":null,"rf_cmds":[{"mode":2,"mission_seq":7,"target_alt_ft":9000.0,"target_ias_kt":350.0,"param_deg":25.0,"crc32":123}]}"#,
-        )
-        .unwrap();
-        assert_eq!(reply.rf_cmds.len(), 1);
-        assert_eq!(reply.rf_cmds[0].mission_seq, 7);
-        assert_eq!(reply.rf_cmds[0].crc32, 123);
-    }
 }

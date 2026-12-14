@@ -1,6 +1,6 @@
 [package]
 name = "monsterxt"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -52,6 +52,10 @@ path = "test/replication.rs"
 [[test]]
 name = "foundations"
 path = "test/foundations.rs"
+
+[[test]]
+name = "diagnostics"
+path = "test/diagnostics.rs"
 
 [[test]]
 name = "peer"

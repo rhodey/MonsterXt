@@ -116,6 +116,7 @@ struct ap_state {
     float vsi_int;
     float ias_int;
 
+    uint32_t initialized;
     struct control_output last_out;
 };
 
@@ -131,17 +132,20 @@ uint8_t *output_buffer(void) {
     return output_bytes;
 }
 
+static float clampf(float x, float lo, float hi) {
+    if (!isfinite(x)) return 0.5f * (lo + hi);
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
 static float slew_limit(float prev, float target, float max_delta) {
+    if (!isfinite(prev)) return isfinite(target) ? target : 0.0f;
+    if (!isfinite(target) || !isfinite(max_delta)) return prev;
     float d = target - prev;
     if (d > max_delta) return prev + max_delta;
     if (d < -max_delta) return prev - max_delta;
     return target;
-}
-
-static float clampf(float x, float lo, float hi) {
-    if (x < lo) return lo;
-    if (x > hi) return hi;
-    return x;
 }
 
 static float fabsf_local(float x) {
@@ -149,9 +153,38 @@ static float fabsf_local(float x) {
 }
 
 static float wrap180(float deg) {
-    while (deg > 180.0f) deg -= 360.0f;
-    while (deg < -180.0f) deg += 360.0f;
-    return deg;
+    if (!isfinite(deg)) return 0.0f;
+    float x = fmodf(deg + 180.0f, 360.0f);
+    if (x < 0.0f) x += 360.0f;
+    return x - 180.0f;
+}
+
+static float wrap360(float deg) {
+    if (!isfinite(deg)) return 0.0f;
+    float x = fmodf(deg, 360.0f);
+    if (x < 0.0f) x += 360.0f;
+    return x;
+}
+
+static int imu_sample_is_valid(const struct imu_sample *s) {
+    if (!isfinite(s->roll_deg) || !isfinite(s->pitch_deg) || !isfinite(s->heading_deg)
+        || !isfinite(s->roll_rate_dps) || !isfinite(s->pitch_rate_dps) || !isfinite(s->yaw_rate_dps)
+        || !isfinite(s->ias_kt) || !isfinite(s->alt_ft) || !isfinite(s->vsi_fpm)
+        || !isfinite(s->lat_deg) || !isfinite(s->lon_deg)) {
+        return 0;
+    }
+    if (s->roll_deg < -360.0f || s->roll_deg > 360.0f) return 0;
+    if (s->pitch_deg < -180.0f || s->pitch_deg > 180.0f) return 0;
+    if (s->heading_deg < -360.0f || s->heading_deg > 360.0f) return 0;
+    if (s->roll_rate_dps < -1000.0f || s->roll_rate_dps > 1000.0f) return 0;
+    if (s->pitch_rate_dps < -1000.0f || s->pitch_rate_dps > 1000.0f) return 0;
+    if (s->yaw_rate_dps < -1000.0f || s->yaw_rate_dps > 1000.0f) return 0;
+    if (s->ias_kt < -50.0f || s->ias_kt > 1200.0f) return 0;
+    if (s->alt_ft < -2000.0f || s->alt_ft > 100000.0f) return 0;
+    if (s->vsi_fpm < -60000.0f || s->vsi_fpm > 60000.0f) return 0;
+    if (s->lat_deg < -90.0f || s->lat_deg > 90.0f) return 0;
+    if (s->lon_deg < -180.0f || s->lon_deg > 180.0f) return 0;
+    return 1;
 }
 
 static float median3(float a, float b, float c) {
@@ -159,6 +192,15 @@ static float median3(float a, float b, float c) {
     if (b > c) { float t = b; b = c; c = t; }
     if (a > b) { float t = a; a = b; b = t; }
     return b;
+}
+
+static float circular_median3(float a, float b, float c) {
+    float da = fabsf_local(wrap180(b - a)) + fabsf_local(wrap180(c - a));
+    float db = fabsf_local(wrap180(a - b)) + fabsf_local(wrap180(c - b));
+    float dc = fabsf_local(wrap180(a - c)) + fabsf_local(wrap180(b - c));
+    if (da <= db && da <= dc) return wrap180(a);
+    if (db <= dc) return wrap180(b);
+    return wrap180(c);
 }
 
 static uint32_t crc32_ieee(const uint8_t *data, uint32_t len) {
@@ -178,7 +220,7 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < in->sample_count && i < MAX_SAMPLES; i++) {
         const struct imu_sample *s = &in->samples[i];
-        if (s->crc32 == crc32_ieee((const uint8_t *)s, 44u)) {
+        if (s->crc32 == crc32_ieee((const uint8_t *)s, 44u) && imu_sample_is_valid(s)) {
             valid[n++] = *s;
         }
     }
@@ -190,14 +232,9 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
         const struct imu_sample *b = &valid[1];
         const struct imu_sample *c = &valid[2];
         struct imu_sample out;
-        out.roll_deg = median3(a->roll_deg, b->roll_deg, c->roll_deg);
+        out.roll_deg = circular_median3(a->roll_deg, b->roll_deg, c->roll_deg);
         out.pitch_deg = median3(a->pitch_deg, b->pitch_deg, c->pitch_deg);
-        float db = wrap180(b->heading_deg - a->heading_deg);
-        float dc = wrap180(c->heading_deg - a->heading_deg);
-        float h = a->heading_deg + median3(0.0f, db, dc);
-        while (h < 0.0f) h += 360.0f;
-        while (h >= 360.0f) h -= 360.0f;
-        out.heading_deg = h;
+        out.heading_deg = wrap360(circular_median3(a->heading_deg, b->heading_deg, c->heading_deg));
         out.roll_rate_dps = median3(a->roll_rate_dps, b->roll_rate_dps, c->roll_rate_dps);
         out.pitch_rate_dps = median3(a->pitch_rate_dps, b->pitch_rate_dps, c->pitch_rate_dps);
         out.yaw_rate_dps = median3(a->yaw_rate_dps, b->yaw_rate_dps, c->yaw_rate_dps);
@@ -214,12 +251,9 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
         const struct imu_sample *a = &valid[0];
         const struct imu_sample *b = &valid[1];
         struct imu_sample out;
-        out.roll_deg = 0.5f * (a->roll_deg + b->roll_deg);
+        out.roll_deg = wrap180(a->roll_deg + 0.5f * wrap180(b->roll_deg - a->roll_deg));
         out.pitch_deg = 0.5f * (a->pitch_deg + b->pitch_deg);
-        float h = a->heading_deg + 0.5f * wrap180(b->heading_deg - a->heading_deg);
-        while (h < 0.0f) h += 360.0f;
-        while (h >= 360.0f) h -= 360.0f;
-        out.heading_deg = h;
+        out.heading_deg = wrap360(a->heading_deg + 0.5f * wrap180(b->heading_deg - a->heading_deg));
         out.roll_rate_dps = 0.5f * (a->roll_rate_dps + b->roll_rate_dps);
         out.pitch_rate_dps = 0.5f * (a->pitch_rate_dps + b->pitch_rate_dps);
         out.yaw_rate_dps = 0.5f * (a->yaw_rate_dps + b->yaw_rate_dps);
@@ -232,7 +266,11 @@ static int vote_samples(const struct sensor_input *in, struct imu_sample *out_vo
         *out_voted = out;
         return 1;
     }
-    *out_voted = valid[0];
+    struct imu_sample out = valid[0];
+    out.roll_deg = wrap180(out.roll_deg);
+    out.heading_deg = wrap360(out.heading_deg);
+    out.crc32 = 0u;
+    *out_voted = out;
     return 1;
 }
 
@@ -246,6 +284,7 @@ static void reset_state(void) {
     state.maneuver_dir = 1.0f;
     state.last_out.throttle = 0.62f;
     state.last_out.mode = state.mode;
+    state.initialized = 1u;
 }
 
 static void box_limits(
@@ -262,9 +301,25 @@ static void box_limits(
     *center_ft = 9000.0f;
 }
 
-static void handle_command(const struct command_input *cmd) {
-    /* Verify app-level RF command checksum before trusting any field. */
+static int command_is_valid(const struct command_input *cmd) {
+    if (cmd->kind != INPUT_KIND_COMMAND) {
+        return 0;
+    }
     if (cmd->crc32 != crc32_ieee((const uint8_t *)cmd, 28u)) {
+        return 0;
+    }
+    if (cmd->mode > MODE_DIVE
+        || !isfinite(cmd->target_alt_ft)
+        || !isfinite(cmd->target_ias_kt)
+        || !isfinite(cmd->param_deg)) {
+        return 0;
+    }
+    return 1;
+}
+
+static void handle_command(const struct command_input *cmd) {
+    /* Verify app-level RF command checksum and payload bounds before trusting any field. */
+    if (!command_is_valid(cmd)) {
         return;
     }
     if (cmd->mission_seq <= state.last_mission_seq) {
@@ -281,8 +336,8 @@ static void handle_command(const struct command_input *cmd) {
         state.target_alt_ft = center_ft;
     }
     if (cmd->target_ias_kt > 0.0f) {
-        state.target_ias_kt = cmd->target_ias_kt;
-    } else if (state.target_ias_kt < 200.0f) {
+        state.target_ias_kt = clampf(cmd->target_ias_kt, 220.0f, 450.0f);
+    } else if (state.target_ias_kt < 220.0f || state.target_ias_kt > 450.0f) {
         state.target_ias_kt = 350.0f;
     }
 
@@ -292,6 +347,11 @@ static void handle_command(const struct command_input *cmd) {
 
     if (cmd->mode == MODE_ORBIT) {
         state.phase = PHASE_IDLE;
+        /* Explicit ORBIT reset clears accumulated PID integrators (e.g. post-crash teleport). */
+        state.roll_rate_int = 0.0f;
+        state.pitch_rate_int = 0.0f;
+        state.vsi_int = 0.0f;
+        state.ias_int = 0.0f;
         if (cmd->param_deg != 0.0f) {
             state.orbit_bank_deg = clampf(cmd->param_deg, -45.0f, 45.0f);
         } else {
@@ -317,7 +377,7 @@ static void handle_command_batch(const struct command_batch *batch) {
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < batch->cmd_count && i < MAX_SAMPLES; i++) {
         const struct command_input *c = &batch->cmds[i];
-        if (c->crc32 == crc32_ieee((const uint8_t *)c, 28u)) {
+        if (command_is_valid(c)) {
             valid[n++] = *c;
         }
     }
@@ -376,7 +436,7 @@ static void rate_controller(
 
 static float coordinated_yaw_rate(const struct imu_sample *s) {
     float tas_mps = clampf(s->ias_kt * 0.514444f, 25.0f, 350.0f);
-    float phi_rad = clampf(s->roll_deg, -50.0f, 50.0f) * (3.14159265f / 180.0f);
+    float phi_rad = clampf(wrap180(s->roll_deg), -50.0f, 50.0f) * (3.14159265f / 180.0f);
     return clampf(
         (9.80665f * tanf(phi_rad) / tas_mps) * (180.0f / 3.14159265f),
         -15.0f,
@@ -437,26 +497,35 @@ static void fly_stabilized(
 
     /* Steep-dive recovery: keep 6 deg margin below commanded descent pitch when high so
        pull-out inertia never trips emergency recovery; keep strict (-12 deg) below 6500 ft. */
+    float abs_roll = fabsf_local(wrap180(s->roll_deg));
+    int inverted = (abs_roll >= 60.0f);
     float dive_limit = (s->alt_ft < 6500.0f) ? -12.0f : (min_pitch - 6.0f);
     int steep_dive = (s->pitch_deg < dive_limit);
-    if (s->ias_kt < stall_high || steep_dive) {
+    if (s->ias_kt < stall_high || steep_dive || inverted) {
         target_bank_deg = 0.0f;
     }
-    if (steep_dive && fabsf_local(s->roll_deg) > 45.0f) {
+    if ((steep_dive && abs_roll > 45.0f) || inverted) {
         max_p = 95.0f;
     }
 
-    float roll_err = target_bank_deg - s->roll_deg;
+    float roll_err = wrap180(target_bank_deg - s->roll_deg);
     float target_p = clampf(1.5f * roll_err, -max_p, max_p);
 
     float target_pitch_deg;
-    if (s->ias_kt < stall_low) {
+    if (inverted) {
+        /* Unload elevator and roll wings-level past 60 deg bank/inverted *before* applying any
+           earth-frame pitch target (stall or dive), avoiding reversed body-pitch input while
+           upside down. Full throttle still engages below 175 kt below. */
+        target_pitch_deg = s->pitch_deg;
+        max_q = 0.0f;
+        state.vsi_int = 0.0f;
+    } else if (s->ias_kt < stall_low) {
         target_pitch_deg = -4.0f;
         state.vsi_int = 0.0f;
     } else if (s->ias_kt < stall_high) {
         target_pitch_deg = 0.0f;
         state.vsi_int *= 0.95f;
-    } else if (steep_dive && fabsf_local(s->roll_deg) < 60.0f) {
+    } else if (steep_dive) {
         target_pitch_deg = 12.0f;
         max_q = 42.0f;
         state.vsi_int = 0.0f;
@@ -465,7 +534,7 @@ static void fly_stabilized(
         float vsi_err = target_vsi - s->vsi_fpm;
         state.vsi_int = clampf(state.vsi_int + vsi_err * dt, -500.0f, 500.0f);
 
-        float bank_rad = clampf(s->roll_deg, -50.0f, 50.0f) * (3.14159265f / 180.0f);
+        float bank_rad = clampf(wrap180(s->roll_deg), -50.0f, 50.0f) * (3.14159265f / 180.0f);
         float bank_ff = 3.5f * (1.0f / cosf(bank_rad) - 1.0f);
         target_pitch_deg = clampf(
             trim_pitch + vsi_kp * vsi_err + vsi_ki * state.vsi_int + bank_ff,
@@ -475,17 +544,22 @@ static void fly_stabilized(
     }
 
     float pitch_err = target_pitch_deg - s->pitch_deg;
-    float target_q = clampf(1.5f * pitch_err, -max_q, max_q);
-    float target_r = coordinated_yaw_rate(s);
+    float target_q = (max_q > 0.0f) ? clampf(1.5f * pitch_err, -max_q, max_q) : 0.0f;
+    if (max_q == 0.0f) {
+        state.pitch_rate_int *= 0.8f;
+    }
+    float target_r = inverted ? 0.0f : coordinated_yaw_rate(s);
 
     rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
-    if (steep_dive && fabsf_local(s->roll_deg) < 55.0f) {
+    if (steep_dive && abs_roll < 55.0f && s->ias_kt >= stall_high) {
         /* Extra pull-out authority at high airspeed where dynamic-pressure scaling softens elevator. */
         float dive_ff = clampf((dive_limit - s->pitch_deg) * 0.015f, 0.0f, 0.45f);
         *out_pitch = clampf(*out_pitch + dive_ff, -0.85f, 0.80f);
     }
     int idle_descent = (desc_blend > 0.25f && s->ias_kt > 260.0f);
-    if (steep_dive || idle_descent) {
+    if (s->ias_kt < 175.0f) {
+        *out_thr = 1.0f;
+    } else if (steep_dive || idle_descent) {
         state.ias_int = 0.0f;
         *out_thr = 0.02f;
     } else {
@@ -523,7 +597,7 @@ static float geofence_bank(const struct imu_sample *s, float base_bank, float ma
     float home_bank;
     if (fabsf_local(hdg_err) > 155.0f) {
         /* Avoid left/right chatter when flying directly away from center: commit to one side. */
-        home_bank = (s->roll_deg < -5.0f) ? -max_home_bank : max_home_bank;
+        home_bank = (wrap180(s->roll_deg) < -5.0f) ? -max_home_bank : max_home_bank;
     } else {
         home_bank = clampf(0.75f * hdg_err, -max_home_bank, max_home_bank);
     }
@@ -549,6 +623,15 @@ static void fly_aerobatic(
     }
 
     if (state.phase == PHASE_ENTRY) {
+        float abs_roll = fabsf_local(wrap180(s->roll_deg));
+        if (s->ias_kt < 185.0f || abs_roll >= 60.0f) {
+            state.mode = MODE_ORBIT;
+            state.phase = PHASE_IDLE;
+            state.maneuver_timer = 0.0f;
+            float orbit_bank = geofence_bank(s, state.orbit_bank_deg, 35.0f);
+            fly_stabilized(s, dt, orbit_bank, out_roll, out_pitch, out_yaw, out_thr);
+            return;
+        }
         /* Level wings (or lean smoothly into turn for HIGH_G_TURN), set entry pitch & energy */
         float entry_pitch = (state.mode == MODE_DIVE) ? -8.0f
             : ((state.mode == MODE_LOOP || state.mode == MODE_HIGH_G_TURN) ? 2.0f : 10.0f);
@@ -565,17 +648,17 @@ static void fly_aerobatic(
         }
 
         float entry_roll = (state.mode == MODE_HIGH_G_TURN) ? (state.maneuver_dir * 20.0f) : 0.0f;
-        float target_p = clampf(1.0f * (entry_roll - s->roll_deg), -28.0f, 28.0f);
+        float target_p = clampf(1.0f * wrap180(entry_roll - s->roll_deg), -28.0f, 28.0f);
         float target_q = clampf(1.0f * (entry_pitch - s->pitch_deg), -10.0f, 10.0f);
         float target_r = coordinated_yaw_rate(s);
         rate_controller(s, dt, target_p, target_q, target_r, out_roll, out_pitch, out_yaw);
         *out_thr = entry_thr;
 
         int wings_ok = (state.mode == MODE_HIGH_G_TURN)
-            ? (fabsf_local(s->roll_deg) < 35.0f && fabsf_local(s->roll_rate_dps) < 25.0f)
+            ? (abs_roll < 35.0f && fabsf_local(s->roll_rate_dps) < 25.0f)
             : ((state.mode == MODE_DIVE)
-                ? (fabsf_local(s->roll_deg) < 15.0f && fabsf_local(s->roll_rate_dps) < 20.0f)
-                : (fabsf_local(s->roll_deg) < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f));
+                ? (abs_roll < 15.0f && fabsf_local(s->roll_rate_dps) < 20.0f)
+                : (abs_roll < 8.0f && fabsf_local(s->roll_rate_dps) < 15.0f));
         int pitch_ok = (state.mode == MODE_LOOP)
             ? (s->pitch_deg > -5.0f && s->alt_ft >= 3200.0f)
             : ((state.mode == MODE_HIGH_G_TURN)
@@ -604,6 +687,23 @@ static void fly_aerobatic(
     }
 
     if (state.phase == PHASE_EXEC) {
+        /* Low-speed departure guard (non-dive stunts). Thresholds stay safely below natural
+           aerobatic deceleration — in particular MODE_LOOP only aborts on a genuine tail-slide
+           (< 95 kt) so normal 120-170 kt vertical loop apexes never false-abort. */
+        if (state.mode != MODE_DIVE) {
+            float stall_abort_ias = (state.mode == MODE_LOOP) ? 95.0f
+                : ((state.mode == MODE_HIGH_G_TURN) ? 155.0f
+                    : ((state.mode == MODE_BARREL_ROLL) ? 145.0f : 150.0f));
+            if (s->ias_kt < stall_abort_ias) {
+                state.phase = PHASE_RECOVER;
+                state.maneuver_timer = 0.0f;
+                state.vsi_int = 0.0f;
+                float recover_bank = geofence_bank(s, 0.0f, 25.0f);
+                fly_stabilized(s, dt, recover_bank, out_roll, out_pitch, out_yaw, out_thr);
+                return;
+            }
+        }
+
         float target_p = 0.0f;
         float target_q = 0.0f;
         float target_r = 0.0f;
@@ -638,10 +738,10 @@ static void fly_aerobatic(
                 bank_mag = clampf(45.0f + (s->ias_kt - 200.0f) * (25.0f / 40.0f), 45.0f, 70.0f);
             }
             float target_bank = state.maneuver_dir * bank_mag;
-            target_p = clampf(2.0f * (target_bank - s->roll_deg), -55.0f, 55.0f);
+            target_p = clampf(2.0f * wrap180(target_bank - s->roll_deg), -55.0f, 55.0f);
 
             float tas_mps = clampf(s->ias_kt * 0.514444f, 60.0f, 350.0f);
-            float phi_rad = clampf(s->roll_deg, -74.0f, 74.0f) * (3.14159265f / 180.0f);
+            float phi_rad = clampf(wrap180(s->roll_deg), -74.0f, 74.0f) * (3.14159265f / 180.0f);
             float abs_phi = fabsf_local(phi_rad);
             float q_ff = (9.80665f * tanf(abs_phi) * sinf(abs_phi) / tas_mps) * (180.0f / 3.14159265f);
 
@@ -666,23 +766,35 @@ static void fly_aerobatic(
             done_deg = 165.0f;
         } else if (state.mode == MODE_DIVE) {
             /* MODE_DIVE: dramatic steep (-68 deg) wings-level nose dive at idle throttle
-               down to a speed-scaled pull-out floor (~8,000-9,200 ft -> bottoms ~6,300 ft). */
-            target_p = clampf(1.8f * (0.0f - s->roll_deg), -55.0f, 55.0f);
-            float dive_pitch = -68.0f;
-            if (s->ias_kt > 450.0f) {
-                dive_pitch += clampf((s->ias_kt - 450.0f) * 0.85f, 0.0f, 43.0f);
+               down to a speed-scaled pull-out floor (~8,000-9,200 ft -> bottoms ~6,300 ft).
+               If steep bank/inversion develops during dive entry, roll upright and unload pitch first. */
+            float abs_roll = fabsf_local(wrap180(s->roll_deg));
+            if (abs_roll >= 60.0f) {
+                target_p = clampf(1.8f * wrap180(0.0f - s->roll_deg), -75.0f, 75.0f);
+                target_q = 0.0f;
+                target_r = 0.0f;
+                state.pitch_rate_int *= 0.8f;
+            } else {
+                target_p = clampf(1.8f * wrap180(0.0f - s->roll_deg), -55.0f, 55.0f);
+                float dive_pitch = -68.0f;
+                if (s->ias_kt > 450.0f) {
+                    dive_pitch += clampf((s->ias_kt - 450.0f) * 0.85f, 0.0f, 43.0f);
+                }
+                target_q = clampf(1.5f * (dive_pitch - s->pitch_deg), -30.0f, 35.0f);
+                target_r = coordinated_yaw_rate(s);
             }
-            target_q = clampf(1.5f * (dive_pitch - s->pitch_deg), -30.0f, 35.0f);
-            target_r = coordinated_yaw_rate(s);
             thr = 0.02f;
             done_deg = 1e9f;
         } else {
             /* MODE_LOOP: brisk body-rate pull-up over the top with zero gimbal-lock issues;
-               cut throttle to idle over the top so backside airspeed stays crisp for dive exit. */
+               keep full thrust over the top if airspeed is below 220 kt, otherwise cut to idle
+               on the backside so dive exit speed stays crisp. */
             target_p = 0.0f;
             target_q = 28.0f;
-            thr = (state.maneuver_accum < 165.0f) ? 1.0f : 0.02f;
-            state.maneuver_accum += s->pitch_rate_dps * dt;
+            thr = (state.maneuver_accum < 165.0f || s->ias_kt < 220.0f) ? 1.0f : 0.02f;
+            if (s->pitch_rate_dps > 0.0f) {
+                state.maneuver_accum += s->pitch_rate_dps * dt;
+            }
             done_deg = 340.0f;
         }
 
@@ -690,7 +802,7 @@ static void fly_aerobatic(
         if (state.mode == MODE_HIGH_G_TURN) {
             /* Direct load-factor elevator feedforward (1/cos(phi)-1) overcomes high-speed
                q_scale softening so the 70 deg break turn pulls a real ~3G level turn. */
-            float abs_phi = clampf(fabsf_local(s->roll_deg), 0.0f, 74.0f) * (3.14159265f / 180.0f);
+            float abs_phi = clampf(fabsf_local(wrap180(s->roll_deg)), 0.0f, 74.0f) * (3.14159265f / 180.0f);
             float turn_pitch_ff = clampf(0.11f * (1.0f / cosf(abs_phi) - 1.0f), 0.0f, 0.28f);
             *out_pitch = clampf(*out_pitch + turn_pitch_ff, -0.85f, 0.85f);
         }
@@ -702,7 +814,7 @@ static void fly_aerobatic(
         if (state.mode == MODE_LOOP
             && state.maneuver_accum >= 270.0f
             && s->alt_ft > 9500.0f
-            && fabsf_local(s->roll_deg) < 45.0f
+            && fabsf_local(wrap180(s->roll_deg)) < 45.0f
             && s->pitch_deg < -45.0f) {
             state.mode = MODE_DIVE;
             state.phase = PHASE_EXEC;
@@ -732,7 +844,7 @@ static void fly_aerobatic(
         : geofence_bank(s, 0.0f, 25.0f);
     fly_stabilized(s, dt, recover_bank, out_roll, out_pitch, out_yaw, out_thr);
     float recover_max_t = (state.mode == MODE_DIVE) ? 8.0f : 5.0f;
-    if ((fabsf_local(s->roll_deg - recover_bank) < 10.0f && fabsf_local(s->pitch_deg) < 12.0f
+    if ((fabsf_local(wrap180(s->roll_deg - recover_bank)) < 10.0f && fabsf_local(s->pitch_deg) < 12.0f
          && state.maneuver_timer > 1.5f)
         || state.maneuver_timer > recover_max_t) {
         state.mode = MODE_ORBIT;
@@ -745,7 +857,7 @@ static void handle_sensor(const struct sensor_input *in) {
     if (in->sample_count == 0u || in->sample_count > MAX_SAMPLES) {
         __builtin_trap();
     }
-    float dt = clampf(in->dt_s, 0.005f, 0.25f);
+    float dt = isfinite(in->dt_s) ? clampf(in->dt_s, 0.005f, 0.25f) : 0.033f;
     struct imu_sample s;
     if (!vote_samples(in, &s)) {
         /* All incoming IMU samples failed CRC32: hold previous control output safely. */
@@ -791,6 +903,18 @@ static void handle_sensor(const struct sensor_input *in) {
         throttle = slew_limit(state.last_out.throttle, throttle, 1.2f * dt);
     }
 
+    roll = clampf(roll, -1.0f, 1.0f);
+    pitch = clampf(pitch, -1.0f, 1.0f);
+    yaw = clampf(yaw, -1.0f, 1.0f);
+    throttle = clampf(throttle, 0.0f, 1.0f);
+
+    if (!isfinite(state.roll_rate_int)) state.roll_rate_int = 0.0f;
+    if (!isfinite(state.pitch_rate_int)) state.pitch_rate_int = 0.0f;
+    if (!isfinite(state.vsi_int)) state.vsi_int = 0.0f;
+    if (!isfinite(state.ias_int)) state.ias_int = 0.0f;
+    if (!isfinite(state.maneuver_accum)) state.maneuver_accum = 0.0f;
+    if (!isfinite(state.maneuver_timer)) state.maneuver_timer = 0.0f;
+
     state.last_out.roll = roll;
     state.last_out.pitch = pitch;
     state.last_out.yaw = yaw;
@@ -801,7 +925,7 @@ static void handle_sensor(const struct sensor_input *in) {
 }
 
 uint32_t step(const uint8_t *input, uint32_t len, uint64_t seq, uint32_t idx) {
-    if (seq == 1u && idx == 0u) {
+    if ((seq == 1u && idx == 0u) || !state.initialized) {
         reset_state();
     }
     if (len >= sizeof(uint32_t)) {

@@ -108,8 +108,8 @@ function normalizeRaftOptions(opts = {}) {
     ...opts,
     electionTimeout: opts.electionTimeout === undefined ? 300 : opts.electionTimeout,
     appendTimeout: opts.appendTimeout === undefined ? 500 : opts.appendTimeout,
-    rpcMax: opts.rpcMax === undefined ? envPositiveInt('XT_RPL_MAX', DEFAULT_RPL_MAX) : opts.rpcMax,
-    rpcMaxBytes: opts.rpcMaxBytes === undefined ? envPositiveInt('XT_RPL_MAX_BYTES', DEFAULT_RPL_MAX_BYTES) : opts.rpcMaxBytes,
+    rpcMax: opts.rpcMax === undefined ? DEFAULT_RPL_MAX : opts.rpcMax,
+    rpcMaxBytes: opts.rpcMaxBytes === undefined ? DEFAULT_RPL_MAX_BYTES : opts.rpcMaxBytes,
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {

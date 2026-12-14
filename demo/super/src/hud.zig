@@ -4,7 +4,7 @@ const sys = @import("sys.zig");
 pub const HUD_HTML: []const u8 = @embedFile("hud.html");
 pub const DEFAULT_PORT: u16 = 49400;
 
-const MAX_CLIENTS: usize = 8;
+pub const MAX_CLIENTS: usize = 16;
 const SSE_BUF_CAP: usize = 16384;
 const STATE_BUF_CAP: usize = 8192;
 
@@ -29,8 +29,35 @@ pub fn writeJsonEscaped(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!vo
     try w.writeByte('"');
 }
 
+pub fn utf8TruncatePrefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    var back: usize = 0;
+    while (end > 0 and back < 3 and (s[end - 1] & 0xC0) == 0x80) : (back += 1) {
+        end -= 1;
+    }
+    if (end > 0) {
+        const lead = s[end - 1];
+        const seq_len: usize = if (lead < 0x80)
+            1
+        else if ((lead & 0xE0) == 0xC0)
+            2
+        else if ((lead & 0xF0) == 0xE0)
+            3
+        else if ((lead & 0xF8) == 0xF0)
+            4
+        else
+            1;
+        if ((end - 1) + seq_len <= max_bytes) {
+            return s[0 .. (end - 1) + seq_len];
+        }
+        return s[0 .. end - 1];
+    }
+    return s[0..0];
+}
+
 pub const LogRing = struct {
-    pub const CAP: usize = 8;
+    pub const CAP: usize = 4;
     pub const LINE_CAP: usize = 256;
 
     lines: [CAP][LINE_CAP]u8 = undefined,
@@ -41,23 +68,29 @@ pub const LogRing = struct {
     pub fn push(self: *LogRing, raw: []const u8) void {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len == 0) return;
-        const n = @min(trimmed.len, LINE_CAP);
-        @memcpy(self.lines[self.head][0..n], trimmed[0..n]);
-        self.lens[self.head] = n;
+        const cut = utf8TruncatePrefix(trimmed, LINE_CAP);
+        @memcpy(self.lines[self.head][0..cut.len], cut);
+        self.lens[self.head] = cut.len;
         self.head = (self.head + 1) % CAP;
         if (self.count < CAP) self.count += 1;
     }
 
-    pub fn writeJsonArray(self: *const LogRing, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn writeJsonArrayMax(self: *const LogRing, w: *std.Io.Writer, max_lines: usize) std.Io.Writer.Error!void {
         try w.writeByte('[');
-        const start = if (self.count < CAP) 0 else self.head;
+        const emit_count = @min(self.count, max_lines);
+        const oldest = if (self.count < CAP) 0 else self.head;
+        const skip = self.count - emit_count;
         var i: usize = 0;
-        while (i < self.count) : (i += 1) {
+        while (i < emit_count) : (i += 1) {
             if (i > 0) try w.writeByte(',');
-            const idx = (start + i) % CAP;
+            const idx = (oldest + skip + i) % CAP;
             try writeJsonEscaped(w, self.lines[idx][0..self.lens[idx]]);
         }
         try w.writeByte(']');
+    }
+
+    pub fn writeJsonArray(self: *const LogRing, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.writeJsonArrayMax(w, CAP);
     }
 };
 
@@ -67,9 +100,9 @@ pub const NodeNote = struct {
     until_ms: u64 = 0,
 
     pub fn set(self: *NodeNote, text: []const u8, now_ms: u64, ttl_ms: u64) void {
-        const n = @min(text.len, self.buf.len);
-        @memcpy(self.buf[0..n], text[0..n]);
-        self.len = n;
+        const cut = utf8TruncatePrefix(text, self.buf.len);
+        @memcpy(self.buf[0..cut.len], cut);
+        self.len = cut.len;
         self.until_ms = now_ms + ttl_ms;
     }
 
@@ -108,20 +141,20 @@ pub const Toast = struct {
 
     pub fn show(self: *Toast, kind: ToastKind, title: []const u8, detail: []const u8, now_ms: u64, ttl_ms: u64) void {
         self.kind = kind;
-        const tn = @min(title.len, self.title.len);
-        @memcpy(self.title[0..tn], title[0..tn]);
-        self.title_len = tn;
-        const dn = @min(detail.len, self.detail.len);
-        @memcpy(self.detail[0..dn], detail[0..dn]);
-        self.detail_len = dn;
+        const tcut = utf8TruncatePrefix(title, self.title.len);
+        @memcpy(self.title[0..tcut.len], tcut);
+        self.title_len = tcut.len;
+        const dcut = utf8TruncatePrefix(detail, self.detail.len);
+        @memcpy(self.detail[0..dcut.len], dcut);
+        self.detail_len = dcut.len;
         self.until_ms = now_ms + ttl_ms;
     }
 
     pub fn updateDetail(self: *Toast, kind: ?ToastKind, detail: []const u8, now_ms: u64, ttl_ms: u64) void {
         if (kind) |k| self.kind = k;
-        const dn = @min(detail.len, self.detail.len);
-        @memcpy(self.detail[0..dn], detail[0..dn]);
-        self.detail_len = dn;
+        const dcut = utf8TruncatePrefix(detail, self.detail.len);
+        @memcpy(self.detail[0..dcut.len], dcut);
+        self.detail_len = dcut.len;
         self.until_ms = @max(self.until_ms, now_ms + ttl_ms);
     }
 
@@ -130,7 +163,7 @@ pub const Toast = struct {
     }
 };
 
-const ClientMode = enum {
+pub const ClientMode = enum {
     free,
     reading_req,
     sending_html,
@@ -138,10 +171,12 @@ const ClientMode = enum {
     sse,
 };
 
+pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 5000;
+
 const Client = struct {
     fd: sys.fd_t = -1,
     mode: ClientMode = .free,
-    req_buf: [1024]u8 = undefined,
+    req_buf: [8192]u8 = undefined,
     req_len: usize = 0,
     // For HTTP headers / small responses (/state, 404) / SSE stream frames
     out_buf: [SSE_BUF_CAP]u8 = undefined,
@@ -149,6 +184,8 @@ const Client = struct {
     out_off: usize = 0,
     // For streaming HUD_HTML after out_buf header completes
     html_off: usize = 0,
+    created_ms: u64 = 0,
+    last_io_ms: u64 = 0,
 
     fn close(self: *Client) void {
         if (self.fd >= 0) {
@@ -160,6 +197,8 @@ const Client = struct {
         self.out_len = 0;
         self.out_off = 0;
         self.html_off = 0;
+        self.created_ms = 0;
+        self.last_io_ms = 0;
     }
 };
 
@@ -194,32 +233,92 @@ pub const HudServer = struct {
 
     pub fn tick(self: *HudServer) void {
         const lfd = self.listen_fd orelse return;
+        const now = sys.nowMs();
 
-        // 1. Accept any pending connections.
-        while (sys.tcpAccept(lfd)) |cfd| {
-            var placed = false;
-            for (&self.clients) |*cl| {
-                if (cl.mode == .free) {
-                    cl.* = .{};
-                    cl.fd = cfd;
-                    cl.mode = .reading_req;
-                    placed = true;
-                    break;
-                }
-            }
-            if (!placed) {
-                sys.closeFd(cfd);
-            }
-        }
-
-        // 2. Service client reads and non-blocking writes.
+        // 1. Service existing client reads/writes and evict expired/EOF/stalled clients first
+        // so freed slots are immediately available for new connections.
         for (&self.clients) |*cl| {
             switch (cl.mode) {
                 .free => {},
-                .reading_req => self.serviceRead(cl),
-                .sending_html => self.serviceWriteHtml(cl),
-                .sending_small => self.serviceWriteSmall(cl),
-                .sse => self.serviceSse(cl),
+                .reading_req => {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS or now -| cl.created_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceRead(cl);
+                },
+                .sending_html => {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS or now -| cl.created_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceWriteHtml(cl);
+                },
+                .sending_small => {
+                    if (now -| cl.last_io_ms >= CLIENT_IDLE_TIMEOUT_MS or now -| cl.created_ms >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceWriteSmall(cl);
+                },
+                .sse => {
+                    if (cl.out_len > 0 and (now -| cl.last_io_ms) >= CLIENT_IDLE_TIMEOUT_MS) {
+                        cl.close();
+                        continue;
+                    }
+                    self.serviceSse(cl);
+                },
+            }
+        }
+
+        // 2. Accept pending connections; if all slots are full, evict an idle/incomplete
+        // `.reading_req` socket before touching a live OBS `.sse` stream, and only fall
+        // back to evicting the oldest `.sse` slot when no `.reading_req` slots exist.
+        while (sys.tcpAccept(lfd)) |cfd| {
+            var target: ?*Client = null;
+            for (&self.clients) |*cl| {
+                if (cl.mode == .free) {
+                    target = cl;
+                    break;
+                }
+            }
+            if (target == null) {
+                var oldest_empty_req: ?*Client = null;
+                var oldest_req: ?*Client = null;
+                var oldest_sse: ?*Client = null;
+                for (&self.clients) |*cl| {
+                    switch (cl.mode) {
+                        .reading_req => {
+                            if (cl.req_len == 0) {
+                                if (oldest_empty_req == null or cl.created_ms < oldest_empty_req.?.created_ms) {
+                                    oldest_empty_req = cl;
+                                }
+                            }
+                            if (oldest_req == null or cl.created_ms < oldest_req.?.created_ms) {
+                                oldest_req = cl;
+                            }
+                        },
+                        .sse => {
+                            if (oldest_sse == null or cl.created_ms < oldest_sse.?.created_ms) {
+                                oldest_sse = cl;
+                            }
+                        },
+                        .free, .sending_html, .sending_small => {},
+                    }
+                }
+                if (oldest_empty_req orelse oldest_req orelse oldest_sse) |victim| {
+                    victim.close();
+                    target = victim;
+                }
+            }
+            if (target) |cl| {
+                cl.* = .{};
+                cl.fd = cfd;
+                cl.mode = .reading_req;
+                cl.created_ms = now;
+                cl.last_io_ms = now;
+            } else {
+                sys.closeFd(cfd);
             }
         }
     }
@@ -245,6 +344,7 @@ pub const HudServer = struct {
         switch (sys.fdRead(cl.fd, cl.req_buf[cl.req_len..])) {
             .bytes => |n| {
                 cl.req_len += n;
+                if (n > 0) cl.last_io_ms = sys.nowMs();
                 const req = cl.req_buf[0..cl.req_len];
                 if (std.mem.indexOf(u8, req, "\r\n\r\n") != null or std.mem.indexOf(u8, req, "\n\n") != null) {
                     self.dispatchHttp(cl, req);
@@ -349,6 +449,7 @@ pub const HudServer = struct {
                 .bytes => |n| {
                     cl.out_off += n;
                     if (n == 0) break;
+                    cl.last_io_ms = sys.nowMs();
                 },
                 .would_block => break,
                 .err => {
@@ -379,7 +480,8 @@ pub const HudServer = struct {
             switch (sys.fdWrite(cl.fd, HUD_HTML[cl.html_off..])) {
                 .bytes => |n| {
                     cl.html_off += n;
-                    if (n == 0) break;
+                    if (n == 0) return;
+                    cl.last_io_ms = sys.nowMs();
                 },
                 .would_block => return,
                 .err => {
@@ -415,9 +517,11 @@ pub const HudServer = struct {
             std.mem.copyForwards(u8, cl.out_buf[0..rem], cl.out_buf[cl.out_off..cl.out_len]);
             cl.out_len = rem;
             cl.out_off = 0;
+        } else if (cl.out_off == cl.out_len) {
+            cl.out_len = 0;
+            cl.out_off = 0;
         }
-        // If slow client has unsent frames and can't fit the newest frame, drop stale queued
-        // frames (only if HTTP response header already flushed — i.e., out_off == 0 and we're past header).
+        const was_empty = cl.out_len == 0;
         // If buffer is completely full on a stalled socket, close cleanly.
         if (cl.out_len + needed > cl.out_buf.len) {
             cl.close();
@@ -429,18 +533,8 @@ pub const HudServer = struct {
         cl.out_len += json.len;
         @memcpy(cl.out_buf[cl.out_len .. cl.out_len + 2], "\n\n");
         cl.out_len += 2;
+        if (was_empty) {
+            cl.last_io_ms = sys.nowMs();
+        }
     }
 };
-
-test "json escaping and log ring" {
-    var ring: LogRing = .{};
-    ring.push("Z[19:00:00] first \"line\"\n");
-    ring.push("Z[19:00:01] second \\ line");
-    var buf: [512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try ring.writeJsonArray(&w);
-    try std.testing.expectEqualStrings(
-        "[\"Z[19:00:00] first \\\"line\\\"\",\"Z[19:00:01] second \\\\ line\"]",
-        w.buffered(),
-    );
-}

@@ -1,0 +1,7 @@
+wifi.txt
+images/
+bin/
+target-arm64/
+zig-out-arm64/
+*.img
+*.img.xz

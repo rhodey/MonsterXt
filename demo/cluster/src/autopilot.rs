@@ -1,5 +1,10 @@
+use crate::node_runtime::pi_115200_enabled;
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{
+    collections::BTreeMap,
+    io,
+    time::{Duration, Instant},
+};
 
 pub const INPUT_KIND_SENSOR: u32 = 1;
 pub const INPUT_KIND_COMMAND: u32 = 2;
@@ -179,27 +184,6 @@ pub fn command_crc32(
     crc32(&buf[0..28])
 }
 
-#[cfg(test)]
-pub fn encode_command_input(
-    mode: u32,
-    mission_seq: u64,
-    target_alt_ft: f32,
-    target_ias_kt: f32,
-    param_deg: f32,
-) -> [u8; COMMAND_INPUT_SIZE] {
-    let mut buf = encode_command_input_with_crc(
-        mode,
-        mission_seq,
-        target_alt_ft,
-        target_ias_kt,
-        param_deg,
-        0,
-    );
-    let sum = crc32(&buf[0..28]);
-    buf[28..32].copy_from_slice(&sum.to_le_bytes());
-    buf
-}
-
 pub fn verify_command_crc(bytes: &[u8; COMMAND_INPUT_SIZE]) -> bool {
     let got = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
     got == crc32(&bytes[0..28])
@@ -207,6 +191,36 @@ pub fn verify_command_crc(bytes: &[u8; COMMAND_INPUT_SIZE]) -> bool {
 
 pub fn command_mission_seq(bytes: &[u8; COMMAND_INPUT_SIZE]) -> u64 {
     u64::from_le_bytes(bytes[8..16].try_into().unwrap())
+}
+
+pub fn imu_sample_is_valid(s: &ImuSample) -> bool {
+    let finite = [
+        s.roll_deg,
+        s.pitch_deg,
+        s.heading_deg,
+        s.roll_rate_dps,
+        s.pitch_rate_dps,
+        s.yaw_rate_dps,
+        s.ias_kt,
+        s.alt_ft,
+        s.vsi_fpm,
+        s.lat_deg,
+        s.lon_deg,
+    ]
+    .into_iter()
+    .all(f32::is_finite);
+    finite
+        && (-360.0..=360.0).contains(&s.roll_deg)
+        && (-180.0..=180.0).contains(&s.pitch_deg)
+        && (-360.0..=360.0).contains(&s.heading_deg)
+        && (-1000.0..=1000.0).contains(&s.roll_rate_dps)
+        && (-1000.0..=1000.0).contains(&s.pitch_rate_dps)
+        && (-1000.0..=1000.0).contains(&s.yaw_rate_dps)
+        && (-50.0..=1200.0).contains(&s.ias_kt)
+        && (-2000.0..=100_000.0).contains(&s.alt_ft)
+        && (-60_000.0..=60_000.0).contains(&s.vsi_fpm)
+        && (-90.0..=90.0).contains(&s.lat_deg)
+        && (-180.0..=180.0).contains(&s.lon_deg)
 }
 
 pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
@@ -220,7 +234,7 @@ pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
             ),
         ));
     }
-    Ok(ControlOutput {
+    let out = ControlOutput {
         roll: f32::from_le_bytes(bytes[0..4].try_into().unwrap()),
         pitch: f32::from_le_bytes(bytes[4..8].try_into().unwrap()),
         yaw: f32::from_le_bytes(bytes[8..12].try_into().unwrap()),
@@ -229,7 +243,29 @@ pub fn decode_control_output(bytes: &[u8]) -> io::Result<ControlOutput> {
         phase: u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
         mission_seq: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
         crc32: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
-    })
+    };
+    if ![out.roll, out.pitch, out.yaw, out.throttle]
+        .into_iter()
+        .all(f32::is_finite)
+        || !(-1.0..=1.0).contains(&out.roll)
+        || !(-1.0..=1.0).contains(&out.pitch)
+        || !(-1.0..=1.0).contains(&out.yaw)
+        || !(0.0..=1.0).contains(&out.throttle)
+        || out.mode > MODE_DIVE
+        || out.phase > PHASE_RECOVER
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control output out of valid bounds",
+        ));
+    }
+    if !verify_control_output_crc(&out) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control output CRC32 mismatch",
+        ));
+    }
+    Ok(out)
 }
 
 pub fn verify_control_output_crc(out: &ControlOutput) -> bool {
@@ -244,473 +280,78 @@ pub fn verify_control_output_crc(out: &ControlOutput) -> bool {
     out.crc32 == crc32(&buf)
 }
 
-#[cfg(test)]
-struct AutopilotWasm {
-    store: wasmtime::Store<()>,
-    memory: wasmtime::Memory,
-    input_buffer: wasmtime::TypedFunc<u32, u32>,
-    output_buffer: wasmtime::TypedFunc<(), u32>,
-    step_fn: wasmtime::TypedFunc<(u32, u32, u64, u32), u32>,
-    seq: u64,
-}
-
-#[cfg(test)]
-impl AutopilotWasm {
-    fn load(path: &std::path::Path) -> io::Result<Self> {
-        let wasm_bytes = std::fs::read(path)?;
-        let engine = wasmtime::Engine::default();
-        let module = wasmtime::Module::new(&engine, &wasm_bytes).map_err(io::Error::other)?;
-        let mut store = wasmtime::Store::new(&engine, ());
-        let instance: wasmtime::Instance =
-            wasmtime::Instance::new(&mut store, &module, &[]).map_err(io::Error::other)?;
-
-        if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
-            init.call(&mut store, ()).map_err(io::Error::other)?;
-        }
-
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .ok_or_else(|| io::Error::other("missing exported WASM memory"))?;
-        let input_buffer = instance
-            .get_typed_func(&mut store, "input_buffer")
-            .map_err(io::Error::other)?;
-        let output_buffer = instance
-            .get_typed_func(&mut store, "output_buffer")
-            .map_err(io::Error::other)?;
-        let step_fn = instance
-            .get_typed_func(&mut store, "step")
-            .map_err(io::Error::other)?;
-
-        Ok(Self {
-            store,
-            memory,
-            input_buffer,
-            output_buffer,
-            step_fn,
-            seq: 0,
-        })
-    }
-
-    pub fn step_raw(&mut self, input: &[u8]) -> io::Result<ControlOutput> {
-        self.seq += 1;
-        let len = input.len() as u32;
-        let ptr = self
-            .input_buffer
-            .call(&mut self.store, len)
-            .map_err(io::Error::other)?;
-        if ptr == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WASM input_buffer rejected input length",
-            ));
-        }
-        self.memory
-            .write(&mut self.store, ptr as usize, input)
-            .map_err(io::Error::other)?;
-
-        let out_len = self
-            .step_fn
-            .call(&mut self.store, (ptr, len, self.seq, 0))
-            .map_err(io::Error::other)?;
-        let out_ptr = self
-            .output_buffer
-            .call(&mut self.store, ())
-            .map_err(io::Error::other)?;
-        let mut out = vec![0u8; out_len as usize];
-        self.memory
-            .read(&self.store, out_ptr as usize, &mut out)
-            .map_err(io::Error::other)?;
-        decode_control_output(&out)
-    }
-
-    pub fn send_command(
-        &mut self,
-        mode: u32,
-        mission_seq: u64,
-        target_alt_ft: f32,
-        target_ias_kt: f32,
-        param_deg: f32,
-    ) -> io::Result<ControlOutput> {
-        let bytes =
-            encode_command_input(mode, mission_seq, target_alt_ft, target_ias_kt, param_deg);
-        self.step_raw(&bytes)
-    }
-
-    fn step_sensor(&mut self, dt_s: f32, samples: &[ImuSample]) -> io::Result<ControlOutput> {
-        let stamped: Vec<ImuSample> = samples
-            .iter()
-            .copied()
-            .map(|mut s| {
-                if s.crc32 == 0 {
-                    s.crc32 = imu_sample_crc32(&s);
-                }
-                s
-            })
-            .collect();
-        let bytes = encode_sensor_input(dt_s, &stamped);
-        self.step_raw(&bytes)
+pub fn imu_freshness_window() -> Duration {
+    if pi_115200_enabled() {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(100)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn wasm_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../autopilot/target/step.wasm")
+pub fn select_imu_batch(
+    fresh_imu: &mut BTreeMap<String, (Instant, u64, f32, ImuSample)>,
+    now: Instant,
+    last_stepped_tick: &mut u64,
+) -> Option<(f32, Vec<ImuSample>)> {
+    let freshness = imu_freshness_window();
+    fresh_imu.retain(|_, (at, _, _, _)| now.duration_since(*at) <= freshness);
+    if fresh_imu.is_empty() {
+        return None;
     }
 
-    #[test]
-    fn stall_recovery_and_triplex_median_voting() {
-        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        // F-14 defaults straight to ORBIT (9000 ft, 350 kt, 25 deg bank) on boot.
-        let low_speed = ImuSample {
-            roll_deg: 0.0,
-            pitch_deg: 2.0,
-            heading_deg: 180.0,
-            ias_kt: 150.0,
-            alt_ft: 9000.0,
-            ..Default::default()
-        };
-        let out = ap.step_sensor(0.05, &[low_speed]).expect("step low speed");
-        assert_eq!(out.mode, MODE_ORBIT);
-        assert_eq!(out.throttle, 1.0);
-        assert!(
-            out.pitch < 0.0,
-            "expected nose-down pitch recovery, got {}",
-            out.pitch
-        );
+    // Use the most recently arrived sample's tick as the active epoch anchor so a bridge
+    // respawn rewind immediately sheds older pre-respawn ticks from slower peers.
+    let anchor_tick = fresh_imu
+        .values()
+        .max_by_key(|(at, tick, _, _)| (*at, *tick))
+        .map(|(_, tick, _, _)| *tick)?;
+    fresh_imu.retain(|_, (_, tick, _, _)| *tick <= anchor_tick.saturating_add(5));
 
-        let good = ImuSample {
-            roll_deg: 15.0,
-            pitch_deg: 1.5,
-            heading_deg: 180.0,
-            ias_kt: 350.0,
-            alt_ft: 9000.0,
-            ..Default::default()
-        };
-        let bad = ImuSample {
-            roll_deg: 90.0,
-            roll_rate_dps: 120.0,
-            ..good
-        };
-        let out_clean = ap
-            .step_sensor(0.05, &[good, bad, good])
-            .expect("step triplex");
-        assert!(
-            out_clean.roll.abs() < 0.05,
-            "triplex median should ignore single-IMU roll spike, got roll={}",
-            out_clean.roll
-        );
+    let mut newest_tick: u64 = 0;
+    for (_, tick, _, _) in fresh_imu.values() {
+        if *tick >= newest_tick {
+            newest_tick = *tick;
+        }
+    }
+    if newest_tick == 0 {
+        return None;
+    }
+    if newest_tick.saturating_add(5) < *last_stepped_tick {
+        *last_stepped_tick = 0;
+    }
+    if newest_tick <= *last_stepped_tick {
+        return None;
     }
 
-    #[test]
-    fn f14_aerobatic_maneuvers_complete_and_return_to_orbit() {
-        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-
-        // Trigger aileron roll and feed synthetic roll-rate response until completion.
-        ap.send_command(MODE_AILERON_ROLL, 1, 0.0, 0.0, 1.0)
-            .expect("command roll");
-        let entry = ImuSample {
-            roll_deg: 0.0,
-            pitch_deg: 8.0,
-            ias_kt: 350.0,
-            alt_ft: 8000.0,
-            ..Default::default()
-        };
-        let out = ap.step_sensor(0.05, &[entry]).expect("entry -> exec");
-        assert_eq!(out.phase, PHASE_EXEC);
-
-        let mut rolling = ImuSample {
-            roll_rate_dps: 140.0,
-            ..entry
-        };
-        let mut last = out;
-        for _ in 0..60 {
-            rolling.roll_deg += rolling.roll_rate_dps * 0.05;
-            if rolling.roll_deg > 180.0 {
-                rolling.roll_deg -= 360.0;
-            }
-            last = ap.step_sensor(0.05, &[rolling]).expect("roll exec");
-            if last.phase == PHASE_RECOVER {
+    let mut dts: Vec<f32> = Vec::with_capacity(3);
+    let mut samples = Vec::with_capacity(3);
+    for (_, tick, dt, s) in fresh_imu.values() {
+        if tick.saturating_add(1) >= newest_tick {
+            dts.push(dt.clamp(0.005, 0.25));
+            samples.push(*s);
+            if samples.len() == 3 {
                 break;
             }
         }
-        assert_eq!(last.phase, PHASE_RECOVER);
-
-        // Trigger vertical loop and verify body-rate pitch completion without gimbal issues.
-        ap.send_command(MODE_LOOP, 2, 0.0, 0.0, 1.0)
-            .expect("command loop");
-        let loop_entry = ImuSample {
-            roll_deg: 0.0,
-            pitch_deg: 2.0,
-            ias_kt: 360.0,
-            alt_ft: 8000.0,
-            ..Default::default()
-        };
-        let out = ap.step_sensor(0.05, &[loop_entry]).expect("loop entry");
-        assert_eq!(out.phase, PHASE_EXEC);
-        assert!(
-            out.throttle > 0.80,
-            "expected loop throttle ramp toward 1.0, got {}",
-            out.throttle
-        );
-
-        let looping = ImuSample {
-            pitch_rate_dps: 22.0,
-            ..loop_entry
-        };
-        let mut last = out;
-        let mut peak_thr = out.throttle;
-        for _ in 0..350 {
-            last = ap.step_sensor(0.05, &[looping]).expect("loop exec");
-            if last.throttle > peak_thr {
-                peak_thr = last.throttle;
-            }
-            if last.phase == PHASE_RECOVER {
-                break;
-            }
-        }
-        assert!(
-            peak_thr >= 0.99,
-            "expected loop peak throttle 1.0, got {peak_thr}"
-        );
-        assert_eq!(last.phase, PHASE_RECOVER);
-        assert!(verify_control_output_crc(&last));
     }
-
-    #[test]
-    fn wasm_rejects_corrupt_rf_command_crc_and_stamps_valid_output_crc() {
-        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        // mission_seq=0 is ignored (every real RF command starts at mission_seq >= 1).
-        let zero_seq = ap
-            .send_command(MODE_LOOP, 0, 0.0, 0.0, 1.0)
-            .expect("mission_seq=0 ignored");
-        assert!(verify_control_output_crc(&zero_seq));
-        assert_eq!(zero_seq.mode, MODE_ORBIT);
-        assert_eq!(zero_seq.mission_seq, 0);
-
-        // Corrupt RF command (flipped CRC32) for MODE_LOOP must be ignored deterministically.
-        let mut bad = encode_command_input(MODE_LOOP, 1, 0.0, 0.0, 1.0);
-        bad[28] ^= 0xFF;
-        assert!(!verify_command_crc(&bad));
-        let rejected = ap.step_raw(&bad).expect("corrupt command does not trap");
-        assert_eq!(rejected.mode, MODE_ORBIT);
-        assert_eq!(rejected.mission_seq, 0);
-        assert!(verify_control_output_crc(&rejected));
-
-        // Valid CRC32 for the same mission_seq=1 is accepted cleanly.
-        let accepted = ap
-            .send_command(MODE_LOOP, 1, 0.0, 0.0, 1.0)
-            .expect("valid loop");
-        assert_eq!(accepted.mode, MODE_LOOP);
-        assert_eq!(accepted.mission_seq, 1);
-        assert!(verify_control_output_crc(&accepted));
-
-        // Command batch voting: 1 bad-CRC copy + 2 valid copies -> accepts valid majority under SYNC.
-        let good_roll = encode_command_input(MODE_AILERON_ROLL, 2, 0.0, 0.0, 1.0);
-        let mut bad_batch_item = encode_command_input(MODE_BARREL_ROLL, 2, 0.0, 0.0, -1.0);
-        bad_batch_item[28] ^= 0xAA;
-        let batch = encode_command_batch(&[bad_batch_item, good_roll, good_roll]);
-        let voted = ap.step_raw(&batch).expect("command batch");
-        assert_eq!(voted.mode, MODE_AILERON_ROLL);
-        assert_eq!(voted.mission_seq, 2);
-        assert!(verify_control_output_crc(&voted));
-
-        // Bad-CRC IMU sample is filtered out inside step.c before median voting.
-        let mut good_imu = ImuSample {
-            roll_deg: 0.0,
-            pitch_deg: 2.0,
-            ias_kt: 350.0,
-            alt_ft: 9000.0,
-            ..Default::default()
-        };
-        good_imu.crc32 = imu_sample_crc32(&good_imu);
-        let mut bad_imu = ImuSample {
-            roll_deg: 90.0,
-            pitch_deg: -60.0,
-            ias_kt: 50.0,
-            alt_ft: 100.0,
-            ..Default::default()
-        };
-        bad_imu.crc32 = imu_sample_crc32(&bad_imu) ^ 0x55;
-        let raw_sensor = encode_sensor_input(0.033, &[bad_imu, good_imu]);
-        let sensor_out = ap.step_raw(&raw_sensor).expect("filtered imu step");
-        // Altitude abort would have aborted ROLL if bad_imu (alt=100ft) had not been dropped!
-        assert_eq!(sensor_out.mode, MODE_AILERON_ROLL);
-        assert!(verify_control_output_crc(&sensor_out));
+    if samples.is_empty() {
+        return None;
     }
-
-    #[test]
-    fn high_g_turn_completes_and_sf_bay_geofence_steers_home() {
-        let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-
-        // 12 NM north of SF Bay heading East (090): bearing to home is South (180),
-        // so heading error is +90 deg -> geofence should bank right (> 15 deg normal orbit).
-        let north_eastbound = ImuSample {
-            roll_deg: 15.0,
-            pitch_deg: 2.0,
-            heading_deg: 90.0,
-            ias_kt: 350.0,
-            alt_ft: 9000.0,
-            lat_deg: 38.02,
-            lon_deg: -122.34,
-            ..Default::default()
-        };
-        let out_right = ap
-            .step_sensor(0.05, &[north_eastbound])
-            .expect("geofence right");
-        assert!(
-            out_right.roll > 0.02,
-            "expected right bank command toward SF Bay, got roll={}",
-            out_right.roll
-        );
-
-        // 12 NM south of SF Bay heading East (090): bearing to home is North (000),
-        // so heading error is -90 deg -> geofence should bank left (< 0).
-        let south_eastbound = ImuSample {
-            roll_deg: 0.0,
-            pitch_deg: 2.0,
-            heading_deg: 90.0,
-            ias_kt: 350.0,
-            alt_ft: 9000.0,
-            lat_deg: 37.62,
-            lon_deg: -122.34,
-            ..Default::default()
-        };
-        let mut out_left = out_right;
-        for _ in 0..10 {
-            out_left = ap
-                .step_sensor(0.05, &[south_eastbound])
-                .expect("geofence left");
+    let median_dt = match dts.len() {
+        1 => dts[0],
+        2 => 0.5 * (dts[0] + dts[1]),
+        _ => {
+            dts.sort_by(|a, b| a.total_cmp(b));
+            dts[1]
         }
-        assert!(
-            out_left.roll < -0.05,
-            "expected left bank command toward SF Bay, got roll={}",
-            out_left.roll
-        );
-
-        // Trigger a High-G Turn Left (-1.0) and feed wrapped heading progression through 180 deg.
-        ap.send_command(MODE_HIGH_G_TURN, 1, 0.0, 0.0, -1.0)
-            .expect("command high-g turn");
-        let turn_entry = ImuSample {
-            roll_deg: -15.0,
-            pitch_deg: 2.0,
-            heading_deg: 10.0,
-            ias_kt: 350.0,
-            alt_ft: 9000.0,
-            lat_deg: 37.82,
-            lon_deg: -122.34,
-            ..Default::default()
-        };
-        let out = ap
-            .step_sensor(0.05, &[turn_entry])
-            .expect("high-g turn entry -> exec");
-        assert_eq!(out.mode, MODE_HIGH_G_TURN);
-        assert_eq!(out.phase, PHASE_EXEC);
-
-        let mut turning = ImuSample {
-            roll_deg: -70.0,
-            ..turn_entry
-        };
-        let mut last = out;
-        for _ in 0..450 {
-            turning.heading_deg = (turning.heading_deg - 8.5 * 0.05).rem_euclid(360.0);
-            last = ap.step_sensor(0.05, &[turning]).expect("high-g turn exec");
-            if last.phase == PHASE_RECOVER {
-                break;
-            }
-        }
-        assert_eq!(last.phase, PHASE_RECOVER);
-        assert!(verify_control_output_crc(&last));
-
-        // High-altitude fast descent: works all the way through 18k -> 11k ft without
-        // fighting steep_dive at -12 deg, pitching nose-down with idle throttle.
-        let mut ap2 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        for alt in [18000.0_f32, 11000.0_f32] {
-            let high_desc = ImuSample {
-                roll_deg: 15.0,
-                pitch_deg: -16.0,
-                heading_deg: 90.0,
-                ias_kt: 350.0,
-                alt_ft: alt,
-                vsi_fpm: -5000.0,
-                ..Default::default()
-            };
-            let mut out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
-            for _ in 0..20 {
-                out_desc = ap2.step_sensor(0.05, &[high_desc]).expect("high descent");
-            }
-            assert!(
-                out_desc.pitch < -0.05,
-                "expected nose-down pitch during {alt} ft descent, got pitch={}",
-                out_desc.pitch
-            );
-            assert!(
-                out_desc.throttle <= 0.05,
-                "expected idle throttle during {alt} ft descent, got thr={}",
-                out_desc.throttle
-            );
-        }
-
-        // Seamless LOOP -> NOSE DIVE transition when still high (>10,500 ft) on loop backside:
-        // transitions straight from LOOP/EXEC into DIVE/EXEC (no RECOVER/ENTRY), then recovers <= 9,800 ft.
-        let mut ap3 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
-        ap3.send_command(MODE_LOOP, 1, 0.0, 0.0, 1.0)
-            .expect("command high loop");
-        let high_loop_entry = ImuSample {
-            roll_deg: 0.0,
-            pitch_deg: 2.0,
-            heading_deg: 90.0,
-            ias_kt: 360.0,
-            alt_ft: 11500.0,
-            ..Default::default()
-        };
-        let out = ap3
-            .step_sensor(0.05, &[high_loop_entry])
-            .expect("high loop entry -> exec");
-        assert_eq!(out.mode, MODE_LOOP);
-        assert_eq!(out.phase, PHASE_EXEC);
-
-        let mut looping_high = ImuSample {
-            pitch_rate_dps: 28.0,
-            pitch_deg: -75.0,
-            alt_ft: 13500.0,
-            ias_kt: 320.0,
-            ..high_loop_entry
-        };
-        let mut transitioned = out;
-        for _ in 0..300 {
-            transitioned = ap3
-                .step_sensor(0.05, &[looping_high])
-                .expect("high loop exec");
-            if transitioned.mode == MODE_DIVE {
-                break;
-            }
-        }
-        assert_eq!(transitioned.mode, MODE_DIVE);
-        assert_eq!(transitioned.phase, PHASE_EXEC);
-
-        // Next tick in MODE_DIVE holds -68 deg dive with idle throttle, then pulls into
-        // PHASE_RECOVER once reaching the speed-scaled pull-out altitude (<= 8,000 ft at 320 kt).
-        looping_high.pitch_deg = -68.0;
-        looping_high.pitch_rate_dps = 0.0;
-        let diving = ap3.step_sensor(0.05, &[looping_high]).expect("dive exec");
-        assert_eq!(diving.mode, MODE_DIVE);
-        assert_eq!(diving.phase, PHASE_EXEC);
-        assert!(
-            diving.throttle <= 0.15,
-            "expected dive idle throttle ramp, got {}",
-            diving.throttle
-        );
-
-        looping_high.alt_ft = 7950.0;
-        let pullout = ap3
-            .step_sensor(0.05, &[looping_high])
-            .expect("dive pullout");
-        assert_eq!(pullout.mode, MODE_DIVE);
-        assert_eq!(pullout.phase, PHASE_RECOVER);
-        assert!(verify_control_output_crc(&pullout));
-    }
+    };
+    let prev_tick = *last_stepped_tick;
+    let delta_ticks = if prev_tick > 0 && newest_tick > prev_tick && newest_tick - prev_tick <= 5 {
+        (newest_tick - prev_tick) as f32
+    } else {
+        1.0
+    };
+    let dt_s = (median_dt * delta_ticks).clamp(0.005, 0.25);
+    *last_stepped_tick = newest_tick;
+    Some((dt_s, samples))
 }

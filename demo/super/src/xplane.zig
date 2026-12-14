@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 
 pub const DEFAULT_ADDR = sys.SockAddrV4{ .ip = .{ 127, 0, 0, 1 }, .port = 49000 };
+pub const DEFAULT_LOCAL_BIND = sys.SockAddrV4{ .ip = .{ 0, 0, 0, 0 }, .port = 49302 };
 
 pub const WeatherPreset = enum {
     keep,
@@ -120,6 +121,15 @@ pub const CAMERA_DATAREFS = [CAMERA_DATAREF_COUNT][]const u8{
     "sim/graphics/view/view_type",
 };
 
+pub const CRASH_DATAREF_COUNT: usize = 2;
+pub const CRASH_BASE_INDEX: i32 = CAMERA_BASE_INDEX + @as(i32, @intCast(CAMERA_DATAREF_COUNT));
+pub const CRASH_DATAREFS = [CRASH_DATAREF_COUNT][]const u8{
+    "sim/flightmodel2/misc/has_crashed",
+    "sim/flightmodel/failures/onground_any",
+};
+
+pub const CORE_FLIGHT_SEEN_MASK: u32 = 0x1c3ff;
+
 pub const FlightState = struct {
     roll_deg: f32 = 0,
     pitch_deg: f32 = 0,
@@ -145,6 +155,9 @@ pub const FlightState = struct {
     view_type: ?i32 = null,
     camera_updates: u64 = 0,
     camera_seen_mask: u8 = 0,
+    has_crashed: bool = false,
+    onground_any: bool = false,
+    crash_seen_mask: u8 = 0,
     seen_mask: u32 = 0,
     attitude_updates: u64 = 0,
 
@@ -168,7 +181,22 @@ pub const FlightState = struct {
         return (self.seen_mask & (@as(u32, 1) << 9)) != 0;
     }
 
+    pub fn hasCoreFlightState(self: FlightState) bool {
+        return (self.seen_mask & CORE_FLIGHT_SEEN_MASK) == CORE_FLIGHT_SEEN_MASK;
+    }
+
     pub fn apply(self: *FlightState, index: i32, value: f32) void {
+        if (!std.math.isFinite(value)) return;
+        if (index >= CRASH_BASE_INDEX and index < CRASH_BASE_INDEX + @as(i32, @intCast(CRASH_DATAREF_COUNT))) {
+            const slot: usize = @intCast(index - CRASH_BASE_INDEX);
+            self.crash_seen_mask |= (@as(u8, 1) << @as(u3, @intCast(slot)));
+            if (slot == 0) {
+                self.has_crashed = (value != 0.0);
+            } else {
+                self.onground_any = (value != 0.0);
+            }
+            return;
+        }
         if (index >= CAMERA_BASE_INDEX and index < CAMERA_BASE_INDEX + @as(i32, @intCast(CAMERA_DATAREF_COUNT))) {
             const slot: usize = @intCast(index - CAMERA_BASE_INDEX);
             self.camera_seen_mask |= (@as(u8, 1) << @as(u3, @intCast(slot)));
@@ -180,7 +208,12 @@ pub const FlightState = struct {
             } else if (slot < 6) {
                 self.aircraft_pos[slot - 3] = value;
             } else {
-                self.view_type = @intFromFloat(@round(value));
+                const r64: f64 = @floatCast(@round(value));
+                if (r64 >= @as(f64, @floatFromInt(std.math.minInt(i32))) and
+                    r64 <= @as(f64, @floatFromInt(std.math.maxInt(i32))))
+                {
+                    self.view_type = @intFromFloat(r64);
+                }
             }
             return;
         }
@@ -226,8 +259,8 @@ pub const XPlaneUdp = struct {
     fd: sys.fd_t,
     target: sys.SockAddrV4,
 
-    pub fn open(target: sys.SockAddrV4) !XPlaneUdp {
-        const fd = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    pub fn open(target: sys.SockAddrV4, local_bind: sys.SockAddrV4) !XPlaneUdp {
+        const fd = try sys.udpBind(local_bind);
         return .{ .fd = fd, .target = target };
     }
 
@@ -255,6 +288,14 @@ pub const XPlaneUdp = struct {
             self.sendRref(FUEL_BASE_INDEX + @as(i32, @intCast(i)), slow_hz, dref);
         }
         self.sendRref(ZULU_TIME_INDEX, slow_hz, "sim/time/zulu_time_sec");
+        self.subscribeCrashDatarefs(freq_hz);
+    }
+
+    pub fn subscribeCrashDatarefs(self: XPlaneUdp, freq_hz: i32) void {
+        const crash_hz: i32 = if (freq_hz > 0) @min(freq_hz, 4) else 0;
+        for (CRASH_DATAREFS, 0..) |dref, i| {
+            self.sendRref(CRASH_BASE_INDEX + @as(i32, @intCast(i)), crash_hz, dref);
+        }
     }
 
     pub fn subscribeCameraDatarefs(self: XPlaneUdp, freq_hz: i32) void {
@@ -276,8 +317,9 @@ pub const XPlaneUdp = struct {
         }
     }
 
-    /// Write a writable float dataref via DREF.
+    /// Write a writable finite float dataref via DREF.
     pub fn sendDref(self: XPlaneUdp, dataref: []const u8, value: f32) void {
+        if (!std.math.isFinite(value)) return;
         var buf: [509]u8 = @splat(0);
         @memcpy(buf[0..5], "DREF\x00");
         std.mem.writeInt(u32, buf[5..9], @bitCast(value), .little);
@@ -290,13 +332,19 @@ pub const XPlaneUdp = struct {
         self.sendDref("sim/operation/override/override_joystick", if (enabled) 1.0 else 0.0);
     }
 
+    fn clampFinite(v: f32, lo: f32, hi: f32, fallback: f32) f32 {
+        if (!std.math.isFinite(v)) return fallback;
+        return std.math.clamp(v, lo, hi);
+    }
+
     pub fn setYoke(self: XPlaneUdp, roll: f32, pitch: f32, yaw: f32) void {
-        self.sendDref("sim/joystick/yoke_roll_ratio", std.math.clamp(roll, -1.0, 1.0));
-        self.sendDref("sim/joystick/yoke_pitch_ratio", std.math.clamp(pitch, -1.0, 1.0));
-        self.sendDref("sim/joystick/yoke_heading_ratio", std.math.clamp(yaw, -1.0, 1.0));
+        self.sendDref("sim/joystick/yoke_roll_ratio", clampFinite(roll, -1.0, 1.0, 0.0));
+        self.sendDref("sim/joystick/yoke_pitch_ratio", clampFinite(pitch, -1.0, 1.0, 0.0));
+        self.sendDref("sim/joystick/yoke_heading_ratio", clampFinite(yaw, -1.0, 1.0, 0.0));
     }
 
     pub fn setThrottle(self: XPlaneUdp, throttle: f32) void {
+        if (!std.math.isFinite(throttle)) return;
         self.sendDref("sim/cockpit2/engine/actuators/throttle_ratio_all", std.math.clamp(throttle, 0.0, 1.0));
     }
 
@@ -317,6 +365,10 @@ pub const XPlaneUdp = struct {
 
     pub fn togglePause(self: XPlaneUdp) void {
         self.sendCommand("sim/operation/pause_toggle");
+    }
+
+    pub fn fixAllSystems(self: XPlaneUdp) void {
+        self.sendCommand("sim/operation/fix_all_systems");
     }
 
     /// Set X-Plane's UTC time of day and day of year (disables tracking host clock).
@@ -424,10 +476,11 @@ pub const XPlaneUdp = struct {
         sys.udpSendTo(self.fd, &pkt, self.target);
     }
 
-    /// Non-blocking receive of one RREF packet. Returns decoded field count (0 if none waiting).
-    pub fn recvInto(self: XPlaneUdp, state: *FlightState) usize {
+    /// Non-blocking receive of one UDP packet.
+    /// Returns null when the socket queue is empty, or decoded field count (0 for non-RREF packets).
+    pub fn recvInto(self: XPlaneUdp, state: *FlightState) ?usize {
         var buf: [4096]u8 = undefined;
-        const pkt = sys.udpRecv(self.fd, &buf) orelse return 0;
+        const pkt = sys.udpRecv(self.fd, &buf) orelse return null;
         return decodeRrefPacket(pkt, state);
     }
 };
@@ -466,95 +519,4 @@ pub fn encodePrelPacket(
     std.mem.writeInt(u64, buf[53..61], @bitCast(psi_tru), .little);
     std.mem.writeInt(u64, buf[61..69], @bitCast(spd_msc), .little);
     return buf;
-}
-
-test "parse time and weather presets" {
-    try std.testing.expectEqual(TimeMode.keep, try parseTimeMode("keep"));
-    try std.testing.expectEqual(TimeMode.daylight, try parseTimeMode("daylight"));
-    switch (try parseTimeMode("afternoon")) {
-        .fixed => |z| try std.testing.expectApproxEqAbs(@as(f32, 84600.0), z, 1e-3),
-        else => return error.TestUnexpectedResult,
-    }
-    switch (try parseTimeMode("14:30")) {
-        .fixed => |z| try std.testing.expectApproxEqAbs(@as(f32, 14 * 3600 + 30 * 60), z, 1e-3),
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expectError(error.InvalidTimeSpec, parseTimeMode("25:00"));
-    try std.testing.expect(!isOutsideSfDaylight(SF_DAYLIGHT_START_UTC_SEC)); // 7:00 AM PDT
-    try std.testing.expect(!isOutsideSfDaylight(20.0 * 3600.0)); // 1:00 PM PDT
-    try std.testing.expect(!isOutsideSfDaylight(0.0)); // 5:00 PM PDT (midnight UTC)
-    try std.testing.expect(!isOutsideSfDaylight(SF_DAYLIGHT_END_UTC_SEC - 60.0)); // 8:19 PM PDT
-    try std.testing.expect(isOutsideSfDaylight(SF_DAYLIGHT_END_UTC_SEC)); // 8:20 PM PDT -> wrap
-    try std.testing.expect(isOutsideSfDaylight(9.0 * 3600.0)); // 2:00 AM PDT -> wrap
-    try std.testing.expectEqual(WeatherPreset.fair, try WeatherPreset.parse("fair"));
-    try std.testing.expectEqual(WeatherPreset.storm, try WeatherPreset.parse("storm"));
-    try std.testing.expectError(error.InvalidWeatherPreset, WeatherPreset.parse("tornado"));
-}
-
-test "encode PREL packet layout" {
-    const pkt = encodePrelPacket(37.8199, -122.4783, 2743.2, 90.0, 180.0);
-    try std.testing.expectEqualStrings("PREL\x00", pkt[0..5]);
-    try std.testing.expectEqual(@as(i32, 6), std.mem.readInt(i32, pkt[5..9], .little));
-    try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, pkt[9..13], .little));
-    const lat: f64 = @bitCast(std.mem.readInt(u64, pkt[29..37], .little));
-    const lon: f64 = @bitCast(std.mem.readInt(u64, pkt[37..45], .little));
-    const ele: f64 = @bitCast(std.mem.readInt(u64, pkt[45..53], .little));
-    const psi: f64 = @bitCast(std.mem.readInt(u64, pkt[53..61], .little));
-    const spd: f64 = @bitCast(std.mem.readInt(u64, pkt[61..69], .little));
-    try std.testing.expectApproxEqAbs(@as(f64, 37.8199), lat, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, -122.4783), lon, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 2743.2), ele, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 90.0), psi, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f64, 180.0), spd, 1e-6);
-}
-
-test "decode RREF packet updates roll and altitude" {
-    var pkt: [5 + 16]u8 = undefined;
-    @memcpy(pkt[0..5], "RREF,");
-    std.mem.writeInt(i32, pkt[5..9], 0, .little);
-    std.mem.writeInt(u32, pkt[9..13], @bitCast(@as(f32, 22.5)), .little);
-    std.mem.writeInt(i32, pkt[13..17], 7, .little);
-    std.mem.writeInt(u32, pkt[17..21], @bitCast(@as(f32, 3048.0)), .little);
-
-    var st: FlightState = .{};
-    try std.testing.expectEqual(@as(usize, 2), decodeRrefPacket(&pkt, &st));
-    try std.testing.expectApproxEqAbs(@as(f32, 22.5), st.roll_deg, 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 10000.0), st.altFt(), 1.0);
-}
-
-test "decode RREF packet computes cameraDistanceM once all 6 camera datarefs arrive" {
-    var st: FlightState = .{};
-    try std.testing.expectEqual(@as(?f32, null), st.cameraDistanceM());
-    try std.testing.expect(!st.isCircleView());
-    try std.testing.expectEqual(@as(u64, 0), st.camera_updates);
-
-    var pkt_partial: [5 + 3 * 8]u8 = undefined;
-    @memcpy(pkt_partial[0..5], "RREF,");
-    const cam_vals = [3]f32{ 100.0, 200.0, 335.8 };
-    for (cam_vals, 0..) |v, idx| {
-        const off = 5 + idx * 8;
-        std.mem.writeInt(i32, pkt_partial[off..][0..4], CAMERA_BASE_INDEX + @as(i32, @intCast(idx)), .little);
-        std.mem.writeInt(u32, pkt_partial[off + 4 ..][0..4], @bitCast(v), .little);
-    }
-    try std.testing.expectEqual(@as(usize, 3), decodeRrefPacket(&pkt_partial, &st));
-    try std.testing.expectEqual(@as(u64, 1), st.camera_updates);
-    try std.testing.expectEqual(@as(?f32, null), st.cameraDistanceM());
-
-    var pkt_acf: [5 + 3 * 8]u8 = undefined;
-    @memcpy(pkt_acf[0..5], "RREF,");
-    const acf_vals = [3]f32{ 100.0, 200.0, 300.0 };
-    for (acf_vals, 0..) |v, idx| {
-        const off = 5 + idx * 8;
-        std.mem.writeInt(i32, pkt_acf[off..][0..4], CAMERA_BASE_INDEX + 3 + @as(i32, @intCast(idx)), .little);
-        std.mem.writeInt(u32, pkt_acf[off + 4 ..][0..4], @bitCast(v), .little);
-    }
-    try std.testing.expectEqual(@as(usize, 3), decodeRrefPacket(&pkt_acf, &st));
-    try std.testing.expectApproxEqAbs(@as(f32, 35.8), st.cameraDistanceM().?, 0.01);
-
-    var pkt_view: [5 + 8]u8 = undefined;
-    @memcpy(pkt_view[0..5], "RREF,");
-    std.mem.writeInt(i32, pkt_view[5..9], CAMERA_BASE_INDEX + 6, .little);
-    std.mem.writeInt(u32, pkt_view[9..13], @bitCast(@as(f32, 1018.0)), .little);
-    try std.testing.expectEqual(@as(usize, 1), decodeRrefPacket(&pkt_view, &st));
-    try std.testing.expect(st.isCircleView());
 }

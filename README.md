@@ -7,7 +7,11 @@ a cluster of 3 nodes needs 2 to agree and nodes that disagree are repaired onlin
 
 MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
-called with `seq == 1 && idx == 0` at the right times.
+called with `seq == 1 && idx == 0` at the right times. Watch live!
+
+<a href="https://www.youtube.com/@AmericanSmeagol/live">
+  <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
+</a>
 
 ## Minimal example
 
@@ -164,8 +168,9 @@ Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.8.0`. You'd use [the rust/](rust/)
-pretty much in all prod cases but the JS is here for dev/prototype:
+The software is on NPM with version `0.9.0`. You'd use [the rust/](rust/)
+pretty much in all prod cases but the JS is here for dev/prototype. See
+[PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 
 ```sh
 npm install monsterxt
