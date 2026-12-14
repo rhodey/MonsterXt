@@ -7,7 +7,11 @@ a cluster of 3 nodes needs 2 to agree and nodes that disagree are repaired onlin
 
 MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
-called with `seq == 1 && idx == 0` at the right times.
+called with `seq == 1 && idx == 0` at the right times. Watch live!
+
+<a href="https://www.youtube.com/@rhodeyorbits8103/live">
+  <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
+</a>
 
 ## Minimal example
 
