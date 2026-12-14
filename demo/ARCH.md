@@ -52,7 +52,7 @@ Internal architecture, transports, supervision, recovery, and build/run referenc
 - **Process-tree fencing:** `demo` holds a shared `LifelinePipe` to direct Zig children; each `super-node` and Rust parent holds a per-child `LifelinePipe` to its own children/workers, places children in dedicated process groups (`pgid=0`), delivers `SIGKILL` to `-pid` before reaping to eliminate PID-reuse hazards, and serializes node respawn with exclusive `flock` locks plus Linux `PR_SET_PDEATHSIG` backup.
 - **Crash-safe in-place rotation:** `sys.rotateFileInPlace` clones/copies to `.1.tmp`, `fsync`s file + directory, atomically renames to `.1`, and truncates the original inode (`O_TRUNC`) while all inheriting processes write with `O_APPEND`.
 - **Uniform fast-exit log policy:** Both `demo` (for `error.txt` and `--log-file`) and `super-node` (for `--log-file`) verify open fd inode identity via `sys.fdMatchesPath`. If a tracked log or error file is moved or deleted (or `error.txt` write fails), the process logs the fault/notice and exits cleanly instead of writing unboundedly to an unlinked inode or rotating a bystander file.
-- **Detached launcher ([run-mac2.sh](run-mac2.sh)):** Validates CLI options (`--check-args`) before stopping a live run, uses tagged SSH markers for remote launch/log discovery, re-verifies PIDs before `SIGKILL` escalation, runs `remote_stop_previous` / `stop_all_pis` cleanup if remote launch fails, keeps `caffeinate -dimsu -w` tied to `demo`, and atomically stages log fetches on `--stop`.
+- **Detached launchers ([run-mac.sh](bin/run-mac.sh), [run-pi.sh](bin/run-pi.sh), shared [lib-mac.sh](bin/lib-mac.sh), [lib-pi.sh](bin/lib-pi.sh)):** Validate CLI options (`--check-args`) before stopping a live run, use a tagged SSH marker for remote PID launch confirmation, re-verify PIDs before `SIGKILL` escalation, run `remote_stop_previous` / `stop_all_pis` cleanup if remote launch fails, keep `caffeinate -dimsu -w` tied to `demo`, and pull logs via direct `rsync` on `--stop`.
 
 ---
 
@@ -63,7 +63,7 @@ demo/
   README.md               # Demo overview and 24-fault Chaos Director catalog
   ARCH.md                 # Architecture, transports, supervision, and build/run reference
   REVIEW.md               # 5-area unattended 24/7 review guide
-  run-mac2.sh             # Build, sync, detached caffeinate launcher, --pi deploy, --stop log fetch
+  bin/                    # Detached launchers (run-mac.sh, run-pi.sh) and shared helpers (lib-mac.sh, lib-pi.sh)
   wasi/                   # WASI SDK fetch script (toolchain gitignored)
   pi/                     # ARM64 cross-compile scripts and Pi image tooling
   autopilot/              # Pure C11 WASM autopilot (step.c -> target/step.wasm)
@@ -89,9 +89,10 @@ demo/
 ./demo/pi/build-arm64.sh
 
 # 4. Build, sync, and launch live detached 24/7 F-14 airshow + chaos on mac2 (under caffeinate)
-./demo/run-mac2.sh
-./demo/run-mac2.sh --stop   # Stop detached demo cleanly and fetch log.txt* / error.txt*
-./demo/run-mac2.sh --pi     # Also cross-compile/deploy Xt onto pi1/pi2/pi3 (--pi --stop fetches pi*.log*)
+./demo/bin/run-mac.sh
+./demo/bin/run-mac.sh --stop   # Stop detached demo cleanly and fetch log.txt* / error.txt*
+./demo/bin/run-pi.sh           # Cross-compile/deploy Xt onto pi1/pi2/pi3 and launch Ft + demo on mac2
+./demo/bin/run-pi.sh --stop    # Stop demo on mac2 + Pis cleanly and fetch log.txt*, error.txt*, pi*.log*
 
 # Headless cluster smoke test (no X-Plane needed)
 ./demo/super/zig-out/bin/demo --no-xplane --chaos --seconds 25

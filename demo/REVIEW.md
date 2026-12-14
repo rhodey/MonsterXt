@@ -1,6 +1,6 @@
 # MonsterXt Demo Review Guide
 
-Use this guide for periodic, focused reviews of the unattended 24/7 demo (`demo/super/src/`, `demo/cluster/src/`, `demo/autopilot/`, `demo/run-mac2.sh`).
+Use this guide for periodic, focused reviews of the unattended 24/7 demo (`demo/super/src/`, `demo/cluster/src/`, `demo/autopilot/`, `demo/bin/`).
 
 Review **one area at a time** from first principles against the current code rather than assuming prior fixes remain sufficient or complete.
 
@@ -17,4 +17,4 @@ Focus on end-to-end control-loop soundness: telemetry ingestion and validation, 
 Focus on how the system detects, survives, and recovers from hangs, blackouts, crashes, and external simulator faults without manual intervention, and whether anomalous events remain reliably visible in `error.txt` across restarts.
 
 ## 5. Detached 24/7 Launcher & Log Rotation
-Focus on unattended remote launch, stop, and restart safety (`demo/run-mac2.sh`), PID/process targeting, signal/TTY detachment, argument handling, and bounded, crash-safe log rotation.
+Focus on unattended remote launch, stop, and restart safety (`demo/bin/`), PID/process targeting, signal/TTY detachment, argument handling, and bounded, crash-safe log rotation.
