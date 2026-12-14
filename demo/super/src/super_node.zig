@@ -14,7 +14,7 @@ const CHILD_WATCHDOG_TICKS: u32 = 5; // 5 active 1s ticks with no SuperLink RX
 const XT_GATE_CLOSED_TICKS: u32 = 15; // 15 active 1s ticks with Gate closed
 const FT_GATE_CLOSED_TICKS: u32 = 45; // 45 active 1s ticks with Gate closed
 const HEALTHY_GATE_RESET_TICKS: u32 = 10; // 10 active 1s ticks with Gate open resets crash_streak
-const CHILD_EOF_GRACE_TICKS: u32 = 18; // 18 active 100ms ticks (1.8s) for clean child exit after EOF
+const CHILD_EOF_GRACE_TICKS: u32 = 22; // 22 active 100ms ticks (2.2s) for clean child exit after EOF
 const CHILD_KILL_TIMEOUT_TICKS: u32 = 5; // 5 active 1s ticks unreapable after SIGKILL
 const PGROUP_DRAIN_TIMEOUT_TICKS: u32 = 5; // 5 active 1s ticks waiting for child pgroup/lock to clear
 
@@ -478,11 +478,33 @@ const SuperNode = struct {
         self.sendFault("child_watchdog_kill", detail);
     }
 
-    fn reportUnexpectedChildExit(self: *SuperNode, pid: sys.pid_t, status: ?sys.ReapStatus) void {
+    fn decodeChildExitReason(status: ?sys.ReapStatus) ?[]const u8 {
+        const st = status orelse return null;
+        return switch (st) {
+            .exited => |code| switch (code) {
+                70 => "poll_timeout",
+                71 => "health_timeout",
+                72 => "crash_loop",
+                73 => "close_timeout",
+                74 => "link_io_error",
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    fn formatChildExitDetail(buf: *[128]u8, pid: sys.pid_t, status: ?sys.ReapStatus) []const u8 {
         var st_buf: [32]u8 = undefined;
         const st_str = if (status) |st| sys.formatReapStatus(st, &st_buf) else "unknown";
+        if (decodeChildExitReason(status)) |reason| {
+            return std.fmt.bufPrint(buf, "pid={d} {s} ({s})", .{ pid, st_str, reason }) catch st_str;
+        }
+        return std.fmt.bufPrint(buf, "pid={d} {s}", .{ pid, st_str }) catch st_str;
+    }
+
+    fn reportUnexpectedChildExit(self: *SuperNode, pid: sys.pid_t, status: ?sys.ReapStatus) void {
         var msg_buf: [128]u8 = undefined;
-        const detail = std.fmt.bufPrint(&msg_buf, "pid={d} {s}", .{ pid, st_str }) catch st_str;
+        const detail = formatChildExitDetail(&msg_buf, pid, status);
         std.debug.print("[super-{s}-{s}] child exited unexpectedly ({s}) — respawning\n", .{
             self.tagPrefix(), self.cfg.id, detail,
         });
@@ -551,6 +573,23 @@ const SuperNode = struct {
         }
     }
 
+    /// Side-effect-free shutdown drain: reads pending SuperLink frames and forwards only
+    /// `TAG_OUT_SEND` (e.g. final shutdown faults) to `out_addr` without replying or touching peers.
+    /// Returns false once the socket hits EOF/error/corrupt framing.
+    fn drainChildOutOnly(self: *SuperNode, fd: sys.fd_t) bool {
+        const read_st = self.child_buf.readFromFd(self.alloc, fd);
+        if (read_st == .err) return false;
+        while (true) {
+            const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch return false;
+            if (!got) break;
+            const raw = self.frame_scratch.items;
+            if (raw.len > 1 and raw[0] == wire.TAG_OUT_SEND) {
+                sys.udpSendTo(self.bridge_udp_fd, raw[1..], self.cfg.out_addr);
+            }
+        }
+        return read_st == .ok;
+    }
+
     fn stopChildGraceful(self: *SuperNode) void {
         var fully_cleared = true;
         if (self.child_pid) |pid| {
@@ -558,8 +597,23 @@ const SuperNode = struct {
                 sys.killPid(pid, .TERM);
                 const deadline = sys.nowMs() + CHILD_SIGTERM_WAIT_MS;
                 while (sys.nowMs() < deadline) {
+                    if (self.child_fd) |fd| {
+                        const rem_ms = deadline -| sys.nowMs();
+                        const wait_ms: i32 = @intCast(@min(rem_ms, 20));
+                        var pfd: [1]posix.pollfd = .{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+                        const ready = posix.poll(&pfd, wait_ms) catch 0;
+                        if (ready > 0 or (pfd[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+                            if (!self.drainChildOutOnly(fd)) {
+                                self.dropChildSocket();
+                            }
+                        }
+                    } else {
+                        sys.sleepMs(20);
+                    }
                     if (sys.childExitedPeek(pid)) break;
-                    sys.sleepMs(20);
+                }
+                if (self.child_fd) |fd| {
+                    _ = self.drainChildOutOnly(fd);
                 }
             }
             // Kill any straggling workers in the child's process group BEFORE reaping `pid`
@@ -602,13 +656,40 @@ const SuperNode = struct {
             self.abortChildLink("read_err", now);
             return .err;
         }
+        var can_reply = allow_reply and read_st == .ok;
+        var write_err_reason: ?[]const u8 = null;
         while (self.child_fd != null) {
             const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch |err| {
                 self.abortChildLink(@errorName(err), now);
                 return .err;
             };
             if (!got) break;
-            self.handleChildFrame(self.frame_scratch.items, now, allow_reply and read_st == .ok);
+            if (self.handleChildFrame(self.frame_scratch.items, now, can_reply)) |reason| {
+                // Disable further replies and finish draining all queued frames non-recursively.
+                can_reply = false;
+                if (write_err_reason == null) write_err_reason = reason;
+            }
+        }
+        if (write_err_reason) |reason| {
+            if (self.child_fd) |cur_fd| {
+                const tail_st = self.child_buf.readFromFd(self.alloc, cur_fd);
+                if (tail_st == .err) {
+                    self.abortChildLink("read_err", now);
+                    return .err;
+                }
+                while (self.child_fd != null) {
+                    const got = self.child_buf.popLenFrame(self.alloc, &self.frame_scratch) catch |err| {
+                        self.abortChildLink(@errorName(err), now);
+                        return .err;
+                    };
+                    if (!got) break;
+                    _ = self.handleChildFrame(self.frame_scratch.items, now, false);
+                }
+                if (self.child_fd != null) {
+                    self.handleChildEof(reason, now);
+                }
+            }
+            return .eof;
         }
         return read_st;
     }
@@ -973,8 +1054,10 @@ const SuperNode = struct {
         sys.udpSendTo(self.bridge_udp_fd, mutated, self.cfg.out_addr);
     }
 
-    fn handleChildFrame(self: *SuperNode, raw: []const u8, now: u64, allow_reply: bool) void {
-        if (raw.len == 0) return;
+    /// Processes one child SuperLink frame. Returns a non-null write-error reason if flushing a
+    /// reply failed so `drainChildRx` can finish draining non-recursively and enter `eof_grace`.
+    fn handleChildFrame(self: *SuperNode, raw: []const u8, now: u64, allow_reply: bool) ?[]const u8 {
+        if (raw.len == 0) return null;
         self.rx_seen_this_tick = true;
         self.rx_silent_ticks = 0;
         const tag = raw[0];
@@ -982,9 +1065,9 @@ const SuperNode = struct {
 
         switch (tag) {
             wire.TAG_PEER_SEND => {
-                if (payload.len < 1) return;
+                if (payload.len < 1) return null;
                 const to_len: usize = payload[0];
-                if (payload.len < 1 + to_len) return;
+                if (payload.len < 1 + to_len) return null;
                 const to_id = payload[1 .. 1 + to_len];
                 const cluster_frame = payload[1 + to_len ..];
                 self.sendToPeer(to_id, cluster_frame, now);
@@ -993,7 +1076,7 @@ const SuperNode = struct {
                 self.gate_open = true;
                 self.gate_closed_ticks = 0;
                 if (allow_reply) {
-                    self.handlePollReq(now);
+                    return self.handlePollReq(now);
                 }
             },
             wire.TAG_OUT_SEND => {
@@ -1012,15 +1095,14 @@ const SuperNode = struct {
                     if (self.child_fd) |fd| {
                         if (self.child_buf.txLen() > wire.MAX_FRAME_BYTES * 2) {
                             self.abortChildLink("tx_overflow", now);
-                            return;
+                            return null;
                         }
                         self.child_buf.pushSuperFrame(self.alloc, wire.TAG_PONG, &.{}) catch {
                             self.abortChildLink("pong_encode_err", now);
-                            return;
+                            return null;
                         };
                         if (!self.child_buf.flushToFd(fd)) {
-                            self.handleChildWriteErr("pong_write_err", now);
-                            return;
+                            return "pong_write_err";
                         }
                         self.child_buf.maybeShrink(self.alloc);
                     }
@@ -1028,13 +1110,14 @@ const SuperNode = struct {
             },
             else => {},
         }
+        return null;
     }
 
-    fn handlePollReq(self: *SuperNode, now: u64) void {
-        const fd = self.child_fd orelse return;
+    fn handlePollReq(self: *SuperNode, now: u64) ?[]const u8 {
+        const fd = self.child_fd orelse return null;
         if (self.child_buf.txLen() > wire.MAX_FRAME_BYTES * 2) {
             self.abortChildLink("tx_overflow", now);
-            return;
+            return null;
         }
         self.reply_scratch.clearRetainingCapacity();
         defer {
@@ -1081,7 +1164,7 @@ const SuperNode = struct {
         if (!build_ok) {
             // Never silently leave TAG_POLL_REQ unanswered (would stall child for 8-16s); fail fast.
             self.abortChildLink("poll_encode_err", now);
-            return;
+            return null;
         }
 
         switch (self.cfg.kind) {
@@ -1095,10 +1178,10 @@ const SuperNode = struct {
             },
         }
         if (!self.child_buf.flushToFd(fd)) {
-            self.handleChildWriteErr("poll_write_err", sys.nowMs());
-            return;
+            return "poll_write_err";
         }
         self.child_buf.maybeShrink(self.alloc);
+        return null;
     }
 
     fn handleBridgePacket(self: *SuperNode, raw: []const u8, now: u64) void {
@@ -1952,7 +2035,7 @@ test "handleChildEof enters eof_grace and preserves trailing frame before child 
     const read_st = node.child_buf.readFromFd(gpa, node.child_fd.?);
     try std.testing.expectEqual(wire.StreamBuf.ReadStatus.eof, read_st);
     while (try node.child_buf.popLenFrame(gpa, &node.frame_scratch)) {
-        node.handleChildFrame(node.frame_scratch.items, now, false);
+        _ = node.handleChildFrame(node.frame_scratch.items, now, false);
     }
     try std.testing.expect(node.gate_open);
 
@@ -2103,8 +2186,8 @@ test "beginKillChild preserves kill_wait_ticks and cleanupNodeIpcDirs respects a
     };
     defer node.deinit();
 
-    // Verify shutdown budget alignment: EOF grace >= 1.8s (18x100ms), SIGTERM wait >= 2.0s.
-    try std.testing.expect(CHILD_EOF_GRACE_TICKS >= 18);
+    // Verify shutdown budget alignment: EOF grace >= 2.2s (22x100ms), SIGTERM wait >= 2.0s.
+    try std.testing.expect(CHILD_EOF_GRACE_TICKS >= 22);
     try std.testing.expect(CHILD_SIGTERM_WAIT_MS >= 2_000);
 
     // Repeated beginKillChild while already .killing must NOT reset kill_wait_ticks.
@@ -2311,4 +2394,138 @@ test "beginKillChild closes TCP peers, clears inbounds, keeps UART fd, and reset
     try std.testing.expectEqual(@as(u64, 0), node.drop_until_ms);
     try std.testing.expectEqual(@as(u64, 0), node.corrupt_out_crc_until_ms);
     try std.testing.expectEqual(@as(u64, 0), node.rogue_out_until_ms);
+}
+
+test "formatChildExitDetail decodes Rust fatal exit codes and preserves generic statuses" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "pid=100 exit=70 (poll_timeout)",
+        SuperNode.formatChildExitDetail(&buf, 100, .{ .exited = 70 }),
+    );
+    try std.testing.expectEqualStrings(
+        "pid=101 exit=71 (health_timeout)",
+        SuperNode.formatChildExitDetail(&buf, 101, .{ .exited = 71 }),
+    );
+    try std.testing.expectEqualStrings(
+        "pid=102 exit=72 (crash_loop)",
+        SuperNode.formatChildExitDetail(&buf, 102, .{ .exited = 72 }),
+    );
+    try std.testing.expectEqualStrings(
+        "pid=103 exit=73 (close_timeout)",
+        SuperNode.formatChildExitDetail(&buf, 103, .{ .exited = 73 }),
+    );
+    try std.testing.expectEqualStrings(
+        "pid=104 exit=74 (link_io_error)",
+        SuperNode.formatChildExitDetail(&buf, 104, .{ .exited = 74 }),
+    );
+    try std.testing.expectEqualStrings(
+        "pid=105 exit=1",
+        SuperNode.formatChildExitDetail(&buf, 105, .{ .exited = 1 }),
+    );
+    try std.testing.expectEqualStrings(
+        "pid=106 sig=9",
+        SuperNode.formatChildExitDetail(&buf, 106, .{ .signaled = 9 }),
+    );
+}
+
+test "drainChildRx handles write failure non-recursively and still forwards trailing TAG_OUT_SEND" {
+    const gpa = std.testing.allocator;
+    const out_rx = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sys.closeFd(out_rx);
+    var out_sa: posix.sockaddr.in = undefined;
+    var out_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(out_rx, @ptrCast(&out_sa), &out_len));
+    const out_port = std.mem.bigToNative(u16, out_sa.port);
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1", .out_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = out_port } },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(11),
+    };
+    defer node.deinit();
+
+    var sp = try sys.SocketPair.open();
+    defer if (sp.child >= 0) sys.closeFd(sp.child);
+
+    // Queue TAG_PING followed by TAG_OUT_SEND from child, then shut down parent's write side
+    // so parent's PONG write fails with EPIPE while parent can still read both queued frames.
+    var child_tx: wire.StreamBuf = .{};
+    defer child_tx.deinit(gpa);
+    try child_tx.pushSuperFrame(gpa, wire.TAG_PING, &.{1});
+    const trailing_fault = "{\"type\":\"fault\",\"from\":\"1\",\"kind\":\"supervisor_fatal\",\"detail\":\"nonrec\"}";
+    try child_tx.pushSuperFrame(gpa, wire.TAG_OUT_SEND, trailing_fault);
+    try std.testing.expect(child_tx.flushToFd(sp.child));
+    _ = c.shutdown(sp.parent, posix.SHUT.WR);
+
+    node.child_fd = sp.parent;
+    sp.parent = -1;
+    node.child_state = .running;
+
+    const st = node.drainChildRx(node.child_fd.?, 1000, true);
+    try std.testing.expectEqual(wire.StreamBuf.ReadStatus.eof, st);
+    try std.testing.expectEqual(@as(?sys.fd_t, null), node.child_fd);
+
+    var pfd: [1]posix.pollfd = .{.{ .fd = out_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd, 200);
+    var pkt_buf: [512]u8 = undefined;
+    const pkt = sys.udpRecv(out_rx, &pkt_buf) orelse return error.MissingForwardedFault;
+    try std.testing.expectEqualStrings(trailing_fault, pkt);
+}
+
+test "stopChildGraceful drains TAG_OUT_SEND before closing child socket" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const out_rx = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sys.closeFd(out_rx);
+    var out_sa: posix.sockaddr.in = undefined;
+    var out_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(out_rx, @ptrCast(&out_sa), &out_len));
+    const out_port = std.mem.bigToNative(u16, out_sa.port);
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1", .out_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = out_port } },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(12),
+    };
+    defer node.deinit();
+
+    var sp = try sys.SocketPair.open();
+    defer if (sp.child >= 0) sys.closeFd(sp.child);
+
+    var child_tx: wire.StreamBuf = .{};
+    defer child_tx.deinit(gpa);
+    const shutdown_fault = "{\"type\":\"fault\",\"from\":\"1\",\"kind\":\"supervisor_fatal\",\"detail\":\"close_timeout\"}";
+    try child_tx.pushSuperFrame(gpa, wire.TAG_OUT_SEND, shutdown_fault);
+    try std.testing.expect(child_tx.flushToFd(sp.child));
+
+    const dummy = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const dummy_pid = dummy.id orelse return error.SpawnNoPid;
+    node.child_pid = dummy_pid;
+    node.child_fd = sp.parent;
+    sp.parent = -1;
+    node.child_state = .running;
+
+    node.stopChildGraceful();
+    try std.testing.expectEqual(ChildState.idle, node.child_state);
+    try std.testing.expectEqual(@as(?sys.fd_t, null), node.child_fd);
+
+    var pfd: [1]posix.pollfd = .{.{ .fd = out_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd, 200);
+    var pkt_buf: [512]u8 = undefined;
+    const pkt = sys.udpRecv(out_rx, &pkt_buf) orelse return error.MissingShutdownFault;
+    try std.testing.expectEqualStrings(shutdown_fault, pkt);
 }

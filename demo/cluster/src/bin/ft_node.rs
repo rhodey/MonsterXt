@@ -22,12 +22,12 @@ use monsterxt_demo_cluster::{
     node_runtime::{
         self, ActiveIpcSlot, CloseOutcome, EmergencyCleanup, NODES, ParentArgs,
         WorkerFaultController, create_attempt_ipc_dir, disconnect_error_message, endpoints,
-        finish_parent_process, finish_parent_shutdown, finish_worker_owner, forward_ipc_to_worker,
-        laptop_timeouts_enabled, parse_parent_args, prepare_parent_process,
+        fatal_exit_code, finish_parent_process, finish_parent_shutdown, finish_worker_owner,
+        forward_ipc_to_worker, laptop_timeouts_enabled, parse_parent_args, prepare_parent_process,
         record_attempt_is_crash_loop, run_health_loop,
     },
     protocol::{FaultInject, FtToSim, PollFtReply, SimToFt},
-    superlink::SuperLink,
+    superlink::{SuperLink, SuperLinkTasks},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -39,6 +39,7 @@ use std::{
     os::fd::RawFd,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
+    process::ExitCode,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -537,7 +538,10 @@ async fn setup_attempt(
         return Err(error("hot crash-restart loop"));
     }
     if let Some((prev_dir, prev_prefix)) = active_ipc.borrow_mut().take() {
-        cleanup_ft_namespace_dir(&prev_dir, &prev_prefix);
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_ft_namespace_dir(&prev_dir, &prev_prefix);
+        })
+        .await;
     }
 
     let (dir_path, shm_prefix) = create_attempt_ipc_dir("mft-demo", "mftd", &id)?;
@@ -619,7 +623,10 @@ async fn setup_attempt(
         Ok(res) => res,
         Err(failure) => {
             *active_ipc.borrow_mut() = None;
-            cleanup_ft_namespace_dir(&dir_path, &shm_prefix);
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_ft_namespace_dir(&dir_path, &shm_prefix);
+            })
+            .await;
             return Err(failure);
         }
     };
@@ -764,8 +771,11 @@ async fn setup_attempt(
             let drain_ms = cleanup_t0.elapsed().as_millis();
             let ns_t0 = Instant::now();
             let ns_for_cleanup = namespace.clone();
-            let ns_res = match tokio::task::spawn_blocking(move || {
-                cleanup_namespace(&ns_for_cleanup)
+            let dir_for_cleanup = dir_path.clone();
+            let ns_res = match tokio::task::spawn_blocking(move || -> io::Result<()> {
+                cleanup_namespace(&ns_for_cleanup)?;
+                std::fs::remove_dir_all(&dir_for_cleanup)?;
+                Ok(())
             })
             .await
             {
@@ -775,8 +785,6 @@ async fn setup_attempt(
                 ))),
             };
             if let Err(err) = ns_res {
-                fail.get_or_insert_with(|| Error::from(err));
-            } else if let Err(err) = std::fs::remove_dir_all(&dir_path) {
                 fail.get_or_insert_with(|| Error::from(err));
             } else {
                 // Only clear active_ipc once both namespace SHM and directory removal succeeded.
@@ -818,13 +826,101 @@ fn state_str(s: &State) -> &'static str {
     }
 }
 
-async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
+#[allow(clippy::too_many_arguments)]
+async fn finalize_parent_shutdown(
+    id: &str,
+    supervisor: &Supervisor,
+    open_lid: monsterft::supervisor::ListenerId,
+    err_lid: monsterft::supervisor::ListenerId,
+    active_gate: &Rc<RefCell<Option<Gate>>>,
+    active_listeners: &Rc<RefCell<Vec<monsterft::gate::ListenerId>>>,
+    active_ipc: &ActiveIpcSlot,
+    fault_ctrl: &WorkerFaultController,
+    super_link: &SuperLink,
+    super_tasks: Option<SuperLinkTasks>,
+    crash_loop: bool,
+    fatal_fault_sent: &Rc<Cell<bool>>,
+    driver_done: bool,
+    driver_task: &mut tokio::task::JoinHandle<()>,
+    mut driver_join_err: Option<Error>,
+    task_exited_err: Option<Error>,
+) -> (Result<()>, u8, EmergencyCleanup) {
+    node_runtime::arm_shutdown_deadline(node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE);
+    if !crash_loop && !fatal_fault_sent.get() {
+        let fatal_detail = if let Some(ref err) = driver_join_err {
+            Some(format!("driver_task failed: {err}"))
+        } else if driver_done {
+            Some("supervisor driver exited unexpectedly".to_owned())
+        } else {
+            task_exited_err.as_ref().map(|err| err.to_string())
+        };
+        if let Some(detail) = fatal_detail {
+            fatal_fault_sent.set(true);
+            super_link.send_out_priority(&FtToSim::Fault {
+                from: id.to_owned(),
+                kind: "ft_supervisor_fatal".into(),
+                detail,
+            });
+        }
+    }
+    let log_prefix = format!("ft-{id}");
+    let (close_outcome, shutdown_driver_err) = finish_parent_shutdown(
+        &log_prefix,
+        supervisor.close(false),
+        driver_done,
+        driver_task,
+        super_link,
+        super_tasks,
+        |detail| {
+            super_link.send_out_priority(&FtToSim::Fault {
+                from: id.to_owned(),
+                kind: "ft_supervisor_fatal".into(),
+                detail: detail.to_owned(),
+            });
+        },
+    )
+    .await;
+    supervisor.off(open_lid);
+    supervisor.off(err_lid);
+    if let Some(g) = active_gate.borrow_mut().take() {
+        for lid in active_listeners.borrow_mut().drain(..) {
+            let _ = g.off(lid);
+        }
+    }
+    if let Some(err) = shutdown_driver_err {
+        driver_join_err.get_or_insert_with(|| join_error(err));
+    }
+    let closed = match &close_outcome {
+        CloseOutcome::Ok => Ok(()),
+        CloseOutcome::Err(err) => Err(err.clone()),
+        CloseOutcome::TimedOut => Err(error("supervisor.close(false) timed out")),
+    };
+    let cleanup = EmergencyCleanup {
+        unreaped_pids: fault_ctrl.take_unreaped_pids(),
+        active_ipc: active_ipc.borrow_mut().take(),
+    };
+    let final_res = if let Some(err) = driver_join_err.or(task_exited_err) {
+        Err(err)
+    } else if driver_done && closed.is_ok() {
+        Err(error("supervisor exited unexpectedly"))
+    } else {
+        closed
+    };
+    let exit_code = if final_res.is_ok() {
+        0
+    } else {
+        fatal_exit_code(crash_loop, super_link.disconnect_reason(), &close_outcome)
+    };
+    (final_res, exit_code, cleanup)
+}
+
+async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
     let id = args.id;
     let data_dir = args.extra_path;
 
     let (super_link, super_tasks) = match SuperLink::from_fd(args.super_fd) {
         Ok(pair) => pair,
-        Err(err) => return (Err(io_error(err)), EmergencyCleanup::default()),
+        Err(err) => return (Err(io_error(err)), 1, EmergencyCleanup::default()),
     };
     let mut super_tasks = Some(super_tasks);
 
@@ -883,7 +979,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
                     .shutdown_graceful(tasks, node_runtime::PARENT_LINK_DRAIN_TIMEOUT)
                     .await;
             }
-            return (Err(err), EmergencyCleanup::default());
+            return (Err(err), 1, EmergencyCleanup::default());
         }
     };
 
@@ -915,12 +1011,12 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             detail,
         };
         if is_fatal {
-            diag_fatal_sent.set(true);
             diag_link.send_out_priority(&msg);
         } else {
             diag_link.send_out(&msg);
         }
         if diag_sup.is_stopped() {
+            diag_fatal_sent.set(true);
             diag_notify.notify_one();
         }
     });
@@ -930,7 +1026,9 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
     let open_id = id.clone();
     let open_link = super_link.clone();
     let open_stop_at = last_stop_at.clone();
+    let open_fatal_sent = fatal_fault_sent.clone();
     let open_lid = match supervisor.on_open(move |gate| {
+        open_fatal_sent.set(false);
         if let Some(stopped_at) = open_stop_at.take() {
             let restart_ms = stopped_at.elapsed().as_millis();
             if restart_ms >= 1000 {
@@ -1012,7 +1110,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         Err(err) => {
             supervisor.off(err_lid);
             super_link.shutdown();
-            return (Err(err), EmergencyCleanup::default());
+            return (Err(err), 1, EmergencyCleanup::default());
         }
     };
 
@@ -1022,7 +1120,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             supervisor.off(open_lid);
             supervisor.off(err_lid);
             super_link.shutdown();
-            return (Err(io_error(err)), EmergencyCleanup::default());
+            return (Err(io_error(err)), 1, EmergencyCleanup::default());
         }
     };
     let mut sigterm = match signal(SignalKind::terminate()) {
@@ -1031,7 +1129,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
             supervisor.off(open_lid);
             supervisor.off(err_lid);
             super_link.shutdown();
-            return (Err(io_error(err)), EmergencyCleanup::default());
+            return (Err(io_error(err)), 1, EmergencyCleanup::default());
         }
     };
     let mut driver_task = tokio::task::spawn_local(driver.run());
@@ -1100,50 +1198,28 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         }
     }
     if !open_done {
-        node_runtime::arm_shutdown_deadline(node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE);
         if !health_done {
             health_task.abort();
         }
-        if !crash_loop.get()
-            && !fatal_fault_sent.get()
-            && let Some(ref err) = open_driver_err
-        {
-            fatal_fault_sent.set(true);
-            super_link.send_out_priority(&FtToSim::Fault {
-                from: id.clone(),
-                kind: "ft_supervisor_fatal".into(),
-                detail: err.to_string(),
-            });
-        }
-        let log_prefix = format!("ft-{id}");
-        let (_close_outcome, _) = finish_parent_shutdown(
-            &log_prefix,
-            supervisor.close(false),
-            open_driver_done,
-            &mut driver_task,
+        return finalize_parent_shutdown(
+            &id,
+            &supervisor,
+            open_lid,
+            err_lid,
+            &active_gate,
+            &active_listeners,
+            &active_ipc,
+            &fault_ctrl,
             &super_link,
             super_tasks.take(),
-            |detail| {
-                super_link.send_out_priority(&FtToSim::Fault {
-                    from: id.clone(),
-                    kind: "ft_supervisor_fatal".into(),
-                    detail: detail.to_owned(),
-                });
-            },
+            crash_loop.get(),
+            &fatal_fault_sent,
+            open_driver_done,
+            &mut driver_task,
+            None,
+            open_driver_err,
         )
         .await;
-        supervisor.off(open_lid);
-        supervisor.off(err_lid);
-        if let Some(g) = active_gate.borrow_mut().take() {
-            for lid in active_listeners.borrow_mut().drain(..) {
-                let _ = g.off(lid);
-            }
-        }
-        let cleanup = EmergencyCleanup {
-            unreaped_pids: fault_ctrl.take_unreaped_pids(),
-            active_ipc: active_ipc.borrow_mut().take(),
-        };
-        return (open_driver_err.map_or(Ok(()), Err), cleanup);
     }
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Bytes>(64);
@@ -1313,77 +1389,34 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, EmergencyCleanup) {
         }
     }
 
-    node_runtime::arm_shutdown_deadline(node_runtime::PARENT_HARD_SHUTDOWN_DEADLINE);
     poll_task.abort();
     append_task.abort();
     heartbeat_task.abort();
     if !health_done {
         health_task.abort();
     }
-    if !crash_loop.get() && !fatal_fault_sent.get() {
-        let fatal_detail = if let Some(ref err) = driver_join_err {
-            Some(format!("driver_task failed: {err}"))
-        } else if driver_done {
-            Some("supervisor driver exited unexpectedly".to_owned())
-        } else {
-            task_exited_err.as_ref().map(|err| err.to_string())
-        };
-        if let Some(detail) = fatal_detail {
-            fatal_fault_sent.set(true);
-            super_link.send_out_priority(&FtToSim::Fault {
-                from: id.clone(),
-                kind: "ft_supervisor_fatal".into(),
-                detail,
-            });
-        }
-    }
-    let log_prefix = format!("ft-{id}");
-    let (close_outcome, shutdown_driver_err) = finish_parent_shutdown(
-        &log_prefix,
-        supervisor.close(false),
-        driver_done,
-        &mut driver_task,
+    finalize_parent_shutdown(
+        &id,
+        &supervisor,
+        open_lid,
+        err_lid,
+        &active_gate,
+        &active_listeners,
+        &active_ipc,
+        &fault_ctrl,
         &super_link,
         super_tasks.take(),
-        |detail| {
-            super_link.send_out_priority(&FtToSim::Fault {
-                from: id.clone(),
-                kind: "ft_supervisor_fatal".into(),
-                detail: detail.to_owned(),
-            });
-        },
+        crash_loop.get(),
+        &fatal_fault_sent,
+        driver_done,
+        &mut driver_task,
+        driver_join_err,
+        task_exited_err,
     )
-    .await;
-    supervisor.off(open_lid);
-    supervisor.off(err_lid);
-    if let Some(g) = active_gate.borrow_mut().take() {
-        for lid in active_listeners.borrow_mut().drain(..) {
-            let _ = g.off(lid);
-        }
-    }
-    if let Some(err) = shutdown_driver_err {
-        driver_join_err.get_or_insert_with(|| join_error(err));
-    }
-    let closed = match close_outcome {
-        CloseOutcome::Ok => Ok(()),
-        CloseOutcome::Err(err) => Err(err),
-        CloseOutcome::TimedOut => Err(error("supervisor.close(false) timed out")),
-    };
-    let cleanup = EmergencyCleanup {
-        unreaped_pids: fault_ctrl.take_unreaped_pids(),
-        active_ipc: active_ipc.borrow_mut().take(),
-    };
-    let final_res = if let Some(err) = driver_join_err.or(task_exited_err) {
-        Err(err)
-    } else if driver_done && closed.is_ok() {
-        Err(error("supervisor exited unexpectedly"))
-    } else {
-        closed
-    };
-    (final_res, cleanup)
+    .await
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     node_runtime::install_sigusr1(false);
     node_runtime::install_sighup_ignore();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1393,9 +1426,16 @@ fn main() -> Result<()> {
     );
     if is_worker {
         node_runtime::enable_linux_pdeathsig(libc::SIGKILL);
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?;
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         let res = rt.block_on(async move {
             let child = ChildArgs::parse(&args)?;
             LocalSet::new()
@@ -1411,21 +1451,54 @@ fn main() -> Result<()> {
                 .await
         });
         rt.shutdown_timeout(node_runtime::RUNTIME_SHUTDOWN_TIMEOUT);
-        return res;
+        return match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
-    let parent_args = parse_parent_args(&args, "--data-dir").map_err(error)?;
+    let parent_args = match parse_parent_args(&args, "--data-dir").map_err(error) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let lock_path = data_dir_lock_path(&parent_args.extra_path);
-    // Hold the exclusive data-dir flock in main() across rt.shutdown_timeout() and fallback IPC cleanup.
-    let _data_lock = prepare_parent_process(&lock_path, parent_args.parent_fd).map_err(io_error)?;
+    // Hold the exclusive data-dir flock in main() across rt.shutdown_timeout() and fallback IPC cleanup;
+    // returning ExitCode normally drops `_data_lock` cleanly before process exit.
+    let _data_lock = match prepare_parent_process(&lock_path, parent_args.parent_fd).map_err(io_error)
+    {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
-    let (res, cleanup) =
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (res, exit_code, cleanup) =
         rt.block_on(async move { LocalSet::new().run_until(run_parent(parent_args)).await });
     finish_parent_process(rt, cleanup, cleanup_ft_namespace_dir);
-    res
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            ExitCode::from(exit_code.max(1))
+        }
+    }
 }
 
 #[cfg(test)]

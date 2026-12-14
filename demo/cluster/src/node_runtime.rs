@@ -27,15 +27,47 @@ pub const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(10);
 pub const CRASH_LOOP_MAX_ATTEMPTS: usize = 6;
 pub const WORKER_DRAIN_DELAY: Duration = Duration::from_millis(150);
 
-// Nested parent shutdown budget (sits inside super-node's 2000 ms SIGTERM wait):
-// - On normal close: <= 1300 ms close + <= 150 ms driver join + 100 ms link drain + 150 ms runtime = <= 1700 ms.
-// - On close timeout: 1300 ms close + immediate driver abort + 100 ms link drain + 150 ms runtime = 1550 ms.
+// Nested parent shutdown budget (sits inside super-node's 2000 ms SIGTERM wait & 2200 ms EOF grace):
+// - On normal close: <= 1200 ms close + <= 150 ms driver join + 100 ms link drain
+//   + <= 150 ms emergency worker reap + <= 150 ms runtime = <= 1750 ms (< 1800 ms hard fence).
+// - On close timeout: 1200 ms close + immediate driver abort + 100 ms link drain
+//   + <= 150 ms emergency worker reap + <= 150 ms runtime = <= 1600 ms.
 // Backed by an 1800 ms OS-level hard self-fence.
-pub const PARENT_CLOSE_TIMEOUT: Duration = Duration::from_millis(1300);
+pub const PARENT_CLOSE_TIMEOUT: Duration = Duration::from_millis(1200);
 pub const PARENT_DRIVER_TIMEOUT: Duration = Duration::from_millis(150);
 pub const PARENT_LINK_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 pub const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
 pub const PARENT_HARD_SHUTDOWN_DEADLINE: Duration = Duration::from_millis(1800);
+
+// Distinct non-zero exit codes decoded by Zig `super-node` (`reportUnexpectedChildExit`) so
+// root causes reach `error.txt` even when `SuperLink` itself is dead/wedged.
+pub const EXIT_POLL_TIMEOUT: u8 = 70;
+pub const EXIT_HEALTH_TIMEOUT: u8 = 71;
+pub const EXIT_CRASH_LOOP: u8 = 72;
+pub const EXIT_CLOSE_TIMEOUT: u8 = 73;
+pub const EXIT_LINK_IO: u8 = 74;
+
+pub fn fatal_exit_code<E>(
+    crash_loop: bool,
+    disconnect_reason: Option<DisconnectReason>,
+    close_outcome: &CloseOutcome<E>,
+) -> u8 {
+    if crash_loop {
+        return EXIT_CRASH_LOOP;
+    }
+    match disconnect_reason {
+        Some(DisconnectReason::PollTimeout) => EXIT_POLL_TIMEOUT,
+        Some(DisconnectReason::HealthTimeout) => EXIT_HEALTH_TIMEOUT,
+        Some(DisconnectReason::IoError | DisconnectReason::ProtocolError) => EXIT_LINK_IO,
+        Some(DisconnectReason::PeerClosed | DisconnectReason::LocalShutdown) | None => {
+            if matches!(close_outcome, CloseOutcome::TimedOut) {
+                EXIT_CLOSE_TIMEOUT
+            } else {
+                1
+            }
+        }
+    }
+}
 
 pub static CORRUPT_NEXT: AtomicBool = AtomicBool::new(false);
 
@@ -682,9 +714,6 @@ where
     SendFn: FnMut(Bytes) -> std::result::Result<(), E>,
 {
     loop {
-        if draining.get() {
-            std::future::pending::<()>().await;
-        }
         let frame = match recv_fn().await {
             Ok(frame) => frame,
             Err(err) => {
@@ -694,9 +723,14 @@ where
                 return Err(err);
             }
         };
+        if draining.get() {
+            // Keep polling recv_fn() throughout the drain window so IpcEndpoint::recv()
+            // continues pumping outbound publish(), discarding late inbound frames.
+            continue;
+        }
         if let Err(err) = send_fn(frame) {
             if draining.get() {
-                std::future::pending::<()>().await;
+                continue;
             }
             return Err(err);
         }
@@ -835,16 +869,24 @@ mod tests {
             .await;
             Err::<(), &'static str>(err)
         };
+        let recv_count = Rc::new(Cell::new(0usize));
+        let recv_count_net = recv_count.clone();
         let network = forward_ipc_to_worker(
             &draining,
-            async || ipc_rx.recv().await.ok_or("ipc closed"),
+            async || {
+                let frame = ipc_rx.recv().await.ok_or("ipc closed")?;
+                recv_count_net.set(recv_count_net.get() + 1);
+                Ok(frame)
+            },
             |frame| incoming_tx.try_send(frame).map_err(|_| "incoming closed"),
         );
 
         let driver = async {
             let _ = done_tx.send(());
             tokio::time::sleep(Duration::from_millis(5)).await;
-            ipc_tx.send(Bytes::from_static(b"late-frame")).await.unwrap();
+            ipc_tx.send(Bytes::from_static(b"late-frame-1")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            ipc_tx.send(Bytes::from_static(b"late-frame-2")).await.unwrap();
             std::future::pending::<()>().await;
         };
 
@@ -856,6 +898,36 @@ mod tests {
         };
         assert_eq!(res.unwrap_err(), "procA stopped unexpectedly");
         assert!(t0.elapsed() >= Duration::from_millis(50));
+        // Both late frames must be polled and discarded so IpcEndpoint::recv() stays pumped during drain.
+        assert_eq!(recv_count.get(), 2);
+    }
+
+    #[test]
+    fn fatal_exit_code_maps_disconnect_crash_and_close_timeout() {
+        assert_eq!(
+            fatal_exit_code::<&str>(true, Some(DisconnectReason::PollTimeout), &CloseOutcome::Ok),
+            EXIT_CRASH_LOOP
+        );
+        assert_eq!(
+            fatal_exit_code::<&str>(false, Some(DisconnectReason::PollTimeout), &CloseOutcome::Ok),
+            EXIT_POLL_TIMEOUT
+        );
+        assert_eq!(
+            fatal_exit_code::<&str>(false, Some(DisconnectReason::HealthTimeout), &CloseOutcome::Ok),
+            EXIT_HEALTH_TIMEOUT
+        );
+        assert_eq!(
+            fatal_exit_code::<&str>(false, Some(DisconnectReason::IoError), &CloseOutcome::Ok),
+            EXIT_LINK_IO
+        );
+        assert_eq!(
+            fatal_exit_code::<&str>(false, None, &CloseOutcome::TimedOut),
+            EXIT_CLOSE_TIMEOUT
+        );
+        assert_eq!(
+            fatal_exit_code::<&str>(false, None, &CloseOutcome::Ok),
+            1
+        );
     }
 
     #[test]

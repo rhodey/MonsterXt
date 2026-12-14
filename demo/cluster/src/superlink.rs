@@ -70,7 +70,7 @@ pub struct SuperLink {
     closed: Rc<Cell<bool>>,
     disconnect_reason: Rc<Cell<Option<DisconnectReason>>>,
     rx_seq: Rc<Cell<u64>>,
-    last_ping_rx_seq: Rc<Cell<u64>>,
+    last_ping_rx_seq: Rc<Cell<Option<u64>>>,
     missed_pings: Rc<Cell<u32>>,
     drain_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
@@ -161,7 +161,7 @@ impl SuperLink {
         let closed = Rc::new(Cell::new(false));
         let disconnect_reason = Rc::new(Cell::new(None));
         let rx_seq = Rc::new(Cell::new(0u64));
-        let last_ping_rx_seq = Rc::new(Cell::new(0u64));
+        let last_ping_rx_seq = Rc::new(Cell::new(None));
         let missed_pings = Rc::new(Cell::new(0u32));
         let (drain_tx, mut drain_wr) = watch::channel(false);
         let (shutdown_tx, mut shutdown_wr) = watch::channel(false);
@@ -508,15 +508,23 @@ impl SuperLink {
             return false;
         }
         let cur = self.rx_seq.get();
-        if cur != self.last_ping_rx_seq.get() {
-            self.last_ping_rx_seq.set(cur);
-            self.missed_pings.set(0);
-        } else {
-            let missed = self.missed_pings.get().saturating_add(1);
-            self.missed_pings.set(missed);
-            if missed >= max_missed_pings {
-                self.shutdown_with_reason(DisconnectReason::HealthTimeout);
-                return false;
+        match self.last_ping_rx_seq.get() {
+            None => {
+                // First ping establishes the baseline without burning a missed-ping slot.
+                self.last_ping_rx_seq.set(Some(cur));
+                self.missed_pings.set(0);
+            }
+            Some(prev) if cur != prev => {
+                self.last_ping_rx_seq.set(Some(cur));
+                self.missed_pings.set(0);
+            }
+            Some(_) => {
+                let missed = self.missed_pings.get().saturating_add(1);
+                self.missed_pings.set(missed);
+                if missed >= max_missed_pings {
+                    self.shutdown_with_reason(DisconnectReason::HealthTimeout);
+                    return false;
+                }
             }
         }
         if self
@@ -758,7 +766,8 @@ mod tests {
                 let mut parent = UnixStream::from_std(parent_std).unwrap();
                 let (link, mut tasks) = SuperLink::from_fd(child_std.into_raw_fd()).unwrap();
 
-                assert!(link.send_health_with_limit(true, 3));
+                // First ping establishes baseline and must never count as a miss even with limit=1.
+                assert!(link.send_health_with_limit(true, 1));
                 let mut hdr = [0u8; 4];
                 parent.read_exact(&mut hdr).await.unwrap();
                 let len = u32::from_be_bytes(hdr) as usize;
@@ -766,11 +775,13 @@ mod tests {
                 parent.read_exact(&mut body).await.unwrap();
                 assert_eq!(body, [TAG_PING, 1]);
 
+                // Silent ping #1 (missed=1 < 3), then peer replies with PONG -> resets missed to 0.
                 assert!(link.send_health_with_limit(true, 3));
                 parent.write_all(&build_frame(TAG_PONG, &[])).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 assert!(link.send_health_with_limit(true, 3));
 
+                // Three consecutive silent pings hit limit=3 and close with HealthTimeout.
                 assert!(link.send_health_with_limit(true, 3));
                 assert!(link.send_health_with_limit(true, 3));
                 assert!(!link.send_health_with_limit(true, 3));
