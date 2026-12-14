@@ -8,6 +8,7 @@ Autopilot. IMU sensor readings, actuator controls, and an RF link are all simula
 too.
 
 ### Stunts
+
 (`ORBIT`, `ROLL`, `BARREL`, `LOOP`, `TURN`, `DIVE`)
 
 ### MonsterXt Faults (12)
@@ -34,6 +35,15 @@ too.
 - **Leader-Only RF Failure** — Drops RF uplink packets only to the active Xt leader for 10 s; followers relay the CRC32 command via `gate.sample()`.
 - **RF CRC Bad** — Broadcasts a spoofed RF command with invalid CRC32; rejected deterministically by `step.c` under `SYNC`.
 - **RF Link Blackout** — Drops the shared GCS ⇄ Aircraft radio link for 6 s; Xt flies autonomously while Ft queues pending maneuvers until RF returns.
+
+### MacBook Neo
+
+X-Plane 12 + OBS Studio + Ft and Xt clusters are running on 1 MacBook Neo with
+only 8GB RAM. The demo was written for the Xt cluster to run on 3x Raspi Zero
+2w connected by UART/serial but the dual-channel UART boards I got in the mail
+are maxed at 115200 baud. While waiting for new dual-channel UART boards all
+remains on the Mac and the situation is the Mac is seeing some CPU stalls under
+pressure.
 
 ### Copyright
 LOCK HOST, INC. 2026.
