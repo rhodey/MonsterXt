@@ -5,7 +5,7 @@ flight simulator. The simulation drives a number of F-14 stunts while also simul
 a large number of hardware faults ("chaos") and showing that control of the plane is
 not lost. The Ft 3-node cluster runs Ground Control while the Xt 3-node cluster is
 Autopilot. IMU sensor readings, actuator controls, and an RF link are all simulated
-too. [![24/7 Live Demo](https://img.shields.io/badge/YouTube-24%2F7%20Live%20Demo-red?logo=youtube)](https://www.youtube.com/@rhodeyorbits8103/live)
+too. [![24/7 Live Demo](https://img.shields.io/badge/YouTube-24%2F7%20Live%20Demo-red?logo=youtube)](https://www.youtube.com/@AmericanSmeagol/live)
 
 ### Stunts
 
