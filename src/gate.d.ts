@@ -9,8 +9,6 @@ export interface GateOptions {
   localTimeout?: number
   /** Local execution watchdog in milliseconds; defaults to twice Proc's appendTimeout. */
   applyTimeout?: number
-  /** Pending message queue bound; defaults to 1,024. */
-  mailboxCapacity?: number
   /** Maximum buffered samples at the leader; defaults to 1,024. Set both to 0 to disable. */
   maxSamples?: number
   /** Maximum total buffered sample payload bytes at the leader; defaults to 16 MiB. */

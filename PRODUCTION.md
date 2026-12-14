@@ -30,7 +30,6 @@ let gate_opts = monsterxt::gate::GateOptions {
 let supervisor_opts = monsterxt::supervisor::SupervisorOptions {
     restart_delay: Duration::from_millis(100),
     startup_timeout: Duration::from_secs(5),
-    ..Default::default()
 };
 ```
 
@@ -72,7 +71,6 @@ Sizing notes for 64 MiB WASM RAM at 10,000 CMD/s (`100` batches/s × `100` CMDs/
 | `tick_interval` | `5` ms | Protocol clock cadence. |
 | `local_timeout` | `250` ms | Handshake/local RPC deadline to workers (`procA`/`B`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
-| `mailbox_capacity` | `1,024` | Pending message queue bound on `Gate`. |
 | `max_samples` | `1,024` | Maximum buffered leader clock samples (set `max_samples = 0` and `clock_sync_interval = 0` to disable clock sampling). |
 | `max_sample_bytes` | `16 MiB` | Maximum total buffered sample payload bytes at the leader (must be `> 0` when clock sampling is enabled). |
 | `clock_sync_interval` | `100` ms | Steady-state follower clock sync interval (`0` with `max_samples = 0` disables clock sampling). |
@@ -119,6 +117,7 @@ Environment variables cover defaults kept out of the main option structs — mos
 | `XT_CHK_CMD` | `16` | Wire | Command and state digest checksum width in bytes (`1..=16`). |
 | `XT_NET_MAX_CONNECTIONS` | `64` | `TcpCluster` | Maximum concurrent inbound TCP connections accepted per node. |
 | `XT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 4-byte length header has started arriving. |
+| `XT_MAX_INBOX` | `1,024` | `Gate` | Maximum pending messages and client operations queued on `Gate`. |
 | `XT_MAX_WAITERS` | `1,024` | `Gate` | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
 | `XT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
 | `XT_MAX_REQUESTS` | `1,024` | `Engine` | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
