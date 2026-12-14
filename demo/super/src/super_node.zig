@@ -53,16 +53,32 @@ const PeerLink = struct {
         self.buf.deinit(alloc);
     }
 
-    fn close(self: *PeerLink, alloc: std.mem.Allocator) void {
+    fn resetConnection(self: *PeerLink, alloc: std.mem.Allocator) void {
         if (self.fd) |fd| sys.closeFd(fd);
         self.fd = null;
         self.connecting = false;
         self.connect_start_ms = 0;
         self.last_tx_progress_ms = 0;
         self.pfd_idx = null;
-        self.uart_fail_streak = 0;
         self.buf.clear();
         self.buf.maybeShrink(alloc);
+    }
+
+    fn close(self: *PeerLink, alloc: std.mem.Allocator) void {
+        self.resetConnection(alloc);
+        self.uart_fail_streak = 0;
+    }
+
+    fn closeOnError(self: *PeerLink, alloc: std.mem.Allocator, now: u64) void {
+        self.resetConnection(alloc);
+        switch (self.kind) {
+            .uart => {
+                self.next_retry_ms = @max(self.next_retry_ms, now +| SuperNode.nextUartRetryDelayMs(&self.uart_fail_streak));
+            },
+            .tcp => {
+                self.next_retry_ms = @max(self.next_retry_ms, now +| 50);
+            },
+        }
     }
 };
 
@@ -835,7 +851,7 @@ const SuperNode = struct {
                         if (!p.connecting) {
                             const before = p.buf.txLen();
                             if (!p.buf.flushToFd(p.fd.?)) {
-                                p.close(self.alloc);
+                                p.closeOnError(self.alloc, now);
                             } else {
                                 const rem = p.buf.txLen();
                                 if (rem == 0) {
@@ -861,13 +877,15 @@ const SuperNode = struct {
                             }
                             const before = p.buf.txLen();
                             if (!p.buf.flushToFd(fd)) {
-                                p.close(self.alloc);
+                                p.closeOnError(self.alloc, now);
                             } else {
                                 const rem = p.buf.txLen();
                                 if (rem == 0) {
                                     p.last_tx_progress_ms = 0;
+                                    p.uart_fail_streak = 0;
                                 } else if (rem < before) {
                                     p.last_tx_progress_ms = now;
+                                    p.uart_fail_streak = 0;
                                 }
                                 p.buf.maybeShrink(self.alloc);
                             }
@@ -905,7 +923,6 @@ const SuperNode = struct {
                 if (sys.uartOpen(u.path, u.baud)) |fd| {
                     p.fd = fd;
                     p.connecting = false;
-                    p.uart_fail_streak = 0;
                     p.next_retry_ms = now + 50;
                 } else |_| {
                     p.fd = null;
@@ -1202,7 +1219,7 @@ const SuperNode = struct {
             .ignore_unknown_fields = true,
         }) catch return;
         if (std.mem.eql(u8, msg.type, "imu")) {
-            if (self.child_state != .running) return;
+            if (self.cfg.kind != .xt or self.child_state != .running) return;
             if (raw.len <= self.latest_imu_buf.len) {
                 @memcpy(self.latest_imu_buf[0..raw.len], raw);
                 self.latest_imu_len = raw.len;
@@ -1211,7 +1228,7 @@ const SuperNode = struct {
             return;
         }
         if (std.mem.eql(u8, msg.type, "command")) {
-            if (self.child_state != .running) return;
+            if (self.cfg.kind != .xt or self.child_state != .running) return;
             if (self.rf_cmd_queue.items.len >= 32) {
                 self.alloc.free(self.rf_cmd_queue.orderedRemove(0));
             }
@@ -1225,7 +1242,7 @@ const SuperNode = struct {
             std.mem.eql(u8, msg.type, "record_black_box") or
             std.mem.eql(u8, msg.type, "record_fault"))
         {
-            if (self.child_state != .running) return;
+            if (self.cfg.kind != .ft or self.child_state != .running) return;
             if (self.ft_cmd_queue.items.len >= 64) {
                 self.alloc.free(self.ft_cmd_queue.orderedRemove(0));
             }
@@ -1630,12 +1647,12 @@ const SuperNode = struct {
                                     p.last_tx_progress_ms = after;
                                 }
                             } else {
-                                p.close(self.alloc);
+                                p.closeOnError(self.alloc, after);
                             }
                         }
                     }
                     if (p.connecting and p.connect_start_ms > 0 and (after -| p.connect_start_ms) >= 3000) {
-                        p.close(self.alloc);
+                        p.closeOnError(self.alloc, after);
                     }
                     if (p.fd == null or p.connecting) continue;
                 } else if (p.kind == .tcp) {
@@ -1643,18 +1660,18 @@ const SuperNode = struct {
                         const pfd = pollfds[pi];
                         if (pfd.fd == fd and (pfd.revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) {
                             if ((pfd.revents & posix.POLL.NVAL) != 0) {
-                                p.close(self.alloc);
+                                p.closeOnError(self.alloc, after);
                                 continue;
                             }
                             var tmp: [256]u8 = undefined;
                             switch (sys.fdRead(fd, &tmp)) {
                                 .eof, .err => {
-                                    p.close(self.alloc);
+                                    p.closeOnError(self.alloc, after);
                                     continue;
                                 },
                                 .bytes, .would_block => {
                                     if ((pfd.revents & (posix.POLL.ERR | posix.POLL.HUP)) != 0) {
-                                        p.close(self.alloc);
+                                        p.closeOnError(self.alloc, after);
                                         continue;
                                     }
                                 },
@@ -1666,20 +1683,22 @@ const SuperNode = struct {
                 if (p.buf.txLen() > 0) {
                     const before = p.buf.txLen();
                     if (!p.buf.flushToFd(fd)) {
-                        p.close(self.alloc);
+                        p.closeOnError(self.alloc, after);
                         continue;
                     }
                     const rem = p.buf.txLen();
                     if (rem == 0) {
                         p.last_tx_progress_ms = 0;
+                        if (p.kind == .uart) p.uart_fail_streak = 0;
                     } else {
                         if (rem < before) {
                             p.last_tx_progress_ms = after;
+                            if (p.kind == .uart) p.uart_fail_streak = 0;
                         } else if (p.last_tx_progress_ms > 0 and (after -| p.last_tx_progress_ms) >= PEER_TX_STALL_MS) {
                             std.debug.print("[super-{s}-{s}] peer {s} tx stalled >3s — closing link\n", .{
                                 self.tagPrefix(), self.cfg.id, p.id,
                             });
-                            p.close(self.alloc);
+                            p.closeOnError(self.alloc, after);
                             continue;
                         }
                     }
@@ -1689,7 +1708,7 @@ const SuperNode = struct {
                 if (p.kind == .uart) {
                     const revents: i16 = if (p.pfd_idx) |pidx| pollfds[pidx].revents else 0;
                     if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) {
-                        p.close(self.alloc);
+                        p.closeOnError(self.alloc, after);
                         continue;
                     }
                     if ((revents & posix.POLL.IN) != 0) {
@@ -1710,7 +1729,7 @@ const SuperNode = struct {
 
     fn drainUartRx(self: *SuperNode, p: *PeerLink, fd: sys.fd_t, now: u64) bool {
         if (p.buf.readFromUartFd(self.alloc, fd) == .err) {
-            p.close(self.alloc);
+            p.closeOnError(self.alloc, now);
             return false;
         }
         var uart_pop_err = false;
@@ -1720,6 +1739,7 @@ const SuperNode = struct {
                 break;
             };
             if (!got) break;
+            p.uart_fail_streak = 0;
             if (!self.isLinkBlocked(p.id, now)) {
                 const had_child = (self.child_fd != null);
                 if (had_child) {
@@ -1729,7 +1749,7 @@ const SuperNode = struct {
             }
         }
         if (uart_pop_err) {
-            p.close(self.alloc);
+            p.closeOnError(self.alloc, now);
             return false;
         }
         p.buf.maybeShrink(self.alloc);
@@ -2284,40 +2304,66 @@ test "peer TX caps, strict admission rule, and UART retry backoff" {
     try std.testing.expectEqual(@as(u64, 1_000), SuperNode.nextUartRetryDelayMs(&streak));
 }
 
-test "peripheral queues drop frames while powered off and clear on beginKillChild" {
+test "peripheral queues drop frames while powered off, guard by kind, and clear on beginKillChild" {
     const gpa = std.testing.allocator;
-    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
-    var node = SuperNode{
+    const xt_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var xt_node = SuperNode{
         .alloc = gpa,
         .io = std.testing.io,
         .environ_map = undefined,
         .cfg = .{ .kind = .xt, .id = "1" },
-        .bridge_udp_fd = bridge_udp,
+        .bridge_udp_fd = xt_udp,
         .prng = std.Random.DefaultPrng.init(8),
     };
-    defer node.deinit();
+    defer xt_node.deinit();
 
-    // While child_state is .idle (powered off), incoming IMU/RF/Ft commands are dropped.
-    node.handleBridgePacket("{\"type\":\"imu\",\"tick\":1}", 100);
-    node.handleBridgePacket("{\"type\":\"command\",\"mode\":1}", 100);
-    node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":1}", 100);
-    try std.testing.expectEqual(@as(usize, 0), node.latest_imu_len);
-    try std.testing.expectEqual(@as(usize, 0), node.rf_cmd_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 0), node.ft_cmd_queue.items.len);
+    // While child_state is .idle (powered off), incoming IMU/RF commands are dropped.
+    xt_node.handleBridgePacket("{\"type\":\"imu\",\"tick\":1}", 100);
+    xt_node.handleBridgePacket("{\"type\":\"command\",\"mode\":1}", 100);
+    xt_node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":1}", 100);
+    try std.testing.expectEqual(@as(usize, 0), xt_node.latest_imu_len);
+    try std.testing.expectEqual(@as(usize, 0), xt_node.rf_cmd_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), xt_node.ft_cmd_queue.items.len);
 
-    // While .running, packets enqueue normally; beginKillChild clears all peripheral queues.
-    node.child_state = .running;
-    node.handleBridgePacket("{\"type\":\"imu\",\"tick\":2}", 200);
-    node.handleBridgePacket("{\"type\":\"command\",\"mode\":2}", 200);
-    node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":2}", 200);
-    try std.testing.expect(node.latest_imu_len > 0);
-    try std.testing.expectEqual(@as(usize, 1), node.rf_cmd_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 1), node.ft_cmd_queue.items.len);
+    // While .running on .xt, Xt packets enqueue while Ft commands are ignored; beginKillChild clears queues.
+    xt_node.child_state = .running;
+    xt_node.handleBridgePacket("{\"type\":\"imu\",\"tick\":2}", 200);
+    xt_node.handleBridgePacket("{\"type\":\"command\",\"mode\":2}", 200);
+    xt_node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":2}", 200);
+    try std.testing.expect(xt_node.latest_imu_len > 0);
+    try std.testing.expectEqual(@as(usize, 1), xt_node.rf_cmd_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), xt_node.ft_cmd_queue.items.len);
 
-    node.beginKillChild(3000, 300);
-    try std.testing.expectEqual(@as(usize, 0), node.latest_imu_len);
-    try std.testing.expectEqual(@as(usize, 0), node.rf_cmd_queue.items.len);
-    try std.testing.expectEqual(@as(usize, 0), node.ft_cmd_queue.items.len);
+    xt_node.beginKillChild(3000, 300);
+    try std.testing.expectEqual(@as(usize, 0), xt_node.latest_imu_len);
+    try std.testing.expectEqual(@as(usize, 0), xt_node.rf_cmd_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 0), xt_node.ft_cmd_queue.items.len);
+
+    // Symmetric test for .ft node: accepts Ft commands only when .running and ignores Xt IMU/RF commands.
+    const ft_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var ft_node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .ft, .id = "1" },
+        .bridge_udp_fd = ft_udp,
+        .prng = std.Random.DefaultPrng.init(88),
+    };
+    defer ft_node.deinit();
+
+    ft_node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":1}", 100);
+    try std.testing.expectEqual(@as(usize, 0), ft_node.ft_cmd_queue.items.len);
+
+    ft_node.child_state = .running;
+    ft_node.handleBridgePacket("{\"type\":\"imu\",\"tick\":3}", 200);
+    ft_node.handleBridgePacket("{\"type\":\"command\",\"mode\":3}", 200);
+    ft_node.handleBridgePacket("{\"type\":\"issue_maneuver\",\"mode\":3}", 200);
+    try std.testing.expectEqual(@as(usize, 0), ft_node.latest_imu_len);
+    try std.testing.expectEqual(@as(usize, 0), ft_node.rf_cmd_queue.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ft_node.ft_cmd_queue.items.len);
+
+    ft_node.beginKillChild(3000, 300);
+    try std.testing.expectEqual(@as(usize, 0), ft_node.ft_cmd_queue.items.len);
 }
 
 test "formatFaultJson escapes quotes, backslashes, control chars and truncates safely" {
@@ -2706,4 +2752,40 @@ test "serviceInbounds and drainUartRx drain all frames without stalling when chi
     try std.testing.expect(node.drainUartRx(&uart_peer, uart_peer.fd.?, 1200));
     try std.testing.expect(uart_peer.fd != null);
     try std.testing.expectEqual(@as(usize, 0), uart_peer.buf.rxLen());
+}
+
+test "PeerLink closeOnError escalates UART backoff and enforces TCP retry cooldown" {
+    const gpa = std.testing.allocator;
+
+    var uart_peer = PeerLink{
+        .id = "2",
+        .kind = .{ .uart = .{ .path = "/dev/null", .baud = 921600 } },
+    };
+    defer uart_peer.deinit(gpa);
+
+    uart_peer.closeOnError(gpa, 1_000);
+    try std.testing.expectEqual(@as(u8, 1), uart_peer.uart_fail_streak);
+    try std.testing.expectEqual(@as(u64, 1_050), uart_peer.next_retry_ms);
+
+    uart_peer.closeOnError(gpa, 1_050);
+    try std.testing.expectEqual(@as(u8, 2), uart_peer.uart_fail_streak);
+    try std.testing.expectEqual(@as(u64, 1_300), uart_peer.next_retry_ms);
+
+    uart_peer.closeOnError(gpa, 1_300);
+    try std.testing.expectEqual(@as(u8, 2), uart_peer.uart_fail_streak);
+    try std.testing.expectEqual(@as(u64, 2_300), uart_peer.next_retry_ms);
+
+    // Clean close resets the streak.
+    uart_peer.close(gpa);
+    try std.testing.expectEqual(@as(u8, 0), uart_peer.uart_fail_streak);
+
+    var tcp_peer = PeerLink{
+        .id = "3",
+        .kind = .{ .tcp = .{ .ip = .{ 127, 0, 0, 1 }, .port = 32403 } },
+        .next_retry_ms = 500,
+    };
+    defer tcp_peer.deinit(gpa);
+
+    tcp_peer.closeOnError(gpa, 1_000);
+    try std.testing.expectEqual(@as(u64, 1_050), tcp_peer.next_retry_ms);
 }

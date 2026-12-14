@@ -271,8 +271,9 @@ pub const HudServer = struct {
             }
         }
 
-        // 2. Accept pending connections; if all slots are full, evict the oldest SSE client
-        // so a fresh OBS/browser reload always succeeds.
+        // 2. Accept pending connections; if all slots are full, evict an idle/incomplete
+        // `.reading_req` socket before touching a live OBS `.sse` stream, and only fall
+        // back to evicting the oldest `.sse` slot when no `.reading_req` slots exist.
         while (sys.tcpAccept(lfd)) |cfd| {
             var target: ?*Client = null;
             for (&self.clients) |*cl| {
@@ -282,14 +283,30 @@ pub const HudServer = struct {
                 }
             }
             if (target == null) {
+                var oldest_empty_req: ?*Client = null;
+                var oldest_req: ?*Client = null;
                 var oldest_sse: ?*Client = null;
                 for (&self.clients) |*cl| {
-                    if (cl.mode != .sse) continue;
-                    if (oldest_sse == null or cl.created_ms < oldest_sse.?.created_ms) {
-                        oldest_sse = cl;
+                    switch (cl.mode) {
+                        .reading_req => {
+                            if (cl.req_len == 0) {
+                                if (oldest_empty_req == null or cl.created_ms < oldest_empty_req.?.created_ms) {
+                                    oldest_empty_req = cl;
+                                }
+                            }
+                            if (oldest_req == null or cl.created_ms < oldest_req.?.created_ms) {
+                                oldest_req = cl;
+                            }
+                        },
+                        .sse => {
+                            if (oldest_sse == null or cl.created_ms < oldest_sse.?.created_ms) {
+                                oldest_sse = cl;
+                            }
+                        },
+                        .free, .sending_html, .sending_small => {},
                     }
                 }
-                if (oldest_sse) |victim| {
+                if (oldest_empty_req orelse oldest_req orelse oldest_sse) |victim| {
                     victim.close();
                     target = victim;
                 }
@@ -763,4 +780,78 @@ test "hud server evicts oldest sse client when MAX_CLIENTS is full" {
         if (std.mem.indexOf(u8, resp_buf[0..resp_len], "{\"fresh\":true}") != null) break;
     }
     try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..resp_len], "{\"fresh\":true}") != null);
+}
+
+test "hud server evicts idle reading_req before live sse client when MAX_CLIENTS is full" {
+    var srv = HudServer.init(0);
+    const lfd = try sys.tcpListen(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    srv.listen_fd = lfd;
+    defer srv.deinit();
+
+    var sa: std.posix.sockaddr.in = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(lfd, @ptrCast(&sa), &len));
+    const port = std.mem.bigToNative(u16, sa.port);
+
+    // Slot 0: established live SSE client with the oldest created_ms.
+    const c_sse = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+    defer sys.closeFd(c_sse.fd);
+    for (0..50) |_| {
+        srv.tick();
+        if (srv.clients[0].mode == .reading_req) break;
+        sys.sleepMs(1);
+    }
+    const sse_req = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    var sent: usize = 0;
+    while (sent < sse_req.len) {
+        switch (sys.fdWrite(c_sse.fd, sse_req[sent..])) {
+            .bytes => |n| sent += n,
+            .would_block => sys.sleepMs(1),
+            .err => return error.WriteFailed,
+        }
+    }
+    for (0..50) |_| {
+        srv.tick();
+        if (srv.clients[0].mode == .sse) break;
+        sys.sleepMs(1);
+    }
+    try std.testing.expectEqual(ClientMode.sse, srv.clients[0].mode);
+
+    // Slots 1..MAX_CLIENTS-1: idle reading_req sockets (accepted within timeout window).
+    var idle_fds: [MAX_CLIENTS - 1]sys.fd_t = @splat(-1);
+    defer for (idle_fds) |fd| {
+        if (fd >= 0) sys.closeFd(fd);
+    };
+    for (1..MAX_CLIENTS) |i| {
+        const c = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+        idle_fds[i - 1] = c.fd;
+        for (0..50) |_| {
+            srv.tick();
+            if (srv.clients[i].mode == .reading_req) break;
+            sys.sleepMs(1);
+        }
+        try std.testing.expectEqual(ClientMode.reading_req, srv.clients[i].mode);
+    }
+
+    // Make slot 0 (.sse) older than slot 5 (.reading_req), both within CLIENT_IDLE_TIMEOUT_MS.
+    const base_ms = sys.nowMs();
+    srv.clients[0].created_ms = base_ms -| 2000;
+    for (1..MAX_CLIENTS) |i| {
+        srv.clients[i].created_ms = base_ms -| @as(u64, @intCast(MAX_CLIENTS - i));
+        srv.clients[i].last_io_ms = base_ms;
+    }
+    const old_slot5_created = base_ms -| 1000;
+    srv.clients[5].created_ms = old_slot5_created;
+
+    // New connection must evict slot 5 (.reading_req), NOT slot 0 (.sse).
+    const fresh = sys.tcpConnectNonBlock(.{ .ip = .{ 127, 0, 0, 1 }, .port = port }) orelse return error.ConnectFailed;
+    defer sys.closeFd(fresh.fd);
+    for (0..50) |_| {
+        srv.tick();
+        if (srv.clients[5].created_ms != old_slot5_created) break;
+        sys.sleepMs(1);
+    }
+    try std.testing.expectEqual(ClientMode.sse, srv.clients[0].mode);
+    try std.testing.expectEqual(ClientMode.reading_req, srv.clients[5].mode);
+    try std.testing.expect(srv.clients[5].created_ms > old_slot5_created);
 }

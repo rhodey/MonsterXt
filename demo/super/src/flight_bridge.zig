@@ -281,6 +281,9 @@ pub fn main(init: std.process.Init) !void {
         xp.close();
     }
     xp.subscribeDatarefs(cfg.hz);
+    if (cfg.resume_live) {
+        xp.subscribeCameraDatarefs(0);
+    }
     xp.setJoystickOverride(true);
 
     var actuator_voter: voter_mod.ActuatorVoter = .{};
@@ -781,6 +784,21 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        if (camera_rref_subscribed and !camera_dist_done) {
+            if (camera_adjust_start_ms) |start_ms| {
+                if ((t -| start_ms) >= 15_000) {
+                    camera_dist_done = true;
+                    xp.subscribeCameraDatarefs(0);
+                    if (state.cameraDistanceM()) |dist_m| {
+                        std.debug.print(
+                            "[BRIDGE] Circle camera distance timed out at {d:.1}m (target {d:.1}m, steps={d})\n",
+                            .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
+                        );
+                    }
+                }
+            }
+        }
+
         if (state.paused) {
             last_step_ms = null;
             if (!state.has_crashed) {
@@ -803,16 +821,7 @@ pub fn main(init: std.process.Init) !void {
                 camera_adjust_start_ms = t;
                 xp.subscribeCameraDatarefs(15);
             } else if (camera_adjust_start_ms) |start_ms| {
-                if ((t -| start_ms) >= 15_000) {
-                    camera_dist_done = true;
-                    xp.subscribeCameraDatarefs(0);
-                    if (state.cameraDistanceM()) |dist_m| {
-                        std.debug.print(
-                            "[BRIDGE] Circle camera distance timed out at {d:.1}m (target {d:.1}m, steps={d})\n",
-                            .{ dist_m, xplane.TARGET_CIRCLE_DIST_M, camera_steps_sent },
-                        );
-                    }
-                } else if ((t -| start_ms) >= 500 and state.camera_updates != last_camera_updates) {
+                if ((t -| start_ms) >= 500 and state.camera_updates != last_camera_updates) {
                     last_camera_updates = state.camera_updates;
                     if (state.view_type != null and !state.isCircleView()) {
                         camera_settled_since_ms = null;
@@ -933,7 +942,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test "buildImuSample clamps extreme X-Plane telemetry and injects relative +90 deg roll spike" {
-    var st: xplane.FlightState = .{
+    const st: xplane.FlightState = .{
         .roll_deg = 70.0,
         .pitch_deg = 210.0,
         .heading_deg = 375.0,
@@ -960,8 +969,9 @@ test "buildImuSample clamps extreme X-Plane telemetry and injects relative +90 d
     try std.testing.expectApproxEqAbs(@as(f32, -180.0), clean.lon_deg, 1e-3);
 
     // At 70 deg bank, corrupt_spike must be +90 deg relative (160 deg), not hardcoded 90 deg.
-    st.roll_rate_dps = 10.0;
-    const spiked = buildImuSample(st, true, false);
+    var st_spike = st;
+    st_spike.roll_rate_dps = 10.0;
+    const spiked = buildImuSample(st_spike, true, false);
     try std.testing.expectApproxEqAbs(@as(f32, 160.0), spiked.roll_deg, 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 130.0), spiked.roll_rate_dps, 1e-3);
 
