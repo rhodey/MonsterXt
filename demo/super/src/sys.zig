@@ -412,11 +412,11 @@ pub fn isFileFlocked(path: [:0]const u8) bool {
     };
     defer closeFd(fd);
 
-    const LOCK_EX: c_int = 2;
+    const LOCK_SH: c_int = 1;
     const LOCK_NB: c_int = 4;
     const LOCK_UN: c_int = 8;
     while (true) {
-        const rc = flock(fd, LOCK_EX | LOCK_NB);
+        const rc = flock(fd, LOCK_SH | LOCK_NB);
         if (rc == 0) {
             _ = flock(fd, LOCK_UN);
             return false;

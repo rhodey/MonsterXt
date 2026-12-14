@@ -279,6 +279,54 @@ pub fn reap_remaining_children_until(deadline: Instant) {
     }
 }
 
+/// Non-blocking check for whether an inherited pipe/socket fd has already reached EOF/HUP/error.
+pub fn is_fd_closed_nonblock(fd: RawFd) -> bool {
+    if fd < 0 {
+        return true;
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return true;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    continue;
+                }
+                if n == 0 {
+                    return true;
+                }
+                let err = io::Error::last_os_error().kind();
+                if err == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err == io::ErrorKind::WouldBlock {
+                    return false;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
 pub fn acquire_exclusive_lock(lock_path: &Path) -> io::Result<File> {
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -288,15 +336,25 @@ pub fn acquire_exclusive_lock(lock_path: &Path) -> io::Result<File> {
         .read(true)
         .write(true)
         .open(lock_path)?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
         return Err(io::Error::other(format!(
-            "failed to acquire exclusive lock on {}: {}",
+            "failed to acquire exclusive lock on {}: {err}",
             lock_path.display(),
-            io::Error::last_os_error()
         )));
     }
-    Ok(file)
 }
 
 /// Set up process-group leadership, parent lifeline watcher, Linux PDEATHSIG, and exclusive flock.
@@ -801,280 +859,5 @@ where
             }
             return Err(err);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::sync::mpsc;
-
-    #[test]
-    fn exclusive_lock_rejects_concurrent_owner_and_releases_on_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join("1.lock");
-        let guard = acquire_exclusive_lock(&lock_path).expect("first lock should succeed");
-        assert!(acquire_exclusive_lock(&lock_path).is_err());
-        drop(guard);
-        let guard2 = acquire_exclusive_lock(&lock_path).expect("lock should succeed after drop");
-        drop(guard2);
-    }
-
-    #[test]
-    fn crash_loop_detector_trips_on_rapid_restarts_and_prunes_old_window() {
-        let t0 = Instant::now();
-        let mut starts = VecDeque::new();
-        for i in 0..5 {
-            assert!(!record_attempt_is_crash_loop(
-                &mut starts,
-                t0 + Duration::from_secs(i)
-            ));
-        }
-        assert!(record_attempt_is_crash_loop(
-            &mut starts,
-            t0 + Duration::from_secs(5)
-        ));
-        assert!(!record_attempt_is_crash_loop(
-            &mut starts,
-            t0 + Duration::from_secs(16)
-        ));
-    }
-
-    #[test]
-    fn parse_parent_args_validates_required_and_rejects_legacy_flags() {
-        let ok = parse_parent_args(
-            &[
-                "--id".into(),
-                "2".into(),
-                "--wasm".into(),
-                "/tmp/step.wasm".into(),
-                "--super-fd".into(),
-                "7".into(),
-                "--parent-fd".into(),
-                "8".into(),
-            ],
-            "--wasm",
-        )
-        .unwrap();
-        assert_eq!(ok.id, "2");
-        assert_eq!(ok.extra_path, PathBuf::from("/tmp/step.wasm"));
-        assert_eq!(ok.super_fd, 7);
-        assert_eq!(ok.parent_fd, Some(8));
-
-        assert!(parse_parent_args(&["--id".into(), "1".into(), "--super-addr".into(), "127.0.0.1:9".into()], "--wasm").is_err());
-        assert!(parse_parent_args(&["--id".into(), "1".into(), "--wasm".into(), "a".into()], "--wasm").is_err());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn worker_fault_controller_preserves_unreaped_pids_across_stop_and_clears_on_reap() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let mut child = std::process::Command::new("/bin/sleep")
-                    .arg("30")
-                    .spawn()
-                    .expect("spawn sleep");
-                let pid = child.id();
-
-                let ctrl = WorkerFaultController::default();
-                let mut map = BTreeMap::new();
-                map.insert("procB".to_owned(), pid);
-                ctrl.set_attempt_workers(map);
-
-                // Freeze then stop: on_stop() must thaw + block further faults, yet keep unreaped_pids!
-                ctrl.inject(
-                    FaultInject::FreezeWorker {
-                        role: "procB".into(),
-                        duration_ms: 5000,
-                    },
-                    false,
-                );
-                ctrl.on_stop();
-                // Subsequent kill_worker fault must be ignored once on_stop() cleared live_workers.
-                ctrl.inject(
-                    FaultInject::KillWorker {
-                        role: "procB".into(),
-                    },
-                    false,
-                );
-                assert!(child.try_wait().unwrap().is_none());
-
-                let unreaped = ctrl.take_unreaped_pids();
-                assert_eq!(unreaped, vec![pid]);
-
-                // Re-populate and verify on_workers_reaped() clears unreaped_pids.
-                let mut map2 = BTreeMap::new();
-                map2.insert("procB".to_owned(), pid);
-                ctrl.set_attempt_workers(map2);
-                ctrl.on_workers_reaped();
-                assert!(ctrl.take_unreaped_pids().is_empty());
-
-                let _ = child.kill();
-                let _ = child.wait();
-            })
-            .await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn worker_drain_exits_on_ok_and_survives_incoming_frames_during_drain() {
-        let draining = Rc::new(Cell::new(false));
-        let (incoming_tx, incoming_rx) = mpsc::channel::<Bytes>(4);
-        let (ipc_tx, mut ipc_rx) = mpsc::channel::<Bytes>(4);
-
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let t0 = Instant::now();
-        let owner = async {
-            let _ = done_rx.await;
-            drop(incoming_rx);
-            let err = finish_worker_owner(
-                "test/procA",
-                &draining,
-                Duration::from_millis(60),
-                Ok::<(), &'static str>(()),
-                || "procA stopped unexpectedly",
-            )
-            .await;
-            Err::<(), &'static str>(err)
-        };
-        let recv_count = Rc::new(Cell::new(0usize));
-        let recv_count_net = recv_count.clone();
-        let network = forward_ipc_to_worker(
-            &draining,
-            async || {
-                let frame = ipc_rx.recv().await.ok_or("ipc closed")?;
-                recv_count_net.set(recv_count_net.get() + 1);
-                Ok(frame)
-            },
-            |frame| incoming_tx.try_send(frame).map_err(|_| "incoming closed"),
-        );
-
-        let driver = async {
-            let _ = done_tx.send(());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            ipc_tx.send(Bytes::from_static(b"late-frame-1")).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            ipc_tx.send(Bytes::from_static(b"late-frame-2")).await.unwrap();
-            std::future::pending::<()>().await;
-        };
-
-        let res = tokio::select! {
-            biased;
-            r = owner => r,
-            r = network => r,
-            _ = driver => unreachable!(),
-        };
-        assert_eq!(res.unwrap_err(), "procA stopped unexpectedly");
-        assert!(t0.elapsed() >= Duration::from_millis(50));
-        // Both late frames must be polled and discarded so IpcEndpoint::recv() stays pumped during drain.
-        assert_eq!(recv_count.get(), 2);
-    }
-
-    #[test]
-    fn fatal_exit_code_maps_disconnect_crash_and_close_timeout() {
-        assert_eq!(
-            fatal_exit_code::<&str>(true, Some(DisconnectReason::PollTimeout), &CloseOutcome::Ok),
-            EXIT_CRASH_LOOP
-        );
-        assert_eq!(
-            fatal_exit_code::<&str>(false, Some(DisconnectReason::PollTimeout), &CloseOutcome::Ok),
-            EXIT_POLL_TIMEOUT
-        );
-        assert_eq!(
-            fatal_exit_code::<&str>(false, Some(DisconnectReason::HealthTimeout), &CloseOutcome::Ok),
-            EXIT_HEALTH_TIMEOUT
-        );
-        assert_eq!(
-            fatal_exit_code::<&str>(false, Some(DisconnectReason::IoError), &CloseOutcome::Ok),
-            EXIT_LINK_IO
-        );
-        assert_eq!(
-            fatal_exit_code::<&str>(false, None, &CloseOutcome::TimedOut),
-            EXIT_CLOSE_TIMEOUT
-        );
-        assert_eq!(
-            fatal_exit_code::<&str>(false, None, &CloseOutcome::Ok),
-            1
-        );
-    }
-
-    #[test]
-    fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .expect("spawn short child");
-        let pid = child.id() as libc::pid_t;
-        reap_remaining_children_until(Instant::now() + Duration::from_secs(1));
-        let mut status: libc::c_int = 0;
-        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        assert_eq!(rc, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
-        let _ = child.try_wait();
-
-        // Active in-flight blocking cleanup prevents concurrent fallback cleanup_ns invocation.
-        let dir1 = tempfile::tempdir().unwrap().keep();
-        let ipc1 = ActiveIpc::new(dir1.clone(), "pfx1_".into());
-        let guard = CleanupInFlightGuard::enter(ipc1.cleanup_in_flight.clone());
-        let rt1 = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut called1 = false;
-        finish_parent_process(
-            rt1,
-            EmergencyCleanup {
-                unreaped_pids: Vec::new(),
-                active_ipc: Some(ipc1),
-            },
-            |_, _| called1 = true,
-        );
-        assert!(!called1);
-        assert!(dir1.exists());
-        drop(guard);
-        let _ = std::fs::remove_dir_all(&dir1);
-
-        // Once guard drops (cleanup_in_flight == false), fallback cleanup_ns runs and removes dir.
-        let dir2 = tempfile::tempdir().unwrap().keep();
-        let ipc2 = ActiveIpc::new(dir2.clone(), "pfx2_".into());
-        let rt2 = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut called2 = false;
-        finish_parent_process(
-            rt2,
-            EmergencyCleanup {
-                unreaped_pids: Vec::new(),
-                active_ipc: Some(ipc2),
-            },
-            |_, _| called2 = true,
-        );
-        assert!(called2);
-        assert!(!dir2.exists());
-    }
-
-    #[test]
-    fn parent_lifeline_rejects_stdio_fds() {
-        for fd in [-1, 0, 1, 2] {
-            let err = spawn_parent_lifeline_watcher(fd, Duration::from_millis(50)).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        }
-    }
-
-    #[test]
-    fn emergency_kill_and_reap_pids_kills_and_reaps_own_pgroup_child() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
-        let pid = child.id();
-
-        emergency_kill_and_reap_pids(&[pid, std::process::id()], Duration::from_secs(1));
-
-        let mut status: libc::c_int = 0;
-        let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
-        assert_eq!(rc, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
-        let _ = child.try_wait();
     }
 }

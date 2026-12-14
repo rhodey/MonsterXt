@@ -403,6 +403,9 @@ const SuperNode = struct {
         self.gate_open = false;
         self.child_eof_reason = "";
         self.resetChildTicks();
+        if (!was_killing) {
+            if (self.child_fd) |fd| _ = self.drainChildOutOnly(fd);
+        }
         self.dropChildSocket();
         self.clearPeripheralQueues();
         // Once `pid` is reaped, never re-send kill(-draining_pgid, .KILL) (avoids PID reuse hazard):
@@ -1690,81 +1693,101 @@ const SuperNode = struct {
                         continue;
                     }
                     if ((revents & posix.POLL.IN) != 0) {
-                        if (p.buf.readFromUartFd(self.alloc, fd) == .err) {
-                            p.close(self.alloc);
+                        if (!self.drainUartRx(p, fd, after)) {
                             continue;
                         }
-                        var uart_pop_err = false;
-                        while (true) {
-                            const got = p.buf.popUartFrame(self.alloc, &self.frame_scratch) catch {
-                                uart_pop_err = true;
-                                break;
-                            };
-                            if (!got) break;
-                            if (!self.isLinkBlocked(p.id, after)) {
-                                self.deliverToChild(self.frame_scratch.items);
-                                if (self.child_fd == null) break;
-                            }
-                        }
-                        if (uart_pop_err) {
-                            p.close(self.alloc);
-                            continue;
-                        }
-                        p.buf.maybeShrink(self.alloc);
                     }
                 }
             }
 
             // 8. Service inbound TCP peer links and proactively evict idle connections.
-            var idx: usize = 0;
-            while (idx < self.inbounds.items.len) {
-                var inb = &self.inbounds.items[idx];
-                if ((after -| inb.last_rx_ms) >= INBOUND_IDLE_EVICT_MS) {
-                    sys.closeFd(inb.fd);
-                    inb.buf.deinit(self.alloc);
-                    _ = self.inbounds.swapRemove(idx);
-                    continue;
+            self.serviceInbounds(pollfds[0..nfds], after);
+            if (self.frame_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
+                self.frame_scratch.shrinkAndFree(self.alloc, 0);
+            }
+        }
+    }
+
+    fn drainUartRx(self: *SuperNode, p: *PeerLink, fd: sys.fd_t, now: u64) bool {
+        if (p.buf.readFromUartFd(self.alloc, fd) == .err) {
+            p.close(self.alloc);
+            return false;
+        }
+        var uart_pop_err = false;
+        while (true) {
+            const got = p.buf.popUartFrame(self.alloc, &self.frame_scratch) catch {
+                uart_pop_err = true;
+                break;
+            };
+            if (!got) break;
+            if (!self.isLinkBlocked(p.id, now)) {
+                const had_child = (self.child_fd != null);
+                if (had_child) {
+                    self.deliverToChild(self.frame_scratch.items);
+                    if (self.child_fd == null) break;
                 }
-                const revents: i16 = if (inb.pfd_idx) |pi| pollfds[pi].revents else 0;
-                if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0 and
-                    (revents & posix.POLL.IN) == 0)
-                {
-                    sys.closeFd(inb.fd);
-                    inb.buf.deinit(self.alloc);
-                    _ = self.inbounds.swapRemove(idx);
-                    continue;
-                }
-                if ((revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP)) == 0) {
-                    idx += 1;
-                    continue;
-                }
-                const prev_rx = inb.buf.rxLen();
-                const inb_read_st = inb.buf.readFromFd(self.alloc, inb.fd);
-                if (inb_read_st == .err) {
-                    sys.closeFd(inb.fd);
-                    inb.buf.deinit(self.alloc);
-                    _ = self.inbounds.swapRemove(idx);
-                    continue;
-                }
-                if (inb.buf.rxLen() > prev_rx) {
-                    inb.last_rx_ms = after;
-                }
-                var dead = (inb_read_st == .eof);
-                var child_dropped = false;
-                while (true) {
-                    const got = inb.buf.popLenFrame(self.alloc, &self.frame_scratch) catch {
-                        dead = true;
-                        break;
-                    };
-                    if (!got) break;
-                    // Strip [from_len: u8][from_id] prefix added by sender super-node.
-                    const raw = self.frame_scratch.items;
-                    if (raw.len >= 1) {
-                        const from_len: usize = raw[0];
-                        if (raw.len >= 1 + from_len) {
-                            const from_id = raw[1 .. 1 + from_len];
-                            const cluster_frame = raw[1 + from_len ..];
-                            if (!self.isLinkBlocked(from_id, after)) {
+            }
+        }
+        if (uart_pop_err) {
+            p.close(self.alloc);
+            return false;
+        }
+        p.buf.maybeShrink(self.alloc);
+        return true;
+    }
+
+    fn serviceInbounds(self: *SuperNode, pollfds: []const posix.pollfd, now: u64) void {
+        var idx: usize = 0;
+        while (idx < self.inbounds.items.len) {
+            var inb = &self.inbounds.items[idx];
+            if ((now -| inb.last_rx_ms) >= INBOUND_IDLE_EVICT_MS) {
+                sys.closeFd(inb.fd);
+                inb.buf.deinit(self.alloc);
+                _ = self.inbounds.swapRemove(idx);
+                continue;
+            }
+            const revents: i16 = if (inb.pfd_idx) |pi| pollfds[pi].revents else 0;
+            if ((revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0 and
+                (revents & posix.POLL.IN) == 0)
+            {
+                sys.closeFd(inb.fd);
+                inb.buf.deinit(self.alloc);
+                _ = self.inbounds.swapRemove(idx);
+                continue;
+            }
+            if ((revents & (posix.POLL.IN | posix.POLL.ERR | posix.POLL.HUP)) == 0) {
+                idx += 1;
+                continue;
+            }
+            const prev_rx = inb.buf.rxLen();
+            const inb_read_st = inb.buf.readFromFd(self.alloc, inb.fd);
+            if (inb_read_st == .err) {
+                sys.closeFd(inb.fd);
+                inb.buf.deinit(self.alloc);
+                _ = self.inbounds.swapRemove(idx);
+                continue;
+            }
+            if (inb.buf.rxLen() > prev_rx) {
+                inb.last_rx_ms = now;
+            }
+            var dead = (inb_read_st == .eof);
+            var child_dropped = false;
+            while (true) {
+                const got = inb.buf.popLenFrame(self.alloc, &self.frame_scratch) catch {
+                    dead = true;
+                    break;
+                };
+                if (!got) break;
+                // Strip [from_len: u8][from_id] prefix added by sender super-node.
+                const raw = self.frame_scratch.items;
+                if (raw.len >= 1) {
+                    const from_len: usize = raw[0];
+                    if (raw.len >= 1 + from_len) {
+                        const from_id = raw[1 .. 1 + from_len];
+                        const cluster_frame = raw[1 + from_len ..];
+                        if (!self.isLinkBlocked(from_id, now)) {
+                            const had_child = (self.child_fd != null);
+                            if (had_child) {
                                 self.deliverToChild(cluster_frame);
                                 if (self.child_fd == null) {
                                     // deliverToChild may have aborted/killed the child and reset `self.inbounds`.
@@ -1775,19 +1798,16 @@ const SuperNode = struct {
                         }
                     }
                 }
-                if (child_dropped) break;
-                inb.buf.maybeShrink(self.alloc);
-                if (dead) {
-                    sys.closeFd(inb.fd);
-                    inb.buf.deinit(self.alloc);
-                    _ = self.inbounds.swapRemove(idx);
-                    continue;
-                }
-                idx += 1;
             }
-            if (self.frame_scratch.capacity > wire.StreamBuf.SHRINK_THRESHOLD_BYTES) {
-                self.frame_scratch.shrinkAndFree(self.alloc, 0);
+            if (child_dropped) break;
+            inb.buf.maybeShrink(self.alloc);
+            if (dead) {
+                sys.closeFd(inb.fd);
+                inb.buf.deinit(self.alloc);
+                _ = self.inbounds.swapRemove(idx);
+                continue;
             }
+            idx += 1;
         }
     }
 };
@@ -2553,4 +2573,137 @@ test "kill_node clears stale pending_disk_fault" {
 
     node.handleBridgePacket("{\"type\":\"kill_node\",\"restart_ms\":1000}", 200);
     try std.testing.expectEqual(DiskFault.none, node.pending_disk_fault);
+}
+
+test "beginFinishDeadChild drains trailing TAG_OUT_SEND before closing child socket" {
+    const gpa = std.testing.allocator;
+    const out_rx = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sys.closeFd(out_rx);
+    var out_sa: posix.sockaddr.in = undefined;
+    var out_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(out_rx, @ptrCast(&out_sa), &out_len));
+    const out_port = std.mem.bigToNative(u16, out_sa.port);
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1", .out_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = out_port } },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(14),
+    };
+    defer node.deinit();
+
+    var sp = try sys.SocketPair.open();
+    defer if (sp.child >= 0) sys.closeFd(sp.child);
+
+    var child_tx: wire.StreamBuf = .{};
+    defer child_tx.deinit(gpa);
+    const fatal_fault = "{\"type\":\"fault\",\"from\":\"1\",\"kind\":\"supervisor_fatal\",\"detail\":\"fast_exit\"}";
+    try child_tx.pushSuperFrame(gpa, wire.TAG_OUT_SEND, fatal_fault);
+    try std.testing.expect(child_tx.flushToFd(sp.child));
+    sys.closeFd(sp.child);
+    sp.child = -1;
+
+    const child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 1" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const pid = child.id orelse return error.SpawnNoPid;
+    var tries: usize = 0;
+    while (!sys.childExitedPeek(pid) and tries < 200) : (tries += 1) {
+        sys.sleepMs(5);
+    }
+    try std.testing.expect(sys.childExitedPeek(pid));
+
+    node.child_pid = pid;
+    node.child_fd = sp.parent;
+    sp.parent = -1;
+    node.child_state = .running;
+
+    const st = node.beginFinishDeadChild(pid, false, 15_000);
+    try std.testing.expect(st != null);
+    try std.testing.expectEqual(@as(?sys.fd_t, null), node.child_fd);
+
+    var pfd: [1]posix.pollfd = .{.{ .fd = out_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd, 200);
+    var pkt_buf: [512]u8 = undefined;
+    const pkt = sys.udpRecv(out_rx, &pkt_buf) orelse return error.MissingFatalFault;
+    try std.testing.expectEqualStrings(fatal_fault, pkt);
+}
+
+test "serviceInbounds and drainUartRx drain all frames without stalling when child_fd is null" {
+    const gpa = std.testing.allocator;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .xt, .id = "1" },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(15),
+    };
+    defer node.deinit();
+    try std.testing.expectEqual(@as(?sys.fd_t, null), node.child_fd);
+
+    // 1. Two inbound TCP sockets: first sends 3 frames and closes (EOF), second sends 2 frames and closes.
+    var inb1_sp = try sys.SocketPair.open();
+    defer if (inb1_sp.child >= 0) sys.closeFd(inb1_sp.child);
+    var inb2_sp = try sys.SocketPair.open();
+    defer if (inb2_sp.child >= 0) sys.closeFd(inb2_sp.child);
+
+    var tx: wire.StreamBuf = .{};
+    defer tx.deinit(gpa);
+    try tx.pushLenFrame(gpa, "\x012frame-a");
+    try tx.pushLenFrame(gpa, "\x012frame-b");
+    try tx.pushLenFrame(gpa, "\x012frame-c");
+    try std.testing.expect(tx.flushToFd(inb1_sp.child));
+    sys.closeFd(inb1_sp.child);
+    inb1_sp.child = -1;
+
+    tx.clear();
+    try tx.pushLenFrame(gpa, "\x013frame-d");
+    try tx.pushLenFrame(gpa, "\x013frame-e");
+    try std.testing.expect(tx.flushToFd(inb2_sp.child));
+    sys.closeFd(inb2_sp.child);
+    inb2_sp.child = -1;
+
+    try node.inbounds.append(gpa, .{ .fd = inb1_sp.parent, .last_rx_ms = 1000, .pfd_idx = 0 });
+    inb1_sp.parent = -1;
+    try node.inbounds.append(gpa, .{ .fd = inb2_sp.parent, .last_rx_ms = 1000, .pfd_idx = 1 });
+    inb2_sp.parent = -1;
+
+    const pfds: [2]posix.pollfd = .{
+        .{ .fd = node.inbounds.items[0].fd, .events = posix.POLL.IN, .revents = posix.POLL.IN | posix.POLL.HUP },
+        .{ .fd = node.inbounds.items[1].fd, .events = posix.POLL.IN, .revents = posix.POLL.IN | posix.POLL.HUP },
+    };
+    node.serviceInbounds(&pfds, 1100);
+    // Both EOF'd inbound sockets must be fully drained and closed in a single pass.
+    try std.testing.expectEqual(@as(usize, 0), node.inbounds.items.len);
+
+    // 2. UART peer sends 3 COBS frames while child_fd is null -> drains all 3 without closing fd.
+    var uart_sp = try sys.SocketPair.open();
+    defer sys.closeFd(uart_sp.child);
+    var uart_tx: wire.StreamBuf = .{};
+    defer uart_tx.deinit(gpa);
+    try uart_tx.pushUartFrame(gpa, "uart-1");
+    try uart_tx.pushUartFrame(gpa, "uart-2");
+    try uart_tx.pushUartFrame(gpa, "uart-3");
+    try std.testing.expect(uart_tx.flushToFd(uart_sp.child));
+
+    var uart_peer = PeerLink{
+        .id = "2",
+        .kind = .{ .uart = .{ .path = "/dev/null", .baud = 921600 } },
+        .fd = uart_sp.parent,
+    };
+    uart_sp.parent = -1;
+    defer uart_peer.deinit(gpa);
+
+    try std.testing.expect(node.drainUartRx(&uart_peer, uart_peer.fd.?, 1200));
+    try std.testing.expect(uart_peer.fd != null);
+    try std.testing.expectEqual(@as(usize, 0), uart_peer.buf.rxLen());
 }

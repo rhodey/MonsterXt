@@ -1,7 +1,6 @@
 use bytes::Bytes;
 use futures_util::FutureExt;
 use monsterft::{
-    Value,
     apply::{Apply, apply_sync},
     engine::Retention,
     error::{Code, Error, Result},
@@ -13,12 +12,11 @@ use monsterft::{
     },
     proc::{Options as ProcOptions, Proc},
     protocol::{Outcome, State},
-    rusqlite::{Connection, params},
     storage::ProcRole,
     supervisor::{ChildSpec, Children, Setup, Supervisor, SupervisorOptions},
 };
 use monsterxt_demo_cluster::{
-    autopilot::command_crc32,
+    ft_sql::{DbResult, apply_sql, data_dir_lock_path},
     node_runtime::{
         self, ActiveIpc, ActiveIpcSlot, CleanupInFlightGuard, CloseOutcome, EmergencyCleanup,
         NODES, ParentArgs, WorkerFaultController, create_attempt_ipc_dir, disconnect_error_message,
@@ -26,10 +24,9 @@ use monsterxt_demo_cluster::{
         finish_worker_owner, forward_ipc_to_worker, parse_parent_args, prepare_parent_process,
         record_attempt_is_crash_loop, run_health_loop,
     },
-    protocol::{FaultInject, FtToSim, PollFtReply, SimToFt},
+    protocol::{FaultInject, FtToSim, PollFtReply},
     superlink::{SuperLink, SuperLinkTasks},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
@@ -51,12 +48,6 @@ use tokio::{
 
 fn io_error(err: io::Error) -> Error {
     Error::new(Code::SupervisorError, err.to_string())
-}
-
-fn data_dir_lock_path(data_dir: &Path) -> PathBuf {
-    let mut os = data_dir.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
 }
 
 async fn wait_ipc_ready(ipc: &mut IpcEndpoint, parent: &ParentLifetime) -> Result<()> {
@@ -164,185 +155,11 @@ fn parent_lifetime(args: &ChildArgs) -> Result<ParentLifetime> {
     Ok(unsafe { ParentLifetime::from_inherited(args.parent_fd) }?)
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum DbResult {
-    Maneuver {
-        mission_seq: u64,
-        mode: u32,
-        target_alt_ft: f32,
-        target_ias_kt: f32,
-        param_deg: f32,
-        crc32: u32,
-    },
-    Stats {
-        missions: i64,
-        black_box_rows: i64,
-        faults: i64,
-    },
-}
-
-fn apply_sql(db: &Connection, command: Option<&[u8]>) -> Result<Value> {
-    if command.is_none() {
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mission_state (
-                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                 mission_seq INTEGER NOT NULL,
-                 mode INTEGER NOT NULL,
-                 target_alt_ft REAL NOT NULL,
-                 target_ias_kt REAL NOT NULL,
-                 param_deg REAL NOT NULL
-             );
-             INSERT OR IGNORE INTO mission_state VALUES (1, 0, 0, 9000.0, 350.0, 15.0);
-             CREATE TABLE IF NOT EXISTS black_box_log (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 xt_run TEXT NOT NULL,
-                 xt_seq INTEGER NOT NULL,
-                 mode TEXT NOT NULL,
-                 alt_ft REAL NOT NULL,
-                 ias_kt REAL NOT NULL,
-                 roll_deg REAL NOT NULL,
-                 pitch_deg REAL NOT NULL,
-                 imu_count INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS fault_log (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 cluster TEXT NOT NULL,
-                 node TEXT NOT NULL,
-                 kind TEXT NOT NULL,
-                 detail TEXT NOT NULL
-             );",
-        )?;
-        return Ok(Value::Nil);
-    }
-
-    let raw = command.unwrap();
-    let msg: SimToFt = serde_json::from_slice(raw)
-        .map_err(|e| Error::new(Code::ApplyError, format!("bad ft command JSON: {e}")))?;
-
-    let reply = match msg {
-        SimToFt::IssueManeuver {
-            mode,
-            target_alt_ft,
-            target_ias_kt,
-            param_deg,
-            min_mission_seq,
-        } => {
-            let min_seq = min_mission_seq.min(i64::MAX as u64) as i64;
-            db.execute(
-                "UPDATE mission_state
-                 SET mission_seq = MAX(mission_seq + 1, ?5),
-                     mode = ?1,
-                     target_alt_ft = ?2,
-                     target_ias_kt = ?3,
-                     param_deg = ?4
-                 WHERE id = 1",
-                params![
-                    mode as i64,
-                    target_alt_ft as f64,
-                    target_ias_kt as f64,
-                    param_deg as f64,
-                    min_seq
-                ],
-            )?;
-            let mission_seq: i64 = db.query_row(
-                "SELECT mission_seq FROM mission_state WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )?;
-            let crc32 = command_crc32(
-                mode,
-                mission_seq as u64,
-                target_alt_ft,
-                target_ias_kt,
-                param_deg,
-            );
-            DbResult::Maneuver {
-                mission_seq: mission_seq as u64,
-                mode,
-                target_alt_ft,
-                target_ias_kt,
-                param_deg,
-                crc32,
-            }
-        }
-        SimToFt::RecordBlackBox {
-            xt_run,
-            xt_seq,
-            mode,
-            alt_ft,
-            ias_kt,
-            roll_deg,
-            pitch_deg,
-            imu_count,
-        } => {
-            db.execute(
-                "INSERT INTO black_box_log (xt_run, xt_seq, mode, alt_ft, ias_kt, roll_deg, pitch_deg, imu_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    xt_run,
-                    xt_seq,
-                    mode,
-                    alt_ft as f64,
-                    ias_kt as f64,
-                    roll_deg as f64,
-                    pitch_deg as f64,
-                    imu_count as i64
-                ],
-            )?;
-            let row_id = db.last_insert_rowid();
-            if row_id > 2_000 {
-                db.execute(
-                    "DELETE FROM black_box_log WHERE id <= ?1",
-                    params![row_id - 2_000],
-                )?;
-            }
-            query_stats(db)?
-        }
-        SimToFt::RecordFault {
-            cluster,
-            node,
-            kind,
-            detail,
-        } => {
-            db.execute(
-                "INSERT INTO fault_log (cluster, node, kind, detail) VALUES (?1, ?2, ?3, ?4)",
-                params![cluster, node, kind, detail],
-            )?;
-            let row_id = db.last_insert_rowid();
-            if row_id > 2_000 {
-                db.execute(
-                    "DELETE FROM fault_log WHERE id <= ?1",
-                    params![row_id - 2_000],
-                )?;
-            }
-            query_stats(db)?
-        }
-    };
-
-    let json =
-        serde_json::to_string(&reply).map_err(|e| Error::new(Code::ApplyError, e.to_string()))?;
-    Ok(Value::from(json))
-}
-
-fn query_stats(db: &Connection) -> Result<DbResult> {
-    let missions: i64 = db.query_row(
-        "SELECT mission_seq FROM mission_state WHERE id = 1",
-        [],
-        |r| r.get(0),
-    )?;
-    let black_box_rows: i64 =
-        db.query_row("SELECT COUNT(*) FROM black_box_log", [], |r| r.get(0))?;
-    let faults: i64 = db.query_row("SELECT COUNT(*) FROM fault_log", [], |r| r.get(0))?;
-    Ok(DbResult::Stats {
-        missions,
-        black_box_rows,
-        faults,
-    })
-}
-
 async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
     let parent = parent_lifetime(&args)?;
+    if node_runtime::is_fd_closed_nonblock(args.parent_fd) {
+        return Err(Error::new(Code::NodeNotOpen, "supervisor parent exited"));
+    }
     node_runtime::install_sigusr1(role == ProcRole::A);
 
     let mut ipc = child_endpoint(&args, &args.role)?;
@@ -422,6 +239,9 @@ async fn run_proc_child(args: ChildArgs, role: ProcRole) -> Result<()> {
 
 async fn run_apply_child(args: ChildArgs) -> Result<()> {
     let parent = parent_lifetime(&args)?;
+    if node_runtime::is_fd_closed_nonblock(args.parent_fd) {
+        return Err(Error::new(Code::NodeNotOpen, "supervisor parent exited"));
+    }
     node_runtime::install_sigusr1(false);
 
     let mut ipc = child_endpoint(&args, "apply")?;
@@ -529,7 +349,8 @@ async fn setup_attempt(
         health_notify.notify_one();
         return Err(error("hot crash-restart loop"));
     }
-    if let Some(prev) = active_ipc.borrow_mut().take()
+    let prev_ipc = active_ipc.borrow().clone();
+    if let Some(prev) = prev_ipc
         && !prev
             .cleanup_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
@@ -540,6 +361,7 @@ async fn setup_attempt(
             cleanup_ft_namespace_dir(&prev.dir, &prev.prefix);
         })
         .await;
+        *active_ipc.borrow_mut() = None;
     }
 
     let (dir_path, shm_prefix) = create_attempt_ipc_dir("mft-demo", "mftd", &id)?;
@@ -1504,69 +1326,5 @@ fn main() -> ExitCode {
             eprintln!("Error: {err}");
             ExitCode::from(exit_code.max(1))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn data_dir_flock_rejects_concurrent_owner_and_releases_on_drop() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_prefix = dir.path().join("1");
-        let lock_path = data_dir_lock_path(&data_prefix);
-        let guard =
-            node_runtime::acquire_exclusive_lock(&lock_path).expect("first lock should succeed");
-        assert!(node_runtime::acquire_exclusive_lock(&lock_path).is_err());
-        drop(guard);
-        let guard2 = node_runtime::acquire_exclusive_lock(&lock_path)
-            .expect("lock should succeed after drop");
-        drop(guard2);
-    }
-
-    #[test]
-    fn issue_maneuver_respects_min_mission_seq_floor_after_wipe() {
-        let db = Connection::open_in_memory().expect("in-memory sqlite");
-        apply_sql(&db, None).expect("init schema");
-
-        // Normal maneuver with default min_mission_seq=0 increments 0 -> 1.
-        let cmd1 = br#"{"type":"issue_maneuver","mode":1,"target_alt_ft":0.0,"target_ias_kt":0.0,"param_deg":1.0}"#;
-        let out1 = apply_sql(&db, Some(cmd1)).expect("apply cmd1");
-        let Value::String(s1) = out1 else {
-            panic!("expected json string");
-        };
-        let DbResult::Maneuver { mission_seq: seq1, .. } =
-            serde_json::from_str(s1.as_str().unwrap()).unwrap()
-        else {
-            panic!("expected Maneuver");
-        };
-        assert_eq!(seq1, 1);
-
-        // Simulated recovery after 3-node SQLite wipe: min_mission_seq jumps directly to 43.
-        let cmd2 = br#"{"type":"issue_maneuver","mode":2,"target_alt_ft":0.0,"target_ias_kt":0.0,"param_deg":-1.0,"min_mission_seq":43}"#;
-        let out2 = apply_sql(&db, Some(cmd2)).expect("apply cmd2");
-        let Value::String(s2) = out2 else {
-            panic!("expected json string");
-        };
-        let DbResult::Maneuver { mission_seq: seq2, .. } =
-            serde_json::from_str(s2.as_str().unwrap()).unwrap()
-        else {
-            panic!("expected Maneuver");
-        };
-        assert_eq!(seq2, 43);
-
-        // Subsequent maneuver with a lower floor still increments strictly monotonically (43 -> 44).
-        let cmd3 = br#"{"type":"issue_maneuver","mode":3,"target_alt_ft":0.0,"target_ias_kt":0.0,"param_deg":1.0,"min_mission_seq":10}"#;
-        let out3 = apply_sql(&db, Some(cmd3)).expect("apply cmd3");
-        let Value::String(s3) = out3 else {
-            panic!("expected json string");
-        };
-        let DbResult::Maneuver { mission_seq: seq3, .. } =
-            serde_json::from_str(s3.as_str().unwrap()).unwrap()
-        else {
-            panic!("expected Maneuver");
-        };
-        assert_eq!(seq3, 44);
     }
 }

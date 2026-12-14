@@ -1043,10 +1043,14 @@ fn anyXtLockHeld() bool {
     return false;
 }
 
-/// Remove stale demo temp dirs & macOS shm trampolines while preserving fixed flock files
-/// (`/tmp/mxt-lock-xt-*.lock`) and refusing to touch directories owned by live locked nodes.
-fn cleanupDemoTmpDirs(io: std.Io) void {
-    const xt_locked = anyXtLockHeld();
+fn cleanupDemoTmpDirsWith(
+    io: std.Io,
+    include_local_xt: bool,
+    gcs_prefix: []const u8,
+    xt_dir_prefix: []const u8,
+    ft_dir_prefix: []const u8,
+) void {
+    const xt_locked = if (include_local_xt) anyXtLockHeld() else false;
     var ft_locked = false;
 
     var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
@@ -1056,7 +1060,7 @@ fn cleanupDemoTmpDirs(io: std.Io) void {
     {
         var it = tmp.iterate();
         while (it.next(io) catch null) |entry| {
-            if (!std.mem.startsWith(u8, entry.name, "mxt-gcs-")) continue;
+            if (!std.mem.startsWith(u8, entry.name, gcs_prefix)) continue;
             if (gcsDirHasActiveLock(entry.name)) {
                 ft_locked = true;
                 std.debug.print("[demo] warning: skipping /tmp/{s} (active Ft flock held)\n", .{entry.name});
@@ -1066,7 +1070,7 @@ fn cleanupDemoTmpDirs(io: std.Io) void {
         }
     }
 
-    if (!xt_locked) {
+    if (include_local_xt and !xt_locked) {
         sys.cleanupShmPrefix(io, "mxtd");
     }
     if (!ft_locked) {
@@ -1076,21 +1080,27 @@ fn cleanupDemoTmpDirs(io: std.Io) void {
     // Pass 2: clean unlocked IPC tempdirs (never unlink `/tmp/mxt-lock-xt-*.lock` so flock inode stays stable).
     var it = tmp.iterate();
     while (it.next(io) catch null) |entry| {
-        if (!xt_locked and std.mem.startsWith(u8, entry.name, "mxt-demo-")) {
+        if (include_local_xt and !xt_locked and std.mem.startsWith(u8, entry.name, xt_dir_prefix)) {
             tmp.deleteTree(io, entry.name) catch {};
-        } else if (!ft_locked and std.mem.startsWith(u8, entry.name, "mft-demo-")) {
+        } else if (!ft_locked and std.mem.startsWith(u8, entry.name, ft_dir_prefix)) {
             tmp.deleteTree(io, entry.name) catch {};
         }
     }
 }
 
+/// Remove stale demo temp dirs & macOS shm trampolines while preserving fixed flock files
+/// (`/tmp/mxt-lock-xt-*.lock`) and refusing to touch directories owned by live locked nodes.
+fn cleanupDemoTmpDirs(io: std.Io, include_local_xt: bool) void {
+    cleanupDemoTmpDirsWith(io, include_local_xt, "mxt-gcs-", "mxt-demo-", "mft-demo-");
+}
+
 /// Wait up to `max_ms` for any orphaned `xt-node` / `ft-node` grandchildren (e.g. after a
 /// `super-node` required SIGKILL) and their worker process groups to finish exiting and release
 /// their exclusive flocks so `/tmp` and SHM cleanup succeeds cleanly before `demo` exits.
-fn waitNodeLocksReleased(gcs_dir_name: ?[]const u8, slots: []const SuperSlot, max_ms: u32) void {
+fn waitNodeLocksReleased(gcs_dir_name: ?[]const u8, slots: []const SuperSlot, check_local_xt: bool, max_ms: u32) void {
     const deadline = sys.nowMs() + @as(u64, max_ms);
     while (true) {
-        const xt_held = anyXtLockHeld();
+        const xt_held = if (check_local_xt) anyXtLockHeld() else false;
         const ft_held = if (gcs_dir_name) |d| gcsDirHasActiveLock(d) else false;
         var pgroup_alive = false;
         for (slots) |slot| {
@@ -1273,7 +1283,7 @@ pub fn main(init: std.process.Init) !void {
     if (check_args) return;
 
     if (cleanup_tmp) {
-        cleanupDemoTmpDirs(io);
+        cleanupDemoTmpDirs(io, true);
         return;
     }
 
@@ -1314,7 +1324,8 @@ pub fn main(init: std.process.Init) !void {
 
     // Remove stale SQLite/IPC temp dirs from earlier runs before spawning nodes,
     // and clean up our own temp dirs after stopping all children on exit.
-    cleanupDemoTmpDirs(io);
+    const has_local_xt = cfg.external_xt_spec == null;
+    cleanupDemoTmpDirs(io, has_local_xt);
 
     var lifeline = sys.LifelinePipe.open() catch |err| {
         logError("DEMO_FATAL lifeline pipe open failed: {any}", .{err});
@@ -1329,8 +1340,8 @@ pub fn main(init: std.process.Init) !void {
     defer {
         stopAll(spawned.items);
         spawned.deinit(alloc);
-        waitNodeLocksReleased(gcs_dir_name, super_slots[0..super_slot_count], 2_200);
-        cleanupDemoTmpDirs(io);
+        waitNodeLocksReleased(gcs_dir_name, super_slots[0..super_slot_count], has_local_xt, 2_200);
+        cleanupDemoTmpDirs(io, has_local_xt);
     }
 
     // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).
@@ -3257,10 +3268,12 @@ test "cleanupDemoTmpDirs preserves flock files and skips actively locked gcs dir
     defer tmp.deleteFile(io, xt_lock_name) catch {};
 
     // Create two Ft gcs dirs: one locked (must survive), one unlocked (must be removed).
+    var gcs_pfx_buf: [48]u8 = undefined;
+    const gcs_pfx = try std.fmt.bufPrint(&gcs_pfx_buf, "mxt-gcs-ztest-{d}-", .{pid});
     var locked_dir_buf: [64]u8 = undefined;
-    const locked_dir = try std.fmt.bufPrint(&locked_dir_buf, "mxt-gcs-locked-{d}", .{pid});
+    const locked_dir = try std.fmt.bufPrint(&locked_dir_buf, "{s}locked", .{gcs_pfx});
     var stale_dir_buf: [64]u8 = undefined;
-    const stale_dir = try std.fmt.bufPrint(&stale_dir_buf, "mxt-gcs-stale-{d}", .{pid});
+    const stale_dir = try std.fmt.bufPrint(&stale_dir_buf, "{s}stale", .{gcs_pfx});
     try tmp.createDirPath(io, locked_dir);
     defer tmp.deleteTree(io, locked_dir) catch {};
     try tmp.createDirPath(io, stale_dir);
@@ -3282,7 +3295,24 @@ test "cleanupDemoTmpDirs preserves flock files and skips actively locked gcs dir
     }.flock;
     try std.testing.expectEqual(@as(c_int, 0), flock_fn(lock_fd, 2 | 4)); // LOCK_EX | LOCK_NB
 
-    cleanupDemoTmpDirs(io);
+    var xt_pfx_buf: [48]u8 = undefined;
+    const xt_pfx = try std.fmt.bufPrint(&xt_pfx_buf, "mxt-demo-ztest-{d}-", .{pid});
+    var ft_pfx_buf: [48]u8 = undefined;
+    const ft_pfx = try std.fmt.bufPrint(&ft_pfx_buf, "mft-demo-ztest-{d}-", .{pid});
+    var xt_demo_buf: [64]u8 = undefined;
+    const xt_demo_dir = try std.fmt.bufPrint(&xt_demo_buf, "{s}9", .{xt_pfx});
+    try tmp.createDirPath(io, xt_demo_dir);
+    defer tmp.deleteTree(io, xt_demo_dir) catch {};
+
+    // include_local_xt=false leaves xt_demo_dir untouched while still cleaning stale_dir.
+    cleanupDemoTmpDirsWith(io, false, gcs_pfx, xt_pfx, ft_pfx);
+    var xt_kept_dir = try tmp.openDir(io, xt_demo_dir, .{});
+    xt_kept_dir.close(io);
+    try std.testing.expectError(error.FileNotFound, tmp.openDir(io, stale_dir, .{}));
+
+    // Re-create stale_dir and verify include_local_xt=true cleans both stale_dir and xt_demo_dir.
+    try tmp.createDirPath(io, stale_dir);
+    cleanupDemoTmpDirsWith(io, true, gcs_pfx, xt_pfx, ft_pfx);
 
     // Fixed Xt lock file must remain intact.
     const xt_kept = try tmp.openFile(io, xt_lock_name, .{});
@@ -3290,8 +3320,9 @@ test "cleanupDemoTmpDirs preserves flock files and skips actively locked gcs dir
     // Locked gcs dir must remain intact.
     var locked_kept = try tmp.openDir(io, locked_dir, .{});
     locked_kept.close(io);
-    // Stale unlocked gcs dir must be deleted.
+    // Stale unlocked gcs dir and local Xt IPC dir must both be deleted.
     try std.testing.expectError(error.FileNotFound, tmp.openDir(io, stale_dir, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.openDir(io, xt_demo_dir, .{}));
 }
 
 test "formatHudSnapshot falls back to fewer log lines instead of dropping on tight buffer" {
