@@ -142,6 +142,10 @@ fn postCrashGraceUntil(now_ms: u64, current_grace_until_ms: u64) u64 {
     return @max(current_grace_until_ms, now_ms +| 500);
 }
 
+fn shouldClearPausedCrashState(has_crashed: bool, crash_unpause_until_ms: u64) bool {
+    return !has_crashed and crash_unpause_until_ms == 0;
+}
+
 fn rrefIsUnhealthy(state: xplane.FlightState, rref_silent: bool) bool {
     return rref_silent or !state.hasCoreFlightState();
 }
@@ -835,7 +839,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (state.paused or (!cfg.resume_live and !ready_to_fly)) {
             last_step_ms = null;
-            if (!state.has_crashed) {
+            if (shouldClearPausedCrashState(state.has_crashed, crash_unpause_until_ms)) {
                 gear_retracted = false;
                 gear_retract_at_ms = null;
                 crash_since_ms = null;
@@ -1037,4 +1041,8 @@ test "crash reset helpers hold actuator writes and extend failsafe grace window"
 
     try std.testing.expectEqual(@as(u64, 1_500), postCrashGraceUntil(1_000, 0));
     try std.testing.expectEqual(@as(u64, 1_900), postCrashGraceUntil(1_000, 1_900));
+
+    try std.testing.expect(!shouldClearPausedCrashState(true, 0));
+    try std.testing.expect(!shouldClearPausedCrashState(false, 12_000));
+    try std.testing.expect(shouldClearPausedCrashState(false, 0));
 }

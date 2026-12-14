@@ -472,6 +472,20 @@ fn clearClusterLeader(
     mask.* = .{ false, false, false };
 }
 
+fn clearClusterLeaderIfNode(
+    node_id: []const u8,
+    leader: *SmallStr,
+    followers: *SmallStr,
+    mask: *[3]bool,
+    lost_ms: *u64,
+    cleared_leader: *SmallStr,
+    now_ms: u64,
+) bool {
+    if (!leader.eql(node_id)) return false;
+    clearClusterLeader(leader, followers, mask, lost_ms, cleared_leader, now_ms);
+    return true;
+}
+
 fn markFollowersLive(live_ms: *[3]u64, list: []const []const u8, now_ms: u64) void {
     for (list) |item| {
         if (nodeIndex(item)) |idx| live_ms[idx] = now_ms;
@@ -909,17 +923,28 @@ const SuperSlot = struct {
     crash_streak: u8 = 0,
 };
 
+fn isFtSlotReadyForUdp(slots: []const SuperSlot, spawned_pids: []const sys.pid_t, ft_idx: usize) bool {
+    for (slots) |slot| {
+        if (std.mem.eql(u8, slot.kind, "ft") and slot.idx == ft_idx) {
+            return spawned_pids[slot.spawned_idx] > 0 and !slot.killing;
+        }
+    }
+    return false;
+}
+
 const SUPER_PGROUP_WAIT_CAP_MS: u64 = 2_500;
+
+const PgroupDrainState = enum { clear, draining, timed_out };
 
 /// Passively checks whether the previous supervised child's process group (including worker
 /// grandchildren that do not hold the parent's flock) is still draining. Strictly bounded by
 /// `SUPER_PGROUP_WAIT_CAP_MS` so OS PID reuse can never stall respawn indefinitely.
-fn isSlotChildPgroupDraining(slot: *SuperSlot, now_ms: u64) bool {
-    if (slot.last_child_pid <= 0) return false;
+fn pollSlotChildPgroupDrain(slot: *SuperSlot, now_ms: u64) PgroupDrainState {
+    if (slot.last_child_pid <= 0) return .clear;
     if (!sys.processGroupAlive(slot.last_child_pid)) {
         slot.last_child_pid = 0;
         slot.pgroup_wait_since_ms = 0;
-        return false;
+        return .clear;
     }
     if (slot.pgroup_wait_since_ms == 0) {
         slot.pgroup_wait_since_ms = now_ms;
@@ -927,9 +952,13 @@ fn isSlotChildPgroupDraining(slot: *SuperSlot, now_ms: u64) bool {
     if ((now_ms -| slot.pgroup_wait_since_ms) >= SUPER_PGROUP_WAIT_CAP_MS) {
         slot.last_child_pid = 0;
         slot.pgroup_wait_since_ms = 0;
-        return false;
+        return .timed_out;
     }
-    return true;
+    return .draining;
+}
+
+fn isSlotChildPgroupDraining(slot: *SuperSlot, now_ms: u64) bool {
+    return pollSlotChildPgroupDrain(slot, now_ms) == .draining;
 }
 
 fn slotLockPath(slot: *const SuperSlot, buf: *[256]u8) ?[:0]const u8 {
@@ -1696,6 +1725,7 @@ pub fn main(init: std.process.Init) !void {
     var last_ft_recovery_ms: u64 = 0;
     var ft_recovery_attempts: u32 = 0;
     var ft_wipe_ignore_until_ms: u64 = 0;
+    var ft_wipe_pending: [3]bool = .{ false, false, false };
     var rref_stale_alerted = false;
     var rref_stale_since_ms: u64 = 0;
     var last_rref_stale_log_ms: u64 = 0;
@@ -2064,11 +2094,27 @@ pub fn main(init: std.process.Init) !void {
                         slot.hb_seen_this_tick = true;
                         slot.silent_ticks = 0;
                         slot.gate_open = m.gate_open;
+                        if (std.mem.eql(u8, k, "ft") and ft_wipe_pending[slot.idx]) {
+                            ft_wipe_pending[slot.idx] = false;
+                            sendJson(ft_udp, cfg.ft_addrs[slot.idx], "{{\"type\":\"wipe_sqlite\",\"restart_ms\":500}}", .{});
+                            ft_node_notes[slot.idx].set("wipe-recovery", t, 8000);
+                            logLine("[demo] Delivered deferred FT_RECOVERY_WIPE to respawned ft-{s}", .{slot.id});
+                            hud_dirty = true;
+                        }
                         const live_at: u64 = if (m.gate_open) t else 0;
                         if (std.mem.eql(u8, k, "xt")) {
                             xt_node_live_ms[slot.idx] = live_at;
+                            if (!m.gate_open and clearClusterLeaderIfNode(sid, &xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t)) {
+                                last_xt_leader_activity_ms = 0;
+                                xt_leader_from_control = false;
+                                hud_dirty = true;
+                            }
                         } else if (std.mem.eql(u8, k, "ft")) {
                             ft_node_live_ms[slot.idx] = live_at;
+                            if (!m.gate_open and clearClusterLeaderIfNode(sid, &ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, &ft_cleared_leader, t)) {
+                                ft_follower_count = 0;
+                                hud_dirty = true;
+                            }
                         }
                         if (m.child_pid > 0) {
                             slot.last_child_pid = m.child_pid;
@@ -2086,6 +2132,11 @@ pub fn main(init: std.process.Init) !void {
                 if (!matched_local and cfg.external_xt_spec != null and std.mem.eql(u8, k, "xt")) {
                     if (nodeIndex(sid)) |idx| {
                         xt_node_live_ms[idx] = if (m.gate_open) t else 0;
+                        if (!m.gate_open and clearClusterLeaderIfNode(sid, &xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t)) {
+                            last_xt_leader_activity_ms = 0;
+                            xt_leader_from_control = false;
+                            hud_dirty = true;
+                        }
                         if (ext_xt_silent_alerted[idx]) {
                             logError("EXT_XT_RECOVERED xt-{s} super_hb resumed after {d}ms", .{
                                 sid,
@@ -2650,8 +2701,17 @@ pub fn main(init: std.process.Init) !void {
                     slot.gate_open = false;
                     if (std.mem.eql(u8, slot.kind, "xt")) {
                         xt_node_live_ms[slot.idx] = 0;
+                        if (clearClusterLeaderIfNode(slot.id, &xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t)) {
+                            last_xt_leader_activity_ms = 0;
+                            xt_leader_from_control = false;
+                            hud_dirty = true;
+                        }
                     } else if (std.mem.eql(u8, slot.kind, "ft")) {
                         ft_node_live_ms[slot.idx] = 0;
+                        if (clearClusterLeaderIfNode(slot.id, &ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, &ft_cleared_leader, t)) {
+                            ft_follower_count = 0;
+                            hud_dirty = true;
+                        }
                     }
                     slot.healthy_ticks = 0;
                     slot.hb_seen_this_tick = false;
@@ -2693,6 +2753,20 @@ pub fn main(init: std.process.Init) !void {
                         slot.kind, slot.id, spid,
                     });
                     sys.killPid(spid, .TERM);
+                    slot.gate_open = false;
+                    if (std.mem.eql(u8, slot.kind, "xt")) {
+                        xt_node_live_ms[slot.idx] = 0;
+                        if (clearClusterLeaderIfNode(slot.id, &xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t)) {
+                            last_xt_leader_activity_ms = 0;
+                            xt_leader_from_control = false;
+                        }
+                    } else if (std.mem.eql(u8, slot.kind, "ft")) {
+                        ft_node_live_ms[slot.idx] = 0;
+                        if (clearClusterLeaderIfNode(slot.id, &ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, &ft_cleared_leader, t)) {
+                            ft_follower_count = 0;
+                        }
+                    }
+                    hud_dirty = true;
                     slot.killing = true;
                     slot.kill_term_ticks = 0;
                     slot.kill_hard_ticks = 0;
@@ -2704,7 +2778,17 @@ pub fn main(init: std.process.Init) !void {
             }
             if (spawned.items[slot.spawned_idx] == 0 and t >= slot.next_spawn_ms) {
                 const lock_held = isSlotLockHeld(slot);
-                const pgroup_busy = !lock_held and isSlotChildPgroupDraining(slot, t);
+                const prev_child_pid = slot.last_child_pid;
+                const pgroup_state: PgroupDrainState = if (lock_held) .clear else pollSlotChildPgroupDrain(slot, t);
+                if (pgroup_state == .timed_out) {
+                    logError("SUPER_PGROUP_DRAIN_TIMEOUT {s}-{s} previous child pgroup pid={d} still alive >2.5s — proceeding with respawn", .{
+                        slot.kind, slot.id, prev_child_pid,
+                    });
+                    logLine("[demo] {s}-{s} previous child pgroup pid={d} still alive >2.5s — proceeding with respawn", .{
+                        slot.kind, slot.id, prev_child_pid,
+                    });
+                }
+                const pgroup_busy = (pgroup_state == .draining);
                 if (lock_held or pgroup_busy) {
                     // Wait for an orphaned xt-node/ft-node (or its worker process group) from a
                     // crashed/SIGKILLed super-node to finish exiting before respawning a replacement.
@@ -2746,8 +2830,17 @@ pub fn main(init: std.process.Init) !void {
                     slot.gate_open = false;
                     if (std.mem.eql(u8, slot.kind, "xt")) {
                         xt_node_live_ms[slot.idx] = 0;
+                        if (clearClusterLeaderIfNode(slot.id, &xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t)) {
+                            last_xt_leader_activity_ms = 0;
+                            xt_leader_from_control = false;
+                            hud_dirty = true;
+                        }
                     } else if (std.mem.eql(u8, slot.kind, "ft")) {
                         ft_node_live_ms[slot.idx] = 0;
+                        if (clearClusterLeaderIfNode(slot.id, &ft_leader, &ft_followers, &ft_follower_mask, &ft_leader_lost_ms, &ft_cleared_leader, t)) {
+                            ft_follower_count = 0;
+                            hud_dirty = true;
+                        }
                     }
                     slot.healthy_ticks = 0;
                     slot.hb_seen_this_tick = false;
@@ -2768,6 +2861,12 @@ pub fn main(init: std.process.Init) !void {
                 if (gap_ms >= EXT_XT_SILENT_MS and !ext_xt_silent_alerted[idx]) {
                     ext_xt_silent_alerted[idx] = true;
                     ext_xt_silent_since_ms[idx] = ref_ms;
+                    xt_node_live_ms[idx] = 0;
+                    if (clearClusterLeaderIfNode(id, &xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t)) {
+                        last_xt_leader_activity_ms = 0;
+                        xt_leader_from_control = false;
+                    }
+                    hud_dirty = true;
                     logError("EXT_XT_SILENT xt-{s} no super_hb for {d}ms", .{ id, gap_ms });
                 }
             }
@@ -2890,7 +2989,7 @@ pub fn main(init: std.process.Init) !void {
             if (ft_gap_ms >= 8_000) {
                 if (!ft_blackout_alerted) {
                     ft_blackout_alerted = true;
-                    ft_blackout_since_ms = t;
+                    ft_blackout_since_ms = last_ft_activity_ms;
                     logError("FT_BLACKOUT no Ft leader activity for {d}ms (leader={s} seq={d} m={d})", .{
                         ft_gap_ms,
                         if (ft_leader.isEmpty()) "?" else ft_leader.slice(),
@@ -2898,7 +2997,7 @@ pub fn main(init: std.process.Init) !void {
                         ft_missions,
                     });
                 }
-                if ((t -| ft_blackout_since_ms) >= 17_000 and cooldownElapsed(t, last_ft_recovery_ms, 45_000)) {
+                if ((t -| ft_blackout_since_ms) >= 25_000 and cooldownElapsed(t, last_ft_recovery_ms, 45_000)) {
                     last_ft_recovery_ms = t;
                     ft_recovery_attempts +|= 1;
                     const ft_total_ms = t -| ft_blackout_since_ms;
@@ -2915,9 +3014,15 @@ pub fn main(init: std.process.Init) !void {
                         logError("FT_RECOVERY_WIPE prolonged Ft blackout ({d}ms, attempt={d}) — staggered 3-node SQLite wipe", .{ ft_total_ms, ft_recovery_attempts });
                         logCallout("[demo] >>> FT_RECOVERY_WIPE ({d}ms blackout, attempt={d}) — wiping all 3 Ft SQLite DBs <<<", .{ ft_total_ms, ft_recovery_attempts });
                         for (cfg.ft_addrs, 0..) |addr, f_idx| {
-                            const delay_ms: u64 = 500 + f_idx * 1200;
-                            sendJson(ft_udp, addr, "{{\"type\":\"wipe_sqlite\",\"restart_ms\":{d}}}", .{delay_ms});
-                            ft_node_notes[f_idx].set("wipe-recovery", t, 8000);
+                            if (isFtSlotReadyForUdp(super_slots[0..super_slot_count], spawned.items, f_idx)) {
+                                ft_wipe_pending[f_idx] = false;
+                                const delay_ms: u64 = 500 + f_idx * 1200;
+                                sendJson(ft_udp, addr, "{{\"type\":\"wipe_sqlite\",\"restart_ms\":{d}}}", .{delay_ms});
+                                ft_node_notes[f_idx].set("wipe-recovery", t, 8000);
+                            } else {
+                                ft_wipe_pending[f_idx] = true;
+                                ft_node_notes[f_idx].set("wipe-queued", t, 8000);
+                            }
                         }
                         hud_toast.show(.warn, "RECOVERY: Wiping Ft SQLite Cluster", "", t, 6000);
                     } else {
@@ -3978,4 +4083,67 @@ test "isXtLeaderFresh preserves quorum protection while paused or at 10Hz UART" 
     // Both timestamps >= 3s old -> stale.
     try std.testing.expect(!isXtLeaderFresh(17_000, 17_000, 20_000));
     try std.testing.expect(!isXtLeaderFresh(0, null, 20_000));
+}
+
+test "clearClusterLeaderIfNode clears matching leader only and records cleared_leader" {
+    var leader: SmallStr = .{};
+    var followers: SmallStr = .{};
+    var cleared: SmallStr = .{};
+    var mask: [3]bool = .{ false, true, true };
+    var lost_ms: u64 = 0;
+    leader.set("1");
+    followers.set("[2, 3]");
+
+    // Non-matching node leaves leader state intact.
+    try std.testing.expect(!clearClusterLeaderIfNode("2", &leader, &followers, &mask, &lost_ms, &cleared, 10_000));
+    try std.testing.expect(leader.eql("1"));
+    try std.testing.expect(cleared.isEmpty());
+
+    // Matching node clears leader, followers, mask, and populates cleared_leader + lost_ms.
+    try std.testing.expect(clearClusterLeaderIfNode("1", &leader, &followers, &mask, &lost_ms, &cleared, 12_345));
+    try std.testing.expect(leader.isEmpty());
+    try std.testing.expect(followers.isEmpty());
+    try std.testing.expectEqual([3]bool{ false, false, false }, mask);
+    try std.testing.expectEqual(@as(u64, 12_345), lost_ms);
+    try std.testing.expect(cleared.eql("1"));
+
+    // Empty leader returns false cleanly.
+    try std.testing.expect(!clearClusterLeaderIfNode("1", &leader, &followers, &mask, &lost_ms, &cleared, 13_000));
+}
+
+test "isFtSlotReadyForUdp requires matching live non-killing ft slot" {
+    const slots = [_]SuperSlot{
+        .{ .kind = "xt", .id = "1", .idx = 0, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 0 },
+        .{ .kind = "ft", .id = "1", .idx = 0, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 1 },
+        .{ .kind = "ft", .id = "2", .idx = 1, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 2, .killing = true },
+        .{ .kind = "ft", .id = "3", .idx = 2, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 3 },
+    };
+    const pids = [_]sys.pid_t{ 101, 201, 202, 0 };
+
+    try std.testing.expect(isFtSlotReadyForUdp(&slots, &pids, 0));
+    try std.testing.expect(!isFtSlotReadyForUdp(&slots, &pids, 1));
+    try std.testing.expect(!isFtSlotReadyForUdp(&slots, &pids, 2));
+}
+
+test "pollSlotChildPgroupDrain returns draining, timed_out, then clear" {
+    const getpgrp_fn = struct {
+        extern "c" fn getpgrp() sys.pid_t;
+    }.getpgrp;
+    var slot = SuperSlot{
+        .kind = "ft",
+        .id = "2",
+        .idx = 1,
+        .child_bin = "",
+        .extra_flag = "",
+        .extra_val = "",
+        .bridge_bind_port = 0,
+        .out_target_port = 0,
+        .tcp_base_port = 0,
+        .last_child_pid = getpgrp_fn(),
+    };
+    try std.testing.expectEqual(PgroupDrainState.draining, pollSlotChildPgroupDrain(&slot, 2_000));
+    try std.testing.expectEqual(PgroupDrainState.draining, pollSlotChildPgroupDrain(&slot, 2_000 + SUPER_PGROUP_WAIT_CAP_MS - 1));
+    try std.testing.expectEqual(PgroupDrainState.timed_out, pollSlotChildPgroupDrain(&slot, 2_000 + SUPER_PGROUP_WAIT_CAP_MS));
+    try std.testing.expectEqual(@as(sys.pid_t, 0), slot.last_child_pid);
+    try std.testing.expectEqual(PgroupDrainState.clear, pollSlotChildPgroupDrain(&slot, 5_000));
 }
