@@ -406,8 +406,9 @@ const SuperNode = struct {
         self.dropChildSocket();
         self.clearPeripheralQueues();
         // Once `pid` is reaped, never re-send kill(-draining_pgid, .KILL) (avoids PID reuse hazard):
-        // every worker already received SIGKILL before reap; only wait for pgroup & flock to drain.
-        if ((pid > 0 and sys.processGroupAlive(pid)) or self.isNodeLockHeld()) {
+        // every worker already received SIGKILL before reap; only wait for this child's pgroup to drain
+        // (external flock contention is handled cleanly in `.idle` with `child_lock_busy` diagnostics).
+        if (pid > 0 and sys.processGroupAlive(pid)) {
             self.draining_pgid = pid;
             self.child_state = .draining_pgroup;
             self.pgroup_drain_ticks = 0;
@@ -1245,6 +1246,7 @@ const SuperNode = struct {
         // --- Node / Network / Output / Disk Fault Switchboard ---
         if (std.mem.eql(u8, msg.type, "kill_node")) {
             self.crash_streak = 0;
+            self.pending_disk_fault = .none;
             self.beginKillChild(msg.restart_ms, now);
             return;
         }
@@ -1421,7 +1423,7 @@ const SuperNode = struct {
                 },
                 .draining_pgroup => {
                     const pgroup_gone = (self.draining_pgid <= 0) or !sys.processGroupAlive(self.draining_pgid);
-                    if (pgroup_gone and !self.isNodeLockHeld()) {
+                    if (pgroup_gone) {
                         self.draining_pgid = 0;
                         self.child_state = .idle;
                         self.pgroup_drain_ticks = 0;
@@ -1438,6 +1440,9 @@ const SuperNode = struct {
                     }
                 },
                 .idle => {},
+            }
+            if (self.child_state == .idle and self.child_pid == null and self.pending_disk_fault != .none and !self.isNodeLockHeld()) {
+                self.applyPendingDiskFault();
             }
             if (self.child_state == .idle and self.child_pid == null and self.node_enabled and now >= self.next_spawn_ms) {
                 if (self.isNodeLockHeld()) {
@@ -2528,4 +2533,24 @@ test "stopChildGraceful drains TAG_OUT_SEND before closing child socket" {
     var pkt_buf: [512]u8 = undefined;
     const pkt = sys.udpRecv(out_rx, &pkt_buf) orelse return error.MissingShutdownFault;
     try std.testing.expectEqualStrings(shutdown_fault, pkt);
+}
+
+test "kill_node clears stale pending_disk_fault" {
+    const gpa = std.testing.allocator;
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .ft, .id = "1" },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(13),
+    };
+    defer node.deinit();
+
+    node.handleBridgePacket("{\"type\":\"wipe_sqlite\",\"restart_ms\":3000}", 100);
+    try std.testing.expectEqual(DiskFault.wipe, node.pending_disk_fault);
+
+    node.handleBridgePacket("{\"type\":\"kill_node\",\"restart_ms\":1000}", 200);
+    try std.testing.expectEqual(DiskFault.none, node.pending_disk_fault);
 }

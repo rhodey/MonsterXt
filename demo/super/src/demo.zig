@@ -747,8 +747,33 @@ const SuperSlot = struct {
     unreapable_logged: bool = false,
     lock_wait_since_ms: u64 = 0,
     last_lock_warn_ms: u64 = 0,
+    last_child_pid: sys.pid_t = 0,
+    pgroup_wait_since_ms: u64 = 0,
     crash_streak: u8 = 0,
 };
+
+const SUPER_PGROUP_WAIT_CAP_MS: u64 = 2_500;
+
+/// Passively checks whether the previous supervised child's process group (including worker
+/// grandchildren that do not hold the parent's flock) is still draining. Strictly bounded by
+/// `SUPER_PGROUP_WAIT_CAP_MS` so OS PID reuse can never stall respawn indefinitely.
+fn isSlotChildPgroupDraining(slot: *SuperSlot, now_ms: u64) bool {
+    if (slot.last_child_pid <= 0) return false;
+    if (!sys.processGroupAlive(slot.last_child_pid)) {
+        slot.last_child_pid = 0;
+        slot.pgroup_wait_since_ms = 0;
+        return false;
+    }
+    if (slot.pgroup_wait_since_ms == 0) {
+        slot.pgroup_wait_since_ms = now_ms;
+    }
+    if ((now_ms -| slot.pgroup_wait_since_ms) >= SUPER_PGROUP_WAIT_CAP_MS) {
+        slot.last_child_pid = 0;
+        slot.pgroup_wait_since_ms = 0;
+        return false;
+    }
+    return true;
+}
 
 fn slotLockPath(slot: *const SuperSlot, buf: *[256]u8) ?[:0]const u8 {
     if (std.mem.eql(u8, slot.kind, "xt")) {
@@ -969,14 +994,21 @@ fn cleanupDemoTmpDirs(io: std.Io) void {
 }
 
 /// Wait up to `max_ms` for any orphaned `xt-node` / `ft-node` grandchildren (e.g. after a
-/// `super-node` required SIGKILL) to finish exiting and release their exclusive flocks so
-/// `/tmp` and SHM cleanup succeeds cleanly before `demo` exits.
-fn waitNodeLocksReleased(gcs_dir_name: ?[]const u8, max_ms: u32) void {
+/// `super-node` required SIGKILL) and their worker process groups to finish exiting and release
+/// their exclusive flocks so `/tmp` and SHM cleanup succeeds cleanly before `demo` exits.
+fn waitNodeLocksReleased(gcs_dir_name: ?[]const u8, slots: []const SuperSlot, max_ms: u32) void {
     const deadline = sys.nowMs() + @as(u64, max_ms);
     while (true) {
         const xt_held = anyXtLockHeld();
         const ft_held = if (gcs_dir_name) |d| gcsDirHasActiveLock(d) else false;
-        if (!xt_held and !ft_held) return;
+        var pgroup_alive = false;
+        for (slots) |slot| {
+            if (slot.last_child_pid > 0 and sys.processGroupAlive(slot.last_child_pid)) {
+                pgroup_alive = true;
+                break;
+            }
+        }
+        if (!xt_held and !ft_held and !pgroup_alive) return;
         if (sys.nowMs() >= deadline) return;
         sys.sleepMs(25);
     }
@@ -1199,7 +1231,7 @@ pub fn main(init: std.process.Init) !void {
     defer {
         stopAll(spawned.items);
         spawned.deinit(alloc);
-        waitNodeLocksReleased(gcs_dir_name, 2_200);
+        waitNodeLocksReleased(gcs_dir_name, super_slots[0..super_slot_count], 2_200);
         cleanupDemoTmpDirs(io);
     }
 
@@ -1771,6 +1803,13 @@ pub fn main(init: std.process.Init) !void {
                         slot.hb_seen_this_tick = true;
                         slot.silent_ticks = 0;
                         slot.gate_open = m.gate_open;
+                        if (m.child_pid > 0) {
+                            slot.last_child_pid = m.child_pid;
+                            slot.pgroup_wait_since_ms = 0;
+                        } else if (slot.last_child_pid > 0 and !sys.processGroupAlive(slot.last_child_pid)) {
+                            slot.last_child_pid = 0;
+                            slot.pgroup_wait_since_ms = 0;
+                        }
                         if (!m.gate_open) {
                             slot.healthy_ticks = 0;
                         }
@@ -2320,11 +2359,13 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             if (spawned.items[slot.spawned_idx] == 0 and t >= slot.next_spawn_ms) {
-                if (isSlotLockHeld(slot)) {
-                    // Wait for an orphaned xt-node/ft-node from a crashed/SIGKILLed super-node
-                    // to finish exiting and release its flock before respawning a replacement.
+                const lock_held = isSlotLockHeld(slot);
+                const pgroup_busy = !lock_held and isSlotChildPgroupDraining(slot, t);
+                if (lock_held or pgroup_busy) {
+                    // Wait for an orphaned xt-node/ft-node (or its worker process group) from a
+                    // crashed/SIGKILLed super-node to finish exiting before respawning a replacement.
                     if (slot.lock_wait_since_ms == 0) slot.lock_wait_since_ms = t;
-                    if ((t -| slot.lock_wait_since_ms) >= 3_000 and (slot.last_lock_warn_ms == 0 or (t -| slot.last_lock_warn_ms) >= 10_000)) {
+                    if (lock_held and (t -| slot.lock_wait_since_ms) >= 3_000 and (slot.last_lock_warn_ms == 0 or (t -| slot.last_lock_warn_ms) >= 10_000)) {
                         slot.last_lock_warn_ms = t;
                         logError("SUPER_LOCK_BUSY {s}-{s} waiting {d}ms for previous node flock to clear", .{
                             slot.kind, slot.id, t -| slot.lock_wait_since_ms,
@@ -2356,6 +2397,8 @@ pub fn main(init: std.process.Init) !void {
                     slot.unreapable_logged = false;
                     slot.lock_wait_since_ms = 0;
                     slot.last_lock_warn_ms = 0;
+                    slot.last_child_pid = 0;
+                    slot.pgroup_wait_since_ms = 0;
                     slot.gate_open = false;
                     slot.healthy_ticks = 0;
                     slot.hb_seen_this_tick = false;
@@ -3222,4 +3265,32 @@ test "formatLogLine and formatErrorLine truncate long messages with ellipsis ins
     try std.testing.expectEqual(@as(usize, 512), err_out.len);
     try std.testing.expect(std.mem.endsWith(u8, err_out, "...\n"));
     try std.testing.expect(std.mem.indexOf(u8, err_out, "ERR xxx") != null);
+}
+
+test "isSlotChildPgroupDraining waits on live pgroup and bounds wait against PID reuse" {
+    const getpgrp_fn = struct {
+        extern "c" fn getpgrp() sys.pid_t;
+    }.getpgrp;
+    var slot = SuperSlot{
+        .kind = "xt",
+        .id = "1",
+        .idx = 0,
+        .child_bin = "",
+        .extra_flag = "",
+        .extra_val = "",
+        .bridge_bind_port = 0,
+        .out_target_port = 0,
+        .tcp_base_port = 0,
+        .last_child_pid = getpgrp_fn(),
+    };
+    // Current process group is alive -> draining returns true initially, then clears after cap.
+    try std.testing.expect(isSlotChildPgroupDraining(&slot, 1_000));
+    try std.testing.expect(isSlotChildPgroupDraining(&slot, 1_000 + SUPER_PGROUP_WAIT_CAP_MS - 1));
+    try std.testing.expect(!isSlotChildPgroupDraining(&slot, 1_000 + SUPER_PGROUP_WAIT_CAP_MS));
+    try std.testing.expectEqual(@as(sys.pid_t, 0), slot.last_child_pid);
+
+    // Non-existent process group clears immediately without waiting.
+    slot.last_child_pid = 99_999_999;
+    try std.testing.expect(!isSlotChildPgroupDraining(&slot, 5_000));
+    try std.testing.expectEqual(@as(sys.pid_t, 0), slot.last_child_pid);
 }

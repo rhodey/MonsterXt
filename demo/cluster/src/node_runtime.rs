@@ -13,7 +13,10 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -247,6 +250,29 @@ pub fn emergency_kill_and_reap_pids(raw_pids: &[u32], max_wait: Duration) {
             }
         });
         if pids.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Bounded `waitpid(-1, WNOHANG)` sweep until `ECHILD` or `deadline`. Because `xt-node` and
+/// `ft-node` have no child processes besides their workers, this unconditionally reaps any
+/// partial-spawn or unpolled-ready workers without extending the shutdown deadline.
+pub fn reap_remaining_children_until(deadline: Instant) {
+    loop {
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if rc > 0 {
+            continue;
+        }
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -489,14 +515,51 @@ impl WorkerFaultController {
 }
 
 /// Crate-agnostic IPC directory + prefix tracked across an attempt and cleared ONLY after
-/// namespace cleanup and directory removal succeed.
-pub type ActiveIpcSlot = Rc<RefCell<Option<(PathBuf, String)>>>;
+/// namespace cleanup and directory removal succeed. `cleanup_in_flight` prevents
+/// `finish_parent_process()` from racing a `spawn_blocking` cleanup task that outlived
+/// `rt.shutdown_timeout()`.
+#[derive(Clone, Debug)]
+pub struct ActiveIpc {
+    pub dir: PathBuf,
+    pub prefix: String,
+    pub cleanup_in_flight: Arc<AtomicBool>,
+}
+
+impl ActiveIpc {
+    pub fn new(dir: PathBuf, prefix: String) -> Self {
+        Self {
+            dir,
+            prefix,
+            cleanup_in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// RAII guard marking a per-attempt `spawn_blocking` IPC cleanup as actively in flight.
+/// Construct synchronously *before* `spawn_blocking` and move into the blocking closure so even a
+/// queued blocking task cannot be raced by main-thread fallback cleanup.
+pub struct CleanupInFlightGuard(Arc<AtomicBool>);
+
+impl CleanupInFlightGuard {
+    pub fn enter(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for CleanupInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub type ActiveIpcSlot = Rc<RefCell<Option<ActiveIpc>>>;
 
 /// Owned post-`LocalSet` fallback cleanup payload returned from `run_parent` into `main()`.
 #[derive(Default)]
 pub struct EmergencyCleanup {
     pub unreaped_pids: Vec<u32>,
-    pub active_ipc: Option<(PathBuf, String)>,
+    pub active_ipc: Option<ActiveIpc>,
 }
 
 /// Create a fresh per-attempt `/tmp/<dir_tag>-<id>-XXXXXX` directory and unique IPC prefix.
@@ -525,13 +588,17 @@ pub fn finish_parent_process<F>(rt: Runtime, mut cleanup: EmergencyCleanup, clea
 where
     F: FnOnce(&Path, &str),
 {
+    let reap_deadline = Instant::now() + Duration::from_millis(150);
     if !cleanup.unreaped_pids.is_empty() {
         emergency_kill_and_reap_pids(&cleanup.unreaped_pids, Duration::from_millis(150));
     }
+    reap_remaining_children_until(reap_deadline);
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-    if let Some((dir, prefix)) = cleanup.active_ipc.take() {
-        cleanup_ns(&dir, &prefix);
-        let _ = std::fs::remove_dir_all(&dir);
+    if let Some(ipc) = cleanup.active_ipc.take()
+        && !ipc.cleanup_in_flight.load(Ordering::Acquire)
+    {
+        cleanup_ns(&ipc.dir, &ipc.prefix);
+        let _ = std::fs::remove_dir_all(&ipc.dir);
     }
 }
 
@@ -928,6 +995,62 @@ mod tests {
             fatal_exit_code::<&str>(false, None, &CloseOutcome::Ok),
             1
         );
+    }
+
+    #[test]
+    fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short child");
+        let pid = child.id() as libc::pid_t;
+        reap_remaining_children_until(Instant::now() + Duration::from_secs(1));
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+        let _ = child.try_wait();
+
+        // Active in-flight blocking cleanup prevents concurrent fallback cleanup_ns invocation.
+        let dir1 = tempfile::tempdir().unwrap().keep();
+        let ipc1 = ActiveIpc::new(dir1.clone(), "pfx1_".into());
+        let guard = CleanupInFlightGuard::enter(ipc1.cleanup_in_flight.clone());
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut called1 = false;
+        finish_parent_process(
+            rt1,
+            EmergencyCleanup {
+                unreaped_pids: Vec::new(),
+                active_ipc: Some(ipc1),
+            },
+            |_, _| called1 = true,
+        );
+        assert!(!called1);
+        assert!(dir1.exists());
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // Once guard drops (cleanup_in_flight == false), fallback cleanup_ns runs and removes dir.
+        let dir2 = tempfile::tempdir().unwrap().keep();
+        let ipc2 = ActiveIpc::new(dir2.clone(), "pfx2_".into());
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut called2 = false;
+        finish_parent_process(
+            rt2,
+            EmergencyCleanup {
+                unreaped_pids: Vec::new(),
+                active_ipc: Some(ipc2),
+            },
+            |_, _| called2 = true,
+        );
+        assert!(called2);
+        assert!(!dir2.exists());
     }
 
     #[test]

@@ -20,11 +20,11 @@ use monsterft::{
 use monsterxt_demo_cluster::{
     autopilot::command_crc32,
     node_runtime::{
-        self, ActiveIpcSlot, CloseOutcome, EmergencyCleanup, NODES, ParentArgs,
-        WorkerFaultController, create_attempt_ipc_dir, disconnect_error_message, endpoints,
-        fatal_exit_code, finish_parent_process, finish_parent_shutdown, finish_worker_owner,
-        forward_ipc_to_worker, laptop_timeouts_enabled, parse_parent_args, prepare_parent_process,
-        record_attempt_is_crash_loop, run_health_loop,
+        self, ActiveIpc, ActiveIpcSlot, CleanupInFlightGuard, CloseOutcome, EmergencyCleanup,
+        NODES, ParentArgs, WorkerFaultController, create_attempt_ipc_dir, disconnect_error_message,
+        endpoints, fatal_exit_code, finish_parent_process, finish_parent_shutdown,
+        finish_worker_owner, forward_ipc_to_worker, laptop_timeouts_enabled, parse_parent_args,
+        prepare_parent_process, record_attempt_is_crash_loop, run_health_loop,
     },
     protocol::{FaultInject, FtToSim, PollFtReply, SimToFt},
     superlink::{SuperLink, SuperLinkTasks},
@@ -537,9 +537,15 @@ async fn setup_attempt(
         health_notify.notify_one();
         return Err(error("hot crash-restart loop"));
     }
-    if let Some((prev_dir, prev_prefix)) = active_ipc.borrow_mut().take() {
+    if let Some(prev) = active_ipc.borrow_mut().take()
+        && !prev
+            .cleanup_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let guard = CleanupInFlightGuard::enter(prev.cleanup_in_flight);
         let _ = tokio::task::spawn_blocking(move || {
-            cleanup_ft_namespace_dir(&prev_dir, &prev_prefix);
+            let _guard = guard;
+            cleanup_ft_namespace_dir(&prev.dir, &prev.prefix);
         })
         .await;
     }
@@ -549,7 +555,9 @@ async fn setup_attempt(
         directory: dir_path.clone(),
         prefix: shm_prefix.clone(),
     };
-    *active_ipc.borrow_mut() = Some((dir_path.clone(), shm_prefix.clone()));
+    let attempt_ipc = ActiveIpc::new(dir_path.clone(), shm_prefix.clone());
+    let attempt_cleanup_flag = attempt_ipc.cleanup_in_flight.clone();
+    *active_ipc.borrow_mut() = Some(attempt_ipc);
     fault_ctrl.on_workers_reaped();
 
     let construction = (|| -> Result<_> {
@@ -622,11 +630,13 @@ async fn setup_attempt(
     let (endpoints_list, senders, lifetime, children, gate, driver) = match construction {
         Ok(res) => res,
         Err(failure) => {
-            *active_ipc.borrow_mut() = None;
+            let guard = CleanupInFlightGuard::enter(attempt_cleanup_flag);
             let _ = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
                 cleanup_ft_namespace_dir(&dir_path, &shm_prefix);
             })
             .await;
+            *active_ipc.borrow_mut() = None;
             return Err(failure);
         }
     };
@@ -711,19 +721,21 @@ async fn setup_attempt(
     let cleanup_id = id.clone();
     let cleanup_link = super_link.clone();
     let setup = Setup::new(gate, children)
-        .ready(move |children: Children| async move {
-            // Record spawned worker PIDs *before* awaiting IPC readiness so emergency shutdown
-            // always knows every spawned PID even if startup stalls during handshake.
+        .ready(move |children: Children| {
+            // Execute synchronously when Supervisor constructs the ready future (immediately after
+            // spawning workers, before the future is polled) so emergency shutdown always tracks them.
             let workers: BTreeMap<String, u32> = children
                 .iter()
                 .map(|(role, child)| (role.as_str().to_owned(), child.id()))
                 .collect();
             ready_faults.set_attempt_workers(workers);
-            for wait in readiness {
-                wait.await
-                    .map_err(|_| error("ipc readiness channel closed"))??;
+            async move {
+                for wait in readiness {
+                    wait.await
+                        .map_err(|_| error("ipc readiness channel closed"))??;
+                }
+                Ok(())
             }
-            Ok(())
         })
         .failed(async move {
             let err = failure
@@ -772,7 +784,9 @@ async fn setup_attempt(
             let ns_t0 = Instant::now();
             let ns_for_cleanup = namespace.clone();
             let dir_for_cleanup = dir_path.clone();
+            let guard = CleanupInFlightGuard::enter(attempt_cleanup_flag);
             let ns_res = match tokio::task::spawn_blocking(move || -> io::Result<()> {
+                let _guard = guard;
                 cleanup_namespace(&ns_for_cleanup)?;
                 std::fs::remove_dir_all(&dir_for_cleanup)?;
                 Ok(())
