@@ -751,9 +751,10 @@ abs_dir=$(pwd -P)
 rm -f log.txt.1 log.txt.1.tmp error.txt.1 error.txt.1.tmp
 : > log.txt
 : > error.txt
-nohup caffeinate -dimsu "$abs_dir/demo/super/zig-out/bin/demo" --log-file log.txt "$@" >>log.txt 2>&1 </dev/null &
+nohup "$abs_dir/demo/super/zig-out/bin/demo" --log-file log.txt "$@" >>log.txt 2>&1 </dev/null &
 pid=$!
 printf '%s\n' "$pid" > demo.pid.tmp && mv demo.pid.tmp demo.pid
+nohup caffeinate -dimsu -w "$pid" >/dev/null 2>&1 </dev/null &
 sleep 1
 if ! kill -0 "$pid" 2>/dev/null; then
     echo 'ERROR: demo exited immediately after launch:' >&2

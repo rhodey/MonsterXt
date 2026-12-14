@@ -19,6 +19,8 @@ const CHILD_KILL_TIMEOUT_TICKS: u32 = 5; // 5 active 1s ticks unreapable after S
 const PGROUP_DRAIN_TIMEOUT_TICKS: u32 = 5; // 5 active 1s ticks waiting for child pgroup/lock to clear
 
 const CHILD_SIGTERM_WAIT_MS: u64 = 2_000;
+const CHILD_KILL_RETRY_MS: u64 = 250;
+const CHILD_KILL_ALERT_INTERVAL_MS: u64 = 10_000;
 const DIRECTOR_HB_INTERVAL_MS: u64 = 1_000;
 const INBOUND_IDLE_EVICT_MS: u64 = 15_000;
 const PEER_TX_STALL_MS: u64 = 3_000;
@@ -141,6 +143,8 @@ const SuperNode = struct {
     eof_grace_ticks: u32 = 0,
     kill_wait_ticks: u32 = 0,
     pgroup_drain_ticks: u32 = 0,
+    last_kill_sig_ms: u64 = 0,
+    last_kill_timeout_alert_ms: u64 = 0,
 
     child_fd: ?sys.fd_t = null,
     child_buf: wire.StreamBuf = .{},
@@ -301,6 +305,8 @@ const SuperNode = struct {
         self.eof_grace_ticks = 0;
         self.kill_wait_ticks = 0;
         self.pgroup_drain_ticks = 0;
+        self.last_kill_sig_ms = 0;
+        self.last_kill_timeout_alert_ms = 0;
     }
 
     fn spawnChild(self: *SuperNode) !void {
@@ -411,6 +417,9 @@ const SuperNode = struct {
             if (self.child_state != .killing) {
                 self.child_state = .killing;
                 self.kill_wait_ticks = 0;
+                self.last_slow_tick_ms = now;
+                self.last_kill_sig_ms = now;
+                self.last_kill_timeout_alert_ms = 0;
             }
             return null;
         };
@@ -434,6 +443,7 @@ const SuperNode = struct {
             self.draining_pgid = pid;
             self.child_state = .draining_pgroup;
             self.pgroup_drain_ticks = 0;
+            self.last_slow_tick_ms = now;
         } else {
             self.draining_pgid = 0;
             self.child_state = .idle;
@@ -595,6 +605,9 @@ const SuperNode = struct {
             } else if (self.child_state != .killing) {
                 self.child_state = .killing;
                 self.kill_wait_ticks = 0;
+                self.last_slow_tick_ms = now;
+                self.last_kill_sig_ms = now;
+                self.last_kill_timeout_alert_ms = 0;
             }
         } else if (self.child_state == .draining_pgroup) {
             // Already reaped & SIGKILLed pre-reap; keep draining cleanly without signaling recycled PGIDs.
@@ -1413,6 +1426,94 @@ const SuperNode = struct {
         }
     }
 
+    fn stepChildLifecycle(self: *SuperNode, now: u64) bool {
+        switch (self.child_state) {
+            .running => {
+                if (self.child_pid) |pid| {
+                    if (sys.childExitedPeek(pid)) {
+                        _ = self.beginFinishDeadChild(pid, false, now);
+                    }
+                }
+            },
+            .eof_grace => {
+                if (self.child_pid) |pid| {
+                    if (sys.childExitedPeek(pid)) {
+                        _ = self.beginFinishDeadChild(pid, false, now);
+                    } else if (self.eof_grace_ticks >= CHILD_EOF_GRACE_TICKS) {
+                        const reason = if (self.child_eof_reason.len > 0) self.child_eof_reason else "read_eof";
+                        std.debug.print("[super-{s}-{s}] SuperLink dropped ({s}) — restarting node\n", .{
+                            self.tagPrefix(), self.cfg.id, reason,
+                        });
+                        self.sendWatchdogFault(reason);
+                        const delay = self.nextCrashDelayMs(100);
+                        self.beginKillChild(delay, now);
+                    }
+                } else {
+                    self.child_state = .idle;
+                }
+            },
+            .killing => {
+                if (self.child_pid) |pid| {
+                    if (sys.childExitedPeek(pid)) {
+                        _ = self.beginFinishDeadChild(pid, true, now);
+                    } else if (self.kill_wait_ticks >= CHILD_KILL_TIMEOUT_TICKS) {
+                        if (self.cfg.parent_fd != null) {
+                            std.debug.print("[super-{s}-{s}] child pid={d} unreapable >5s — exiting for director respawn\n", .{
+                                self.tagPrefix(), self.cfg.id, pid,
+                            });
+                            self.sendFault("child_kill_timeout", "child unreapable >5s");
+                            self.fatal_exit = true;
+                            sys.stop_requested.store(true, .release);
+                            return false;
+                        }
+                        if (self.last_kill_timeout_alert_ms == 0 or
+                            (now -| self.last_kill_timeout_alert_ms) >= CHILD_KILL_ALERT_INTERVAL_MS)
+                        {
+                            self.last_kill_timeout_alert_ms = now;
+                            std.debug.print("[super-{s}-{s}] child pid={d} unreapable >5s — continuing SIGKILL retries\n", .{
+                                self.tagPrefix(), self.cfg.id, pid,
+                            });
+                            self.sendFault("child_kill_timeout", "child unreapable >5s");
+                        }
+                        if (self.last_kill_sig_ms == 0 or (now -| self.last_kill_sig_ms) >= CHILD_KILL_RETRY_MS) {
+                            self.last_kill_sig_ms = now;
+                            if (pid > 0) posix.kill(-pid, .KILL) catch {};
+                            sys.killPid(pid, .KILL);
+                        }
+                    } else if (self.last_kill_sig_ms == 0 or (now -| self.last_kill_sig_ms) >= CHILD_KILL_RETRY_MS) {
+                        self.last_kill_sig_ms = now;
+                        if (pid > 0) posix.kill(-pid, .KILL) catch {};
+                        sys.killPid(pid, .KILL);
+                    }
+                } else {
+                    self.child_state = .idle;
+                }
+            },
+            .draining_pgroup => {
+                const pgroup_gone = (self.draining_pgid <= 0) or !sys.processGroupAlive(self.draining_pgid);
+                if (pgroup_gone) {
+                    self.draining_pgid = 0;
+                    self.child_state = .idle;
+                    self.pgroup_drain_ticks = 0;
+                    self.cleanupNodeIpcDirs();
+                    self.sendDirectorHeartbeat(now);
+                } else if (self.pgroup_drain_ticks >= PGROUP_DRAIN_TIMEOUT_TICKS) {
+                    std.debug.print("[super-{s}-{s}] process group {d} still alive >5s — releasing drain wait\n", .{
+                        self.tagPrefix(), self.cfg.id, self.draining_pgid,
+                    });
+                    self.sendFault("pgroup_drain_timeout", "child process group still alive >5s");
+                    self.draining_pgid = 0;
+                    self.child_state = .idle;
+                    self.pgroup_drain_ticks = 0;
+                    self.cleanupNodeIpcDirs();
+                    self.sendDirectorHeartbeat(now);
+                }
+            },
+            .idle => {},
+        }
+        return true;
+    }
+
     fn run(self: *SuperNode) !void {
         // Open UART devices immediately if configured.
         const start_ms = sys.nowMs();
@@ -1450,71 +1551,7 @@ const SuperNode = struct {
             self.maybeRotateLog(now);
 
             // 1. Non-blocking child lifecycle state machine: reap, eof_grace, killing, draining_pgroup, spawn.
-            switch (self.child_state) {
-                .running => {
-                    if (self.child_pid) |pid| {
-                        if (sys.childExitedPeek(pid)) {
-                            _ = self.beginFinishDeadChild(pid, false, now);
-                        }
-                    }
-                },
-                .eof_grace => {
-                    if (self.child_pid) |pid| {
-                        if (sys.childExitedPeek(pid)) {
-                            _ = self.beginFinishDeadChild(pid, false, now);
-                        } else if (self.eof_grace_ticks >= CHILD_EOF_GRACE_TICKS) {
-                            const reason = if (self.child_eof_reason.len > 0) self.child_eof_reason else "read_eof";
-                            std.debug.print("[super-{s}-{s}] SuperLink dropped ({s}) — restarting node\n", .{
-                                self.tagPrefix(), self.cfg.id, reason,
-                            });
-                            self.sendWatchdogFault(reason);
-                            const delay = self.nextCrashDelayMs(100);
-                            self.beginKillChild(delay, now);
-                        }
-                    } else {
-                        self.child_state = .idle;
-                    }
-                },
-                .killing => {
-                    if (self.child_pid) |pid| {
-                        if (sys.childExitedPeek(pid)) {
-                            _ = self.beginFinishDeadChild(pid, true, now);
-                        } else if (self.kill_wait_ticks >= CHILD_KILL_TIMEOUT_TICKS) {
-                            std.debug.print("[super-{s}-{s}] child pid={d} unreapable >5s — exiting for director respawn\n", .{
-                                self.tagPrefix(), self.cfg.id, pid,
-                            });
-                            self.sendFault("child_kill_timeout", "child unreapable >5s");
-                            self.fatal_exit = true;
-                            sys.stop_requested.store(true, .release);
-                            break;
-                        } else {
-                            if (pid > 0) posix.kill(-pid, .KILL) catch {};
-                            sys.killPid(pid, .KILL);
-                        }
-                    } else {
-                        self.child_state = .idle;
-                    }
-                },
-                .draining_pgroup => {
-                    const pgroup_gone = (self.draining_pgid <= 0) or !sys.processGroupAlive(self.draining_pgid);
-                    if (pgroup_gone) {
-                        self.draining_pgid = 0;
-                        self.child_state = .idle;
-                        self.pgroup_drain_ticks = 0;
-                        self.cleanupNodeIpcDirs();
-                        self.sendDirectorHeartbeat(now);
-                    } else if (self.pgroup_drain_ticks >= PGROUP_DRAIN_TIMEOUT_TICKS) {
-                        std.debug.print("[super-{s}-{s}] process group {d} still alive >5s — exiting for director respawn\n", .{
-                            self.tagPrefix(), self.cfg.id, self.draining_pgid,
-                        });
-                        self.sendFault("pgroup_drain_timeout", "child process group still alive >5s");
-                        self.fatal_exit = true;
-                        sys.stop_requested.store(true, .release);
-                        break;
-                    }
-                },
-                .idle => {},
-            }
+            if (!self.stepChildLifecycle(now)) break;
             if (self.child_state == .idle and self.child_pid == null and self.pending_disk_fault != .none and !self.isNodeLockHeld()) {
                 self.applyPendingDiskFault();
             }
@@ -2008,6 +2045,22 @@ pub fn main(init: std.process.Init) !void {
         try init.environ_map.put("MONSTERXT_PI_115200", "1");
     } else {
         _ = init.environ_map.swapRemove("MONSTERXT_PI_115200");
+    }
+
+    if (cfg.parent_fd) |pfd| {
+        if (sys.isParentPipeClosedNow(pfd)) {
+            std.debug.print("[super-{s}-{s}] parent already exited before startup — exiting\n", .{
+                switch (cfg.kind) {
+                    .xt => "xt",
+                    .ft => "ft",
+                },
+                cfg.id,
+            });
+            sys.closeFd(pfd);
+            for (peers.items) |*p| p.deinit(alloc);
+            peers.deinit(alloc);
+            return;
+        }
     }
 
     const bridge_udp = try sys.udpBind(cfg.bridge_bind);
@@ -2921,4 +2974,175 @@ test "rotateLogFileAt rotates oversize log in place to .1 and preserves O_APPEND
 
     try std.testing.expectEqual(@as(isize, 5), c.write(fd, "after", 5));
     try std.testing.expectEqual(@as(?u64, 5), sys.getFileSize(path_z));
+}
+
+test "pgroup_drain_timeout releases wait to idle without fatal exit and resets last_slow_tick_ms" {
+    const gpa = std.testing.allocator;
+    const prev_stop = sys.stop_requested.load(.acquire);
+    defer sys.stop_requested.store(prev_stop, .release);
+    sys.stop_requested.store(false, .release);
+
+    const fault_rx = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sys.closeFd(fault_rx);
+    var sa: posix.sockaddr.in = undefined;
+    var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(fault_rx, @ptrCast(&sa), &slen));
+    const fault_port = std.mem.bigToNative(u16, sa.port);
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{
+            .kind = .xt,
+            .id = "9",
+            .out_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+            .director_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+        },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(21),
+    };
+    defer node.deinit();
+
+    const getpgrp_fn = struct {
+        extern "c" fn getpgrp() sys.pid_t;
+    }.getpgrp;
+
+    // Entering .draining_pgroup or .killing resets last_slow_tick_ms to `now`.
+    node.last_slow_tick_ms = 1_000;
+    node.beginKillChild(1000, 5_500);
+    // Use a separate live dummy child to verify beginKillChild's .killing transition timing.
+    node.child_state = .idle;
+    node.child_pid = null;
+    const sleeper = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const sleeper_pid = sleeper.id orelse return error.SpawnNoPid;
+    node.child_pid = sleeper_pid;
+    node.child_state = .running;
+    node.last_slow_tick_ms = 1_000;
+    node.beginKillChild(1000, 6_000);
+    if (node.child_state == .killing) {
+        try std.testing.expectEqual(@as(u64, 6_000), node.last_slow_tick_ms);
+        try std.testing.expectEqual(@as(u64, 6_000), node.last_kill_sig_ms);
+    }
+    node.stopChildGraceful();
+
+    // Simulate a live pgid (our own pgroup) hitting PGROUP_DRAIN_TIMEOUT_TICKS.
+    node.draining_pgid = getpgrp_fn();
+    node.child_state = .draining_pgroup;
+    node.pgroup_drain_ticks = PGROUP_DRAIN_TIMEOUT_TICKS;
+    try std.testing.expect(node.stepChildLifecycle(10_000));
+    try std.testing.expectEqual(ChildState.idle, node.child_state);
+    try std.testing.expectEqual(@as(sys.pid_t, 0), node.draining_pgid);
+    try std.testing.expectEqual(@as(u32, 0), node.pgroup_drain_ticks);
+    try std.testing.expect(!node.fatal_exit);
+    try std.testing.expect(!sys.stop_requested.load(.acquire));
+
+    var pfd: [1]posix.pollfd = .{.{ .fd = fault_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd, 200);
+    var buf: [512]u8 = undefined;
+    const pkt = sys.udpRecv(fault_rx, &buf) orelse return error.MissingPgroupTimeoutFault;
+    try std.testing.expect(std.mem.indexOf(u8, pkt, "\"kind\":\"pgroup_drain_timeout\"") != null);
+}
+
+test "child_kill_timeout keeps standalone node alive with rate-limited alerts and exits when supervised" {
+    const gpa = std.testing.allocator;
+    const prev_stop = sys.stop_requested.load(.acquire);
+    defer sys.stop_requested.store(prev_stop, .release);
+    sys.stop_requested.store(false, .release);
+
+    const fault_rx = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    defer sys.closeFd(fault_rx);
+    var sa: posix.sockaddr.in = undefined;
+    var slen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), c.getsockname(fault_rx, @ptrCast(&sa), &slen));
+    const fault_port = std.mem.bigToNative(u16, sa.port);
+
+    // Use a stopped child as a stand-in for an unreapable process; verify our throttling & state transitions.
+    // Note: SIGKILL kills even a stopped child, so test the timeout branch when child_pid is a live
+    // child whose pgroup != our pgroup? No — use a forked/spawned child only after verifying we won't
+    // actually kill our own test process; instead use a child that hasn't exited yet and inspect
+    // throttled kill_sig timestamps before timeout, then test timeout with a fresh child.
+    const child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const child_pid = child.id orelse return error.SpawnNoPid;
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{
+            .kind = .xt,
+            .id = "9",
+            .parent_fd = null,
+            .out_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+            .director_addr = .{ .ip = .{ 127, 0, 0, 1 }, .port = fault_port },
+        },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(22),
+    };
+    defer node.deinit();
+
+    // 1. Standalone (parent_fd == null) at kill_wait_ticks == CHILD_KILL_TIMEOUT_TICKS:
+    //    must stay alive, emit rate-limited fault, and throttle SIGKILL retries.
+    node.child_pid = child_pid;
+    node.child_state = .killing;
+    node.kill_wait_ticks = CHILD_KILL_TIMEOUT_TICKS;
+    node.last_kill_sig_ms = 20_000;
+    try std.testing.expect(node.stepChildLifecycle(20_100));
+    try std.testing.expect(!node.fatal_exit);
+    try std.testing.expect(!sys.stop_requested.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 20_100), node.last_kill_timeout_alert_ms);
+    // last_kill_sig_ms must NOT advance within CHILD_KILL_RETRY_MS (250ms).
+    try std.testing.expectEqual(@as(u64, 20_000), node.last_kill_sig_ms);
+
+    var pfd1: [1]posix.pollfd = .{.{ .fd = fault_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd1, 200);
+    var buf: [512]u8 = undefined;
+    const pkt1 = sys.udpRecv(fault_rx, &buf) orelse return error.MissingKillTimeoutFault;
+    try std.testing.expect(std.mem.indexOf(u8, pkt1, "\"kind\":\"child_kill_timeout\"") != null);
+
+    // Next poll within 10s must NOT spam another child_kill_timeout alert.
+    if (node.child_state == .killing) {
+        try std.testing.expect(node.stepChildLifecycle(20_200));
+        try std.testing.expect(sys.udpRecv(fault_rx, &buf) == null);
+    }
+
+    // Wait for the SIGKILLed child or clean it up before testing supervised mode.
+    node.stopChildGraceful();
+
+    // 2. Supervised (parent_fd != null) at kill_wait_ticks == CHILD_KILL_TIMEOUT_TICKS:
+    //    must set fatal_exit and stop_requested.
+    const child2 = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const child2_pid = child2.id orelse return error.SpawnNoPid;
+    node.cfg.parent_fd = 999; // non-null marker; avoid closing bogus fd by clearing in defer
+    defer node.cfg.parent_fd = null;
+    node.child_pid = child2_pid;
+    node.child_state = .killing;
+    node.kill_wait_ticks = CHILD_KILL_TIMEOUT_TICKS;
+    try std.testing.expect(!node.stepChildLifecycle(30_000));
+    try std.testing.expect(node.fatal_exit);
+    try std.testing.expect(sys.stop_requested.load(.acquire));
+    var pfd2: [1]posix.pollfd = .{.{ .fd = fault_rx, .events = posix.POLL.IN, .revents = 0 }};
+    _ = try posix.poll(&pfd2, 200);
+    const pkt2 = sys.udpRecv(fault_rx, &buf) orelse return error.MissingSupervisedKillTimeoutFault;
+    try std.testing.expect(std.mem.indexOf(u8, pkt2, "\"kind\":\"child_kill_timeout\"") != null);
 }

@@ -46,7 +46,6 @@ Sizing notes for 64 MiB WASM RAM at 10,000 CMD/s (`100` batches/s × `100` CMDs/
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `quorum` | Majority (`floor(N/2)+1`) | Custom quorum size. |
 | `election_timeout` | `100` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` and `retryms = max(2, 0.1 × election_timeout)`. Raise when network RTT is high or scheduling pauses cause spurious elections. |
 | `append_timeout` | `200` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
 | `keep.target` | `10,000` | Entries kept after pruning (`>= 2`, or `0` in `Some(Retention { target: 0, .. })` / `None` to disable retention and ignore `trigger`). |

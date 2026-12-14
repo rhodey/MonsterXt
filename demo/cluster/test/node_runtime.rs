@@ -281,7 +281,7 @@ fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
         .build()
         .unwrap();
     let mut called1 = false;
-    finish_parent_process(
+    let in_flight1 = finish_parent_process(
         rt1,
         EmergencyCleanup {
             unreaped_pids: Vec::new(),
@@ -289,6 +289,7 @@ fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
         },
         |_, _| called1 = true,
     );
+    assert!(in_flight1);
     assert!(!called1);
     assert!(dir1.exists());
     drop(guard);
@@ -302,7 +303,7 @@ fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
         .build()
         .unwrap();
     let mut called2 = false;
-    finish_parent_process(
+    let in_flight2 = finish_parent_process(
         rt2,
         EmergencyCleanup {
             unreaped_pids: Vec::new(),
@@ -310,6 +311,7 @@ fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
         },
         |_, _| called2 = true,
     );
+    assert!(!in_flight2);
     assert!(called2);
     assert!(!dir2.exists());
 }

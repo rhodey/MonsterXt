@@ -257,6 +257,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (cfg.parent_fd) |pfd| {
+        if (sys.isParentPipeClosedNow(pfd)) {
+            std.debug.print("[BRIDGE] parent already exited before startup — exiting\n", .{});
+            sys.closeFd(pfd);
+            return;
+        }
+    }
+
     const xt_udp = try sys.udpBind(cfg.xt_bind);
     defer sys.closeFd(xt_udp);
 

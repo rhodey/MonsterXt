@@ -396,6 +396,16 @@ pub fn parentPipeClosed(fd: fd_t, revents: i16) bool {
     return false;
 }
 
+pub fn isParentPipeClosedNow(fd: fd_t) bool {
+    if (fd < 0) return true;
+    var pfd: [1]posix.pollfd = .{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    const ready = posix.poll(&pfd, 0) catch return true;
+    if (ready == 0 and (pfd[0].revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) == 0) {
+        return false;
+    }
+    return parentPipeClosed(fd, pfd[0].revents);
+}
+
 extern "c" fn getpgid(pid: pid_t) pid_t;
 extern "c" fn waitid(idtype: c_int, id: u32, infop: *c.siginfo_t, options: c_int) c_int;
 extern "c" fn flock(fd: fd_t, operation: c_int) c_int;
@@ -446,9 +456,7 @@ pub fn pidInProcessGroup(pid: pid_t, pgid: pid_t) bool {
 
 pub fn processGroupAlive(pgid: pid_t) bool {
     if (pgid <= 0) return false;
-    const rc = c.kill(-pgid, @enumFromInt(0));
-    if (rc == 0) return true;
-    return c.errno(rc) == .PERM;
+    return c.kill(-pgid, @enumFromInt(0)) == 0;
 }
 
 pub fn waitProcessGroupGone(pgid: pid_t, max_ms: u32) bool {
@@ -1127,6 +1135,8 @@ test "LifelinePipe inherit_files, pgid=0, pidInProcessGroup, and waitProcessGrou
     var pfd: [1]posix.pollfd = .{.{ .fd = pipe.rd, .events = posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 0), try posix.poll(&pfd, 0));
     try std.testing.expect(!parentPipeClosed(pipe.rd, pfd[0].revents));
+    try std.testing.expect(!isParentPipeClosedNow(pipe.rd));
+    try std.testing.expect(isParentPipeClosedNow(-1));
 
     var fd_arg_buf: [16]u8 = undefined;
     const fd_arg = try std.fmt.bufPrint(&fd_arg_buf, "{d}", .{pipe.rd});
@@ -1153,6 +1163,7 @@ test "LifelinePipe inherit_files, pgid=0, pidInProcessGroup, and waitProcessGrou
     // Closing the parent write end wakes the child via EOF and lets it exit.
     closeFd(pipe.wr);
     pipe.wr = -1;
+    try std.testing.expect(isParentPipeClosedNow(pipe.rd));
 
     try std.testing.expect(reapBlockingBounded(pid, 2000));
     try std.testing.expect(waitProcessGroupGone(pid, 500));

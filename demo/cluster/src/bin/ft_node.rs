@@ -1253,7 +1253,14 @@ fn main() -> ExitCode {
         Some("procA" | "procB" | "procC" | "apply")
     );
     if is_worker {
-        node_runtime::enable_linux_pdeathsig(libc::SIGKILL);
+        let child = match ChildArgs::parse(&args) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        node_runtime::enable_linux_pdeathsig(libc::SIGKILL, Some(child.parent_fd));
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1265,7 +1272,6 @@ fn main() -> ExitCode {
             }
         };
         let res = rt.block_on(async move {
-            let child = ChildArgs::parse(&args)?;
             LocalSet::new()
                 .run_until(async move {
                     match child.role.as_str() {
@@ -1319,12 +1325,19 @@ fn main() -> ExitCode {
     };
     let (res, exit_code, cleanup) =
         rt.block_on(async move { LocalSet::new().run_until(run_parent(parent_args)).await });
-    finish_parent_process(rt, cleanup, cleanup_ft_namespace_dir);
-    match res {
-        Ok(()) => ExitCode::SUCCESS,
+    let cleanup_in_flight = finish_parent_process(rt, cleanup, cleanup_ft_namespace_dir);
+    let code = match res {
+        Ok(()) => 0,
         Err(err) => {
             eprintln!("Error: {err}");
-            ExitCode::from(exit_code.max(1))
+            exit_code.max(1)
         }
+    };
+    if cleanup_in_flight {
+        // Keep `_data_lock` alive until process exit so the kernel terminates any wedged
+        // `spawn_blocking` IPC cleanup thread atomically with releasing the flock.
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::exit(i32::from(code));
     }
+    ExitCode::from(code)
 }

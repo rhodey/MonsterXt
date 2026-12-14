@@ -1359,6 +1359,7 @@ pub fn main(init: std.process.Init) !void {
         waitNodeLocksReleased(gcs_dir_name, super_slots[0..super_slot_count], has_local_xt, 2_200);
         cleanupDemoTmpDirs(io, has_local_xt);
     }
+    try spawned.ensureTotalCapacity(alloc, 7);
 
     // 1. Spawn flight-bridge (unless --no-xplane headless smoke test).
     var bridge_slot: ?usize = null;
@@ -1370,7 +1371,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk 0;
         };
         bridge_slot = spawned.items.len;
-        try spawned.append(alloc, pid);
+        spawned.appendAssumeCapacity(pid);
     }
 
     // 2. Spawn 3 local Xt super-nodes (unless talking to remote Raspberry Pis).
@@ -1413,7 +1414,7 @@ pub fn main(init: std.process.Init) !void {
                 break :blk 0;
             };
             slot.spawned_idx = spawned.items.len;
-            try spawned.append(alloc, pid);
+            spawned.appendAssumeCapacity(pid);
             super_slots[super_slot_count] = slot;
             super_slot_count += 1;
         }
@@ -1461,7 +1462,7 @@ pub fn main(init: std.process.Init) !void {
                 break :blk 0;
             };
             slot.spawned_idx = spawned.items.len;
-            try spawned.append(alloc, pid);
+            spawned.appendAssumeCapacity(pid);
             super_slots[super_slot_count] = slot;
             super_slot_count += 1;
         }

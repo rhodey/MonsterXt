@@ -120,17 +120,19 @@ pub fn setup_process_group() -> io::Result<()> {
     Ok(())
 }
 
-pub fn enable_linux_pdeathsig(sig: libc::c_int) {
+pub fn enable_linux_pdeathsig(sig: libc::c_int, parent_fd: Option<RawFd>) {
     #[cfg(target_os = "linux")]
     unsafe {
         let ppid_before = libc::getppid();
-        if libc::prctl(libc::PR_SET_PDEATHSIG, sig) == 0 && libc::getppid() != ppid_before {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, sig) == 0
+            && (libc::getppid() != ppid_before || parent_fd.is_some_and(is_fd_closed_nonblock))
+        {
             libc::raise(sig);
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = sig;
+        let _ = (sig, parent_fd);
     }
 }
 
@@ -362,10 +364,10 @@ pub fn acquire_exclusive_lock(lock_path: &Path) -> io::Result<File> {
 /// any fallback IPC cleanup so `isFileFlocked` accurately reflects process lifetime.
 pub fn prepare_parent_process(lock_path: &Path, parent_fd: Option<RawFd>) -> io::Result<File> {
     setup_process_group()?;
+    enable_linux_pdeathsig(libc::SIGTERM, parent_fd);
     if let Some(pfd) = parent_fd {
         spawn_parent_lifeline_watcher(pfd, PARENT_HARD_SHUTDOWN_DEADLINE)?;
     }
-    enable_linux_pdeathsig(libc::SIGTERM);
     acquire_exclusive_lock(lock_path)
 }
 
@@ -642,7 +644,8 @@ pub fn create_attempt_ipc_dir(
 
 /// Complete parent process teardown after `LocalSet::run_until` has dropped all Tokio tasks and
 /// `tokio::process::Child` handles, while the exclusive node flock is still held in `main()`.
-pub fn finish_parent_process<F>(rt: Runtime, mut cleanup: EmergencyCleanup, cleanup_ns: F)
+/// Returns `true` if a `spawn_blocking` IPC cleanup task is still in flight after `rt.shutdown_timeout()`.
+pub fn finish_parent_process<F>(rt: Runtime, mut cleanup: EmergencyCleanup, cleanup_ns: F) -> bool
 where
     F: FnOnce(&Path, &str),
 {
@@ -652,12 +655,14 @@ where
     }
     reap_remaining_children_until(reap_deadline);
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-    if let Some(ipc) = cleanup.active_ipc.take()
-        && !ipc.cleanup_in_flight.load(Ordering::Acquire)
-    {
+    if let Some(ipc) = cleanup.active_ipc.take() {
+        if ipc.cleanup_in_flight.load(Ordering::Acquire) {
+            return true;
+        }
         cleanup_ns(&ipc.dir, &ipc.prefix);
         let _ = std::fs::remove_dir_all(&ipc.dir);
     }
+    false
 }
 
 pub fn endpoints(role: &str) -> (String, String) {
