@@ -23,11 +23,11 @@ use monsterxt_demo_cluster::{
     },
     node_runtime::{
         self, ActiveIpc, ActiveIpcSlot, CleanupInFlightGuard, CloseOutcome, EmergencyCleanup,
-        NODES, ParentArgs, WORKER_DRAIN_DELAY, WorkerFaultController, create_attempt_ipc_dir,
-        disconnect_error_message, endpoints, fatal_exit_code, finish_parent_process,
-        finish_parent_shutdown, finish_worker_owner, forward_ipc_to_worker, parse_parent_args,
-        pi_115200_enabled, prepare_parent_process, record_attempt_is_crash_loop,
-        remove_dir_all_ignore_not_found, run_health_loop,
+        NODES, ParentArgs, WORKER_DRAIN_DELAY, WorkerFaultController, cleanup_failed_attempt_ipc,
+        cleanup_prev_active_ipc, create_attempt_ipc_dir, disconnect_error_message, endpoints,
+        fatal_exit_code, finish_parent_process, finish_parent_shutdown, finish_worker_owner,
+        forward_ipc_to_worker, parse_parent_args, pi_115200_enabled, prepare_parent_process,
+        record_attempt_is_crash_loop, remove_dir_all_ignore_not_found, run_health_loop,
     },
     protocol::{
         FaultInject, NodeToSim, PollXtReply, SamplePayload, decode_sample_wire, encode_imu_sample,
@@ -425,13 +425,16 @@ struct AttemptHandles {
     health_notify: Rc<Notify>,
 }
 
-fn cleanup_xt_namespace_dir(dir: &Path, prefix: &str) {
+fn cleanup_xt_namespace_dir(dir: &Path, prefix: &str) -> io::Result<()> {
     let ns = IpcNamespace {
         directory: dir.to_owned(),
         prefix: prefix.to_owned(),
     };
-    let _ = cleanup_namespace(&ns);
-    let _ = std::fs::remove_dir_all(dir);
+    let ns_res = cleanup_namespace(&ns);
+    let dir_res = remove_dir_all_ignore_not_found(dir);
+    ns_res?;
+    dir_res?;
+    Ok(())
 }
 
 async fn setup_attempt(
@@ -466,19 +469,9 @@ async fn setup_attempt(
         health_notify.notify_one();
         return Err(error("hot crash-restart loop"));
     }
-    let prev_ipc = active_ipc.borrow().clone();
-    if let Some(prev) = prev_ipc
-        && !prev
-            .cleanup_in_flight
-            .load(std::sync::atomic::Ordering::Acquire)
-    {
-        let guard = CleanupInFlightGuard::enter(prev.cleanup_in_flight);
-        let _ = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            cleanup_xt_namespace_dir(&prev.dir, &prev.prefix);
-        })
-        .await;
-        *active_ipc.borrow_mut() = None;
+    if let Err(err) = cleanup_prev_active_ipc(&active_ipc, cleanup_xt_namespace_dir).await {
+        eprintln!("[{id}/supervisor] previous IPC cleanup failed: {err}");
+        return Err(Error::from(err));
     }
 
     let (dir_path, shm_prefix) = create_attempt_ipc_dir("mxt-demo", "mxtd", &id)?;
@@ -488,7 +481,7 @@ async fn setup_attempt(
     };
     let attempt_ipc = ActiveIpc::new(dir_path.clone(), shm_prefix.clone());
     let attempt_cleanup_flag = attempt_ipc.cleanup_in_flight.clone();
-    *active_ipc.borrow_mut() = Some(attempt_ipc);
+    *active_ipc.borrow_mut() = Some(attempt_ipc.clone());
     fault_ctrl.on_workers_reaped();
 
     let construction = (|| -> Result<_> {
@@ -561,13 +554,14 @@ async fn setup_attempt(
     let (endpoints_list, senders, lifetime, children, gate, driver) = match construction {
         Ok(res) => res,
         Err(failure) => {
-            let guard = CleanupInFlightGuard::enter(attempt_cleanup_flag);
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                cleanup_xt_namespace_dir(&dir_path, &shm_prefix);
-            })
-            .await;
-            *active_ipc.borrow_mut() = None;
+            if let Err(err) =
+                cleanup_failed_attempt_ipc(&active_ipc, &attempt_ipc, cleanup_xt_namespace_dir)
+                    .await
+            {
+                eprintln!(
+                    "[{id}/supervisor] warning: failed-attempt IPC cleanup failed (keeping active_ipc): {err}"
+                );
+            }
             return Err(failure);
         }
     };
@@ -715,16 +709,12 @@ async fn setup_attempt(
             drop(lifetime);
             let drain_ms = cleanup_t0.elapsed().as_millis();
             let ns_t0 = Instant::now();
-            let ns_for_cleanup = namespace.clone();
-            let dir_for_cleanup = dir_path.clone();
+            let prefix_for_cleanup = namespace.prefix;
+            let dir_for_cleanup = dir_path;
             let guard = CleanupInFlightGuard::enter(attempt_cleanup_flag);
             let ns_res = match tokio::task::spawn_blocking(move || -> io::Result<()> {
                 let _guard = guard;
-                let ns_res = cleanup_namespace(&ns_for_cleanup);
-                let dir_res = remove_dir_all_ignore_not_found(&dir_for_cleanup);
-                ns_res?;
-                dir_res?;
-                Ok(())
+                cleanup_xt_namespace_dir(&dir_for_cleanup, &prefix_for_cleanup)
             })
             .await
             {

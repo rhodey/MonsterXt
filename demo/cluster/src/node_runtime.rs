@@ -650,12 +650,76 @@ pub fn remove_dir_all_ignore_not_found(path: &Path) -> io::Result<()> {
     }
 }
 
+pub async fn cleanup_prev_active_ipc<F>(
+    active_ipc: &ActiveIpcSlot,
+    cleanup_fn: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&Path, &str) -> io::Result<()> + Send + 'static,
+{
+    let Some(prev) = active_ipc.borrow().clone() else {
+        return Ok(());
+    };
+    if prev.cleanup_in_flight.load(Ordering::Acquire) {
+        return Err(io::Error::other(format!(
+            "previous IPC cleanup still in flight for {}",
+            prev.dir.display()
+        )));
+    }
+    let guard = CleanupInFlightGuard::enter(prev.cleanup_in_flight.clone());
+    let dir = prev.dir.clone();
+    let prefix = prev.prefix.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        cleanup_fn(&dir, &prefix)
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            *active_ipc.borrow_mut() = None;
+            Ok(())
+        }
+        Ok(Err(err)) => Err(err),
+        Err(join_err) => Err(io::Error::other(format!(
+            "previous IPC cleanup task failed: {join_err}"
+        ))),
+    }
+}
+
+pub async fn cleanup_failed_attempt_ipc<F>(
+    active_ipc: &ActiveIpcSlot,
+    attempt_ipc: &ActiveIpc,
+    cleanup_fn: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&Path, &str) -> io::Result<()> + Send + 'static,
+{
+    let guard = CleanupInFlightGuard::enter(attempt_ipc.cleanup_in_flight.clone());
+    let dir = attempt_ipc.dir.clone();
+    let prefix = attempt_ipc.prefix.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        cleanup_fn(&dir, &prefix)
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            *active_ipc.borrow_mut() = None;
+            Ok(())
+        }
+        Ok(Err(err)) => Err(err),
+        Err(join_err) => Err(io::Error::other(format!(
+            "failed-attempt IPC cleanup task failed: {join_err}"
+        ))),
+    }
+}
+
 /// Complete parent process teardown after `LocalSet::run_until` has dropped all Tokio tasks and
 /// `tokio::process::Child` handles, while the exclusive node flock is still held in `main()`.
 /// Returns `true` if a `spawn_blocking` IPC cleanup task is still in flight after `rt.shutdown_timeout()`.
 pub fn finish_parent_process<F>(rt: Runtime, mut cleanup: EmergencyCleanup, cleanup_ns: F) -> bool
 where
-    F: FnOnce(&Path, &str),
+    F: FnOnce(&Path, &str) -> io::Result<()>,
 {
     let reap_deadline = Instant::now() + Duration::from_millis(150);
     if !cleanup.unreaped_pids.is_empty() {
@@ -667,8 +731,13 @@ where
         if ipc.cleanup_in_flight.load(Ordering::Acquire) {
             return true;
         }
-        cleanup_ns(&ipc.dir, &ipc.prefix);
-        let _ = remove_dir_all_ignore_not_found(&ipc.dir);
+        if let Err(err) = cleanup_ns(&ipc.dir, &ipc.prefix) {
+            eprintln!(
+                "[node_runtime] emergency IPC cleanup failed for {} ({}): {err}",
+                ipc.dir.display(),
+                ipc.prefix
+            );
+        }
     }
     false
 }

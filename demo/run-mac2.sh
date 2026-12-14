@@ -45,8 +45,10 @@ esac
 remote_rel="dev/nitro/monsterxt"
 
 remote_stop_previous() {
-    ssh $ssh_opts -- "$host" sh -s -- "$remote_rel" <<'EOF'
+    _stop_mode=${1:-0}
+    ssh $ssh_opts -- "$host" sh -s -- "$remote_rel" "$_stop_mode" <<'EOF'
 set -eu
+stop_mode=$2
 cd "$HOME/$1" 2>/dev/null || exit 0
 abs_dir=$(pwd -P)
 esc_dir=$(printf '%s' "$abs_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')
@@ -57,11 +59,14 @@ demo_pat="^${esc_dir}/demo/super/zig-out/bin/demo([[:space:]]|$)"
 zig_pat="^${esc_dir}/demo/super/zig-out/bin/(demo|super-node|flight-bridge)([[:space:]]|$)"
 rust_pat="^${esc_dir}/demo/cluster/target/release/(xt-node|ft-node)([[:space:]]|$)"
 
+had_prev=0
 pid=""
 if [ -f demo.pid ]; then
+    had_prev=1
     pid=$(tr -dc '0-9' < demo.pid || true)
 fi
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -Eq "$pid_pat"; then
+    had_prev=1
     echo "Stopping previous detached demo (pid=$pid)..."
     kill -TERM "$pid" 2>/dev/null || true
     i=0
@@ -79,6 +84,7 @@ if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/n
 fi
 
 if pgrep -f "$demo_pat" >/dev/null 2>&1; then
+    had_prev=1
     echo "Stopping previous detached demo (found via pgrep)..."
     pkill -TERM -f "$demo_pat" 2>/dev/null || true
     i=0
@@ -93,6 +99,10 @@ if pgrep -f "$demo_pat" >/dev/null 2>&1; then
         echo "Demo (pgrep) did not exit within 12s; sending SIGKILL..."
         pkill -KILL -f "$demo_pat" 2>/dev/null || true
     fi
+fi
+
+if pgrep -f "$zig_pat" >/dev/null 2>&1 || pgrep -f "$rust_pat" >/dev/null 2>&1; then
+    had_prev=1
 fi
 
 # Allow children up to 3.5s to finish self-teardown via LifelinePipe (pausing X-Plane and
@@ -126,10 +136,14 @@ if pgrep -f "$zig_pat" >/dev/null 2>&1 || pgrep -f "$rust_pat" >/dev/null 2>&1; 
     pgrep -fl "$rust_pat" >&2 || true
     exit 1
 fi
-if [ -x ./demo/super/zig-out/bin/demo ] && ./demo/super/zig-out/bin/demo --cleanup-tmp >/dev/null 2>&1; then
-    :
-else
-    rm -rf /tmp/mxt-demo-* /tmp/mft-demo-* /tmp/mxt-gcs-* 2>/dev/null || true
+if [ -x ./demo/super/zig-out/bin/demo ]; then
+    if ! ./demo/super/zig-out/bin/demo --cleanup-tmp >/dev/null; then
+        echo "ERROR: ./demo/super/zig-out/bin/demo --cleanup-tmp failed; keeping demo.pid" >&2
+        exit 1
+    fi
+elif [ "$stop_mode" -eq 1 ] || [ "$had_prev" -eq 1 ]; then
+    echo "ERROR: ./demo/super/zig-out/bin/demo is missing; cannot run --cleanup-tmp" >&2
+    exit 1
 fi
 rm -f demo.pid
 EOF
@@ -498,7 +512,7 @@ if [ "$stop_mode" -eq 1 ]; then
     fi
     echo "Stopping detached demo on $host..."
     stop_rc=0
-    remote_stop_previous || stop_rc=$?
+    remote_stop_previous 1 || stop_rc=$?
     echo "Fetching logs from $host into $caller_pwd..."
     fetch_host_rc=0
     present=$(ssh $ssh_opts -- "$host" sh -s -- "$remote_rel" "$local_host" "$local_pwd" <<'EOF'
@@ -666,7 +680,7 @@ echo "Validating demo options ($*)..."
 "$root/demo/super/zig-out/bin/demo" --check-args "$@"
 
 echo "Stopping any previous demo run on $host before syncing binaries..."
-remote_stop_previous
+remote_stop_previous 0
 
 if [ "$pi_mode" -eq 1 ]; then
     echo "Stopping any previous Xt super-nodes on pi1/pi2/pi3 before syncing binaries..."

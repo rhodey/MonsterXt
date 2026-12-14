@@ -1084,18 +1084,34 @@ fn cleanupDemoTmpDirsWith(
     var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
     defer tmp.close(io);
 
+    var batch: sys.DirNameBatch = .{};
+
     // Pass 1: clean unlocked `mxt-gcs-*` dirs and detect if any active Ft cluster holds a lock.
-    {
+    for (0..32) |pass_idx| {
+        batch.reset();
         var it = tmp.iterate();
         while (it.next(io) catch null) |entry| {
             if (!std.mem.startsWith(u8, entry.name, gcs_prefix)) continue;
             if (gcsDirHasActiveLock(entry.name)) {
                 ft_locked = true;
-                std.debug.print("[demo] warning: skipping /tmp/{s} (active Ft flock held)\n", .{entry.name});
+                if (pass_idx == 0) {
+                    std.debug.print("[demo] warning: skipping /tmp/{s} (active Ft flock held)\n", .{entry.name});
+                }
                 continue;
             }
-            tmp.deleteTree(io, entry.name) catch {};
+            if (!batch.push(entry.name)) {
+                if (batch.truncated) break;
+            }
         }
+        if (batch.count == 0) break;
+
+        var deleted_in_pass: usize = 0;
+        for (0..batch.count) |idx| {
+            if (tmp.deleteTree(io, batch.slice(idx))) |_| {
+                deleted_in_pass += 1;
+            } else |_| {}
+        }
+        if (deleted_in_pass == 0) break;
     }
 
     if (include_local_xt and !xt_locked) {
@@ -1106,12 +1122,27 @@ fn cleanupDemoTmpDirsWith(
     }
 
     // Pass 2: clean unlocked IPC tempdirs (never unlink `/tmp/mxt-lock-xt-*.lock` so flock inode stays stable).
-    var it = tmp.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (include_local_xt and !xt_locked and std.mem.startsWith(u8, entry.name, xt_dir_prefix)) {
-            tmp.deleteTree(io, entry.name) catch {};
-        } else if (!ft_locked and std.mem.startsWith(u8, entry.name, ft_dir_prefix)) {
-            tmp.deleteTree(io, entry.name) catch {};
+    if ((include_local_xt and !xt_locked) or !ft_locked) {
+        for (0..32) |_| {
+            batch.reset();
+            var it = tmp.iterate();
+            while (it.next(io) catch null) |entry| {
+                const match = (include_local_xt and !xt_locked and std.mem.startsWith(u8, entry.name, xt_dir_prefix)) or
+                    (!ft_locked and std.mem.startsWith(u8, entry.name, ft_dir_prefix));
+                if (!match) continue;
+                if (!batch.push(entry.name)) {
+                    if (batch.truncated) break;
+                }
+            }
+            if (batch.count == 0) break;
+
+            var deleted_in_pass: usize = 0;
+            for (0..batch.count) |idx| {
+                if (tmp.deleteTree(io, batch.slice(idx))) |_| {
+                    deleted_in_pass += 1;
+                } else |_| {}
+            }
+            if (deleted_in_pass == 0) break;
         }
     }
 }
@@ -3760,4 +3791,81 @@ test "isXtTelemetryLive requires a live flight-bridge unless in --no-xplane mode
     try std.testing.expect(!isXtTelemetryLive(false, true, true, true));
     try std.testing.expect(isXtTelemetryLive(false, true, true, false));
     try std.testing.expect(isXtTelemetryLive(true, false, false, true));
+}
+
+test "cleanupDemoTmpDirs removes >128 IPC dirs across batches while keeping locked gcs dir" {
+    const io = std.testing.io;
+    const pid = std.c.getpid();
+    var tmp = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    defer tmp.close(io);
+
+    var gcs_pfx_buf: [48]u8 = undefined;
+    const gcs_pfx = try std.fmt.bufPrint(&gcs_pfx_buf, "mxt-gcs-btest-{d}-", .{pid});
+    var xt_pfx_buf: [48]u8 = undefined;
+    const xt_pfx = try std.fmt.bufPrint(&xt_pfx_buf, "mxt-demo-btest-{d}-", .{pid});
+    var ft_pfx_buf: [48]u8 = undefined;
+    const ft_pfx = try std.fmt.bufPrint(&ft_pfx_buf, "mft-demo-btest-{d}-", .{pid});
+
+    // 1. Create 1 locked gcs dir + 10 unlocked gcs dirs.
+    var locked_dir_buf: [64]u8 = undefined;
+    const locked_dir = try std.fmt.bufPrint(&locked_dir_buf, "{s}locked", .{gcs_pfx});
+    try tmp.createDirPath(io, locked_dir);
+    defer tmp.deleteTree(io, locked_dir) catch {};
+
+    var lock_path_buf: [128]u8 = @splat(0);
+    const lock_path_s = try std.fmt.bufPrint(lock_path_buf[0 .. lock_path_buf.len - 1], "/tmp/{s}/1.lock", .{locked_dir});
+    lock_path_buf[lock_path_s.len] = 0;
+    const lock_path_z: [:0]const u8 = lock_path_buf[0..lock_path_s.len :0];
+    const lock_fd = try posix.openat(posix.AT.FDCWD, lock_path_z, .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .CLOEXEC = true,
+    }, 0o644);
+    defer sys.closeFd(lock_fd);
+    const flock_fn = struct {
+        extern "c" fn flock(fd: sys.fd_t, op: c_int) c_int;
+    }.flock;
+    try std.testing.expectEqual(@as(c_int, 0), flock_fn(lock_fd, 2 | 4));
+
+    const gcs_unlocked_count: usize = 10;
+    var name_buf: [64]u8 = undefined;
+    for (0..gcs_unlocked_count) |idx| {
+        const dname = try std.fmt.bufPrint(&name_buf, "{s}u{d:0>3}", .{ gcs_pfx, idx });
+        try tmp.createDirPath(io, dname);
+    }
+    defer {
+        for (0..gcs_unlocked_count) |idx| {
+            const dname = std.fmt.bufPrint(&name_buf, "{s}u{d:0>3}", .{ gcs_pfx, idx }) catch break;
+            tmp.deleteTree(io, dname) catch {};
+        }
+    }
+
+    // 2. Create 150 matching xt IPC dirs (>128 batch cap).
+    const xt_dir_count: usize = 150;
+    for (0..xt_dir_count) |idx| {
+        const dname = try std.fmt.bufPrint(&name_buf, "{s}{d:0>3}", .{ xt_pfx, idx });
+        try tmp.createDirPath(io, dname);
+    }
+    defer {
+        for (0..xt_dir_count) |idx| {
+            const dname = std.fmt.bufPrint(&name_buf, "{s}{d:0>3}", .{ xt_pfx, idx }) catch break;
+            tmp.deleteTree(io, dname) catch {};
+        }
+    }
+
+    cleanupDemoTmpDirsWith(io, true, gcs_pfx, xt_pfx, ft_pfx);
+
+    // Locked gcs dir survives.
+    var locked_kept = try tmp.openDir(io, locked_dir, .{});
+    locked_kept.close(io);
+
+    // All 10 unlocked gcs dirs and all 150 xt dirs are removed.
+    for (0..gcs_unlocked_count) |idx| {
+        const dname = try std.fmt.bufPrint(&name_buf, "{s}u{d:0>3}", .{ gcs_pfx, idx });
+        try std.testing.expectError(error.FileNotFound, tmp.openDir(io, dname, .{}));
+    }
+    for (0..xt_dir_count) |idx| {
+        const dname = try std.fmt.bufPrint(&name_buf, "{s}{d:0>3}", .{ xt_pfx, idx });
+        try std.testing.expectError(error.FileNotFound, tmp.openDir(io, dname, .{}));
+    }
 }

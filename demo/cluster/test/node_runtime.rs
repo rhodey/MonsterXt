@@ -1,24 +1,29 @@
 use bytes::Bytes;
 use monsterxt_demo_cluster::{
     node_runtime::{
-        ActiveIpc, CleanupInFlightGuard, CloseOutcome, EXIT_CLOSE_TIMEOUT, EXIT_CRASH_LOOP,
-        EXIT_HEALTH_TIMEOUT, EXIT_LINK_IO, EXIT_POLL_TIMEOUT, EmergencyCleanup,
-        WorkerFaultController, acquire_exclusive_lock, emergency_kill_and_reap_pids,
-        fatal_exit_code, finish_parent_process, finish_parent_shutdown, finish_worker_owner,
-        forward_ipc_to_worker, is_fd_closed_nonblock, parse_parent_args,
-        reap_remaining_children_until, record_attempt_is_crash_loop,
-        remove_dir_all_ignore_not_found, spawn_parent_lifeline_watcher,
+        ActiveIpc, ActiveIpcSlot, CleanupInFlightGuard, CloseOutcome, EXIT_CLOSE_TIMEOUT,
+        EXIT_CRASH_LOOP, EXIT_HEALTH_TIMEOUT, EXIT_LINK_IO, EXIT_POLL_TIMEOUT, EmergencyCleanup,
+        WorkerFaultController, acquire_exclusive_lock, cleanup_failed_attempt_ipc,
+        cleanup_prev_active_ipc, emergency_kill_and_reap_pids, fatal_exit_code,
+        finish_parent_process, finish_parent_shutdown, finish_worker_owner, forward_ipc_to_worker,
+        is_fd_closed_nonblock, parse_parent_args, reap_remaining_children_until,
+        record_attempt_is_crash_loop, remove_dir_all_ignore_not_found,
+        spawn_parent_lifeline_watcher,
     },
     protocol::FaultInject,
     superlink::{DisconnectReason, SuperLink},
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     io,
     os::fd::AsRawFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -288,7 +293,10 @@ fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
             unreaped_pids: Vec::new(),
             active_ipc: Some(ipc1),
         },
-        |_, _| called1 = true,
+        |_, _| {
+            called1 = true;
+            Ok(())
+        },
     );
     assert!(in_flight1);
     assert!(!called1);
@@ -310,7 +318,10 @@ fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
             unreaped_pids: Vec::new(),
             active_ipc: Some(ipc2),
         },
-        |_, _| called2 = true,
+        |dir, _| {
+            called2 = true;
+            remove_dir_all_ignore_not_found(dir)
+        },
     );
     assert!(!in_flight2);
     assert!(called2);
@@ -392,4 +403,80 @@ async fn finish_parent_shutdown_skips_close_when_driver_done_and_drains_superlin
             drop(b);
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_prev_active_ipc_clears_slot_on_ok() {
+    let dir = PathBuf::from("/tmp/mxt-test-prev-ok");
+    let ipc = ActiveIpc::new(dir, "mxtd1_ok_".to_owned());
+    let flag = ipc.cleanup_in_flight.clone();
+    let slot: ActiveIpcSlot = Rc::new(RefCell::new(Some(ipc)));
+
+    let res = cleanup_prev_active_ipc(&slot, move |d, p| {
+        assert_eq!(d, Path::new("/tmp/mxt-test-prev-ok"));
+        assert_eq!(p, "mxtd1_ok_");
+        Ok(())
+    })
+    .await;
+
+    assert!(res.is_ok());
+    assert!(slot.borrow().is_none());
+    assert!(!flag.load(Ordering::Acquire));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_prev_active_ipc_preserves_slot_on_err_until_retry_succeeds() {
+    let dir = PathBuf::from("/tmp/mxt-test-prev-retry");
+    let ipc = ActiveIpc::new(dir, "mxtd1_retry_".to_owned());
+    let flag = ipc.cleanup_in_flight.clone();
+    let slot: ActiveIpcSlot = Rc::new(RefCell::new(Some(ipc)));
+
+    let first = cleanup_prev_active_ipc(&slot, |_, _| Err(io::Error::other("transient"))).await;
+    assert!(first.is_err());
+    assert!(slot.borrow().is_some());
+    assert!(!flag.load(Ordering::Acquire));
+
+    let second = cleanup_prev_active_ipc(&slot, |_, _| Ok(())).await;
+    assert!(second.is_ok());
+    assert!(slot.borrow().is_none());
+    assert!(!flag.load(Ordering::Acquire));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_prev_active_ipc_errs_without_invoking_when_in_flight() {
+    let dir = PathBuf::from("/tmp/mxt-test-prev-inflight");
+    let ipc = ActiveIpc::new(dir, "mxtd1_busy_".to_owned());
+    ipc.cleanup_in_flight.store(true, Ordering::Release);
+    let slot: ActiveIpcSlot = Rc::new(RefCell::new(Some(ipc)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+
+    let res = cleanup_prev_active_ipc(&slot, move |_, _| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .await;
+
+    assert!(res.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(slot.borrow().is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_failed_attempt_ipc_preserves_on_err_and_clears_on_ok() {
+    let dir = PathBuf::from("/tmp/mxt-test-attempt");
+    let attempt = ActiveIpc::new(dir, "mxtd1_attempt_".to_owned());
+    let flag = attempt.cleanup_in_flight.clone();
+    let slot: ActiveIpcSlot = Rc::new(RefCell::new(Some(attempt.clone())));
+
+    let fail_res =
+        cleanup_failed_attempt_ipc(&slot, &attempt, |_, _| Err(io::Error::other("busy"))).await;
+    assert!(fail_res.is_err());
+    assert!(slot.borrow().is_some());
+    assert!(!flag.load(Ordering::Acquire));
+
+    let ok_res = cleanup_failed_attempt_ipc(&slot, &attempt, |_, _| Ok(())).await;
+    assert!(ok_res.is_ok());
+    assert!(slot.borrow().is_none());
+    assert!(!flag.load(Ordering::Acquire));
 }

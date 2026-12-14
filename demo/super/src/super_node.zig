@@ -288,14 +288,32 @@ const SuperNode = struct {
             .ft => "mft-demo-",
         };
         const pfx = std.fmt.bufPrint(&pfx_buf, "{s}{s}-", .{ tag, self.cfg.id }) catch return;
-        var tmp = std.Io.Dir.openDirAbsolute(self.io, "/tmp", .{ .iterate = true }) catch return;
-        defer tmp.close(self.io);
-        var it = tmp.iterate();
-        while (it.next(self.io) catch null) |entry| {
-            if (std.mem.startsWith(u8, entry.name, pfx)) {
-                tmp.deleteTree(self.io, entry.name) catch {};
+        if (std.Io.Dir.openDirAbsolute(self.io, "/tmp", .{ .iterate = true })) |opened_tmp| {
+            var tmp = opened_tmp;
+            defer tmp.close(self.io);
+
+            var batch: sys.DirNameBatch = .{};
+            for (0..32) |_| {
+                batch.reset();
+                var it = tmp.iterate();
+                while (it.next(self.io) catch null) |entry| {
+                    if (!std.mem.startsWith(u8, entry.name, pfx)) continue;
+                    if (!batch.push(entry.name)) {
+                        if (batch.truncated) break;
+                    }
+                }
+                if (batch.count == 0) break;
+
+                var deleted_in_pass: usize = 0;
+                for (0..batch.count) |idx| {
+                    if (tmp.deleteTree(self.io, batch.slice(idx))) |_| {
+                        deleted_in_pass += 1;
+                    } else |_| {}
+                }
+                if (deleted_in_pass == 0) break;
             }
-        }
+        } else |_| {}
+
         var shm_pfx_buf: [32]u8 = undefined;
         const shm_tag: []const u8 = switch (self.cfg.kind) {
             .xt => "mxtd",

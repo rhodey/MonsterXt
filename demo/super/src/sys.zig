@@ -819,6 +819,45 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
 extern "c" fn shm_unlink(name: [*:0]const u8) c_int;
 extern "c" fn shm_open(name: [*:0]const u8, oflag: c_int, ...) c_int;
 
+/// Fixed stack buffer collecting directory entry names during a single read-only `Dir.iterate()`
+/// pass so `/tmp` is never mutated while `getdirentries`/`readdir` is advancing.
+pub const DirNameBatch = struct {
+    names_buf: [8192]u8 = undefined,
+    offsets: [128]u16 = undefined,
+    lens: [128]u16 = undefined,
+    count: usize = 0,
+    used: usize = 0,
+    truncated: bool = false,
+
+    pub fn reset(self: *DirNameBatch) void {
+        self.count = 0;
+        self.used = 0;
+        self.truncated = false;
+    }
+
+    pub fn push(self: *DirNameBatch, name: []const u8) bool {
+        if (name.len == 0 or name.len > self.names_buf.len or name.len > std.math.maxInt(u16)) {
+            return false;
+        }
+        if (self.count >= self.offsets.len or self.used + name.len > self.names_buf.len) {
+            self.truncated = true;
+            return false;
+        }
+        @memcpy(self.names_buf[self.used .. self.used + name.len], name);
+        self.offsets[self.count] = @intCast(self.used);
+        self.lens[self.count] = @intCast(name.len);
+        self.used += name.len;
+        self.count += 1;
+        return true;
+    }
+
+    pub fn slice(self: *const DirNameBatch, idx: usize) []const u8 {
+        const off: usize = self.offsets[idx];
+        const len: usize = self.lens[idx];
+        return self.names_buf[off .. off + len];
+    }
+};
+
 /// On macOS, sweep iceoryx2 `/tmp/<prefix>*.shm_state` trampolines and unlink
 /// their underlying POSIX shared-memory objects. No-op on non-macOS platforms.
 pub fn cleanupShmPrefix(io: std.Io, prefix: []const u8) void {
@@ -827,55 +866,72 @@ pub fn cleanupShmPrefix(io: std.Io, prefix: []const u8) void {
 
     var tmp = std.Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = true }) catch return;
     defer tmp.close(io);
-    var it = tmp.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (!std.mem.startsWith(u8, entry.name, prefix) or
-            !std.mem.endsWith(u8, entry.name, ".shm_state"))
-        {
-            continue;
-        }
-        var should_delete = false;
-        if (tmp.openFile(io, entry.name, .{})) |file| {
-            defer file.close(io);
-            var buf: [33]u8 = @splat(0);
-            var n: usize = 0;
-            var read_ok = true;
-            while (n < buf.len) {
-                const n_raw = c.read(file.handle, buf[n..].ptr, buf.len - n);
-                if (n_raw > 0) {
-                    n += @intCast(n_raw);
-                    continue;
-                }
-                if (n_raw == 0) break;
-                if (c.errno(n_raw) == .INTR) continue;
-                read_ok = false;
-                break;
+
+    var batch: DirNameBatch = .{};
+    for (0..32) |_| {
+        batch.reset();
+        var it = tmp.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, prefix) or
+                !std.mem.endsWith(u8, entry.name, ".shm_state"))
+            {
+                continue;
             }
-            if (read_ok) {
-                var unlinked_ok = true;
-                if (n > 0) {
-                    const nul = std.mem.indexOfScalar(u8, buf[0..n], 0) orelse @min(n, 32);
-                    if (nul > 0) {
-                        buf[nul] = 0;
-                        while (true) {
-                            const rc = shm_unlink(@ptrCast(&buf));
-                            if (rc == 0) break;
-                            const err = c.errno(rc);
-                            if (err == .INTR) continue;
-                            if (err == .NOENT) break;
-                            unlinked_ok = false;
-                            break;
+            if (!batch.push(entry.name)) {
+                if (batch.truncated) break;
+            }
+        }
+        if (batch.count == 0) break;
+
+        var deleted_in_pass: usize = 0;
+        for (0..batch.count) |idx| {
+            const name = batch.slice(idx);
+            var should_delete = false;
+            if (tmp.openFile(io, name, .{})) |file| {
+                defer file.close(io);
+                var buf: [33]u8 = @splat(0);
+                var n: usize = 0;
+                var read_ok = true;
+                while (n < buf.len) {
+                    const n_raw = c.read(file.handle, buf[n..].ptr, buf.len - n);
+                    if (n_raw > 0) {
+                        n += @intCast(n_raw);
+                        continue;
+                    }
+                    if (n_raw == 0) break;
+                    if (c.errno(n_raw) == .INTR) continue;
+                    read_ok = false;
+                    break;
+                }
+                if (read_ok) {
+                    var unlinked_ok = true;
+                    if (n > 0) {
+                        const nul = std.mem.indexOfScalar(u8, buf[0..n], 0) orelse @min(n, 32);
+                        if (nul > 0) {
+                            buf[nul] = 0;
+                            while (true) {
+                                const rc = shm_unlink(@ptrCast(&buf));
+                                if (rc == 0) break;
+                                const err = c.errno(rc);
+                                if (err == .INTR) continue;
+                                if (err == .NOENT) break;
+                                unlinked_ok = false;
+                                break;
+                            }
                         }
                     }
+                    should_delete = unlinked_ok;
                 }
-                should_delete = unlinked_ok;
+            } else |err| {
+                if (err == error.FileNotFound) should_delete = false;
             }
-        } else |err| {
-            if (err == error.FileNotFound) should_delete = false;
+            if (should_delete) {
+                if (tmp.deleteFile(io, name)) |_| {
+                    deleted_in_pass += 1;
+                } else |_| {}
+            }
         }
-        if (should_delete) {
-            tmp.deleteFile(io, entry.name) catch {};
-        }
+        if (deleted_in_pass == 0) break;
     }
 }
 
@@ -1322,4 +1378,79 @@ test "rotateFileInPlace aborts cleanly without tmp file or clobber when stop_req
     try std.testing.expectEqual(@as(?u64, 10), getFileSize(path));
     try std.testing.expectEqual(@as(?u64, 4), getFileSize(backup));
     try std.testing.expectEqual(@as(?u64, null), getFileSize(tmp_path));
+}
+
+test "DirNameBatch collects slices, signals truncation at capacity, and resets cleanly" {
+    var batch: DirNameBatch = .{};
+    try std.testing.expectEqual(@as(usize, 0), batch.count);
+    try std.testing.expect(!batch.truncated);
+
+    // Fill all 128 slots.
+    var name_buf: [24]u8 = undefined;
+    for (0..batch.offsets.len) |idx| {
+        const s = try std.fmt.bufPrint(&name_buf, "entry-{d:0>3}", .{idx});
+        try std.testing.expect(batch.push(s));
+    }
+    try std.testing.expectEqual(@as(usize, 128), batch.count);
+    try std.testing.expect(!batch.truncated);
+    try std.testing.expectEqualStrings("entry-000", batch.slice(0));
+    try std.testing.expectEqualStrings("entry-127", batch.slice(127));
+
+    // Next valid name triggers truncation without corrupting existing slices.
+    try std.testing.expect(!batch.push("entry-128"));
+    try std.testing.expect(batch.truncated);
+    try std.testing.expectEqual(@as(usize, 128), batch.count);
+    try std.testing.expectEqualStrings("entry-127", batch.slice(127));
+
+    batch.reset();
+    try std.testing.expectEqual(@as(usize, 0), batch.count);
+    try std.testing.expectEqual(@as(usize, 0), batch.used);
+    try std.testing.expect(!batch.truncated);
+    try std.testing.expect(batch.push("fresh"));
+    try std.testing.expectEqualStrings("fresh", batch.slice(0));
+}
+
+test "cleanupShmPrefix removes >128 macOS shm_state files across multiple batches" {
+    if (builtin.os.tag != .macos) return;
+    const io = std.testing.io;
+    const pid = c.getpid();
+
+    var tmp = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
+    defer tmp.close(io);
+
+    var target_pfx_buf: [32]u8 = undefined;
+    const target_pfx = try std.fmt.bufPrint(&target_pfx_buf, "mxtbm{d}_", .{pid});
+    var other_pfx_buf: [32]u8 = undefined;
+    const other_pfx = try std.fmt.bufPrint(&other_pfx_buf, "mxtbo{d}_", .{pid});
+
+    const total_files: usize = 160;
+    var f_buf: [64]u8 = undefined;
+    for (0..total_files) |idx| {
+        const fname = try std.fmt.bufPrint(&f_buf, "{s}{d:0>3}.shm_state", .{ target_pfx, idx });
+        const f = try tmp.createFile(io, fname, .{});
+        f.close(io);
+    }
+    defer {
+        for (0..total_files) |idx| {
+            const fname = std.fmt.bufPrint(&f_buf, "{s}{d:0>3}.shm_state", .{ target_pfx, idx }) catch break;
+            tmp.deleteFile(io, fname) catch {};
+        }
+    }
+
+    var other_buf: [64]u8 = undefined;
+    const other_file = try std.fmt.bufPrint(&other_buf, "{s}keep.shm_state", .{other_pfx});
+    {
+        const f = try tmp.createFile(io, other_file, .{});
+        f.close(io);
+    }
+    defer tmp.deleteFile(io, other_file) catch {};
+
+    cleanupShmPrefix(io, target_pfx);
+
+    for (0..total_files) |idx| {
+        const fname = try std.fmt.bufPrint(&f_buf, "{s}{d:0>3}.shm_state", .{ target_pfx, idx });
+        try std.testing.expectError(error.FileNotFound, tmp.openFile(io, fname, .{}));
+    }
+    const kept = try tmp.openFile(io, other_file, .{});
+    kept.close(io);
 }
