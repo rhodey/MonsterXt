@@ -8,14 +8,15 @@ usage() {
 Usage: prepare-image.sh <hostname> [options]
 
 Clone the base Raspberry Pi OS Lite arm64 image and bake headless Wi-Fi,
-SSH password auth, and SC16IS752 SPI dual-UART overlay configuration into bootfs.
+key-only SSH auth (password login disabled), and SC16IS752 SPI dual-UART overlay configuration into bootfs.
 
 Options:
   --ssid NAME         Wi-Fi SSID (default: SETUP-E16E)
   --country CODE      Wi-Fi regulatory domain (default: US)
   --wifi-file PATH    File containing Wi-Fi password (default: demo/pi/wifi.txt)
+  --ssh-key PATH      SSH public key to authorize (default: ~/.ssh/id_ed25519.pub, or ~/.ssh/id_rsa.pub)
   --user NAME         Login username (default: pi)
-  --pass PASS         Login password (default: pi)
+  --pass PASS         Local console fallback password (default: pi; SSH password login disabled)
   --int-pin GPIO      SC16IS752 IRQ BCM GPIO pin (default: 24)
   --xtal HZ           SC16IS752 crystal frequency in Hz (default: 1843200)
   --base-img PATH     Base decompressed .img (default: demo/pi/images/raspios-lite-arm64.img)
@@ -42,6 +43,12 @@ shift
 ssid="SETUP-E16E"
 country="US"
 wifi_file="$script_dir/wifi.txt"
+ssh_key_file=""
+if [ -s "$HOME/.ssh/id_ed25519.pub" ]; then
+    ssh_key_file="$HOME/.ssh/id_ed25519.pub"
+elif [ -s "$HOME/.ssh/id_rsa.pub" ]; then
+    ssh_key_file="$HOME/.ssh/id_rsa.pub"
+fi
 pi_user="pi"
 pi_pass="pi"
 int_pin="24"
@@ -55,6 +62,7 @@ while [ "$#" -gt 0 ]; do
         --ssid) ssid=$2; shift 2 ;;
         --country) country=$2; shift 2 ;;
         --wifi-file) wifi_file=$2; shift 2 ;;
+        --ssh-key) ssh_key_file=$2; shift 2 ;;
         --user) pi_user=$2; shift 2 ;;
         --pass) pi_pass=$2; shift 2 ;;
         --int-pin) int_pin=$2; shift 2 ;;
@@ -78,6 +86,11 @@ fi
 
 if [ ! -s "$wifi_file" ]; then
     echo "Wi-Fi password file missing or empty: $wifi_file" >&2
+    exit 1
+fi
+
+if [ -z "$ssh_key_file" ] || [ ! -s "$ssh_key_file" ]; then
+    echo "SSH public key file missing or empty (pass --ssh-key PATH; checked ~/.ssh/id_ed25519.pub and ~/.ssh/id_rsa.pub): ${ssh_key_file:-<none>}" >&2
     exit 1
 fi
 
@@ -124,6 +137,7 @@ export CFG_HOSTNAME="$hostname_val"
 export CFG_SSID="$ssid"
 export CFG_COUNTRY="$country"
 export CFG_WIFI_FILE="$wifi_file"
+export CFG_SSH_KEY_FILE="$ssh_key_file"
 export CFG_USER="$pi_user"
 export CFG_PASS_HASH="$pass_hash"
 export CFG_INT_PIN="$int_pin"
@@ -139,6 +153,7 @@ hostname = os.environ["CFG_HOSTNAME"]
 ssid = os.environ["CFG_SSID"]
 country = os.environ["CFG_COUNTRY"]
 wifi_file = Path(os.environ["CFG_WIFI_FILE"])
+ssh_key_file = Path(os.environ["CFG_SSH_KEY_FILE"])
 pi_user = os.environ["CFG_USER"]
 pass_hash = os.environ["CFG_PASS_HASH"]
 int_pin = os.environ["CFG_INT_PIN"]
@@ -147,6 +162,9 @@ xtal = os.environ["CFG_XTAL"]
 wifi_pass = wifi_file.read_text(encoding="utf-8").rstrip("\r\n")
 if not wifi_pass:
     raise SystemExit("Wi-Fi password file is empty after stripping newline")
+ssh_pubkey = ssh_key_file.read_text(encoding="utf-8").strip()
+if not ssh_pubkey or "\n" in ssh_pubkey:
+    raise SystemExit(f"SSH public key file must contain a single non-empty key line: {ssh_key_file}")
 
 # 1. Update config.txt under [all]
 config_path = mnt / "config.txt"
@@ -269,9 +287,17 @@ if user_data_path.exists() and network_cfg_path.exists():
         '    sudo: "ALL=(ALL) NOPASSWD:ALL"',
         "    lock_passwd: false",
         f"    passwd: {json.dumps(pass_hash)}",
+        "    ssh_authorized_keys:",
+        f"      - {json.dumps(ssh_pubkey)}",
         "enable_ssh: true",
-        "ssh_pwauth: true",
+        "ssh_pwauth: false",
         "write_files:",
+        "  - path: /etc/ssh/sshd_config.d/10-monsterxt-key-only.conf",
+        '    permissions: "0644"',
+        "    content: |",
+        "      PasswordAuthentication no",
+        "      KbdInteractiveAuthentication no",
+        "      PubkeyAuthentication yes",
         "  - path: /etc/systemd/journald.conf.d/50-monsterxt-volatile.conf",
         '    permissions: "0644"',
         "    content: |",

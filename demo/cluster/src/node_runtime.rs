@@ -606,8 +606,8 @@ pub fn endpoints(role: &str) -> (String, String) {
     (format!("gate-{role}"), format!("{role}-gate"))
 }
 
-pub fn laptop_timeouts_enabled() -> bool {
-    env::var_os("MONSTERXT_LAPTOP_TIMEOUTS").is_some()
+pub fn pi_115200_enabled() -> bool {
+    env::var_os("MONSTERXT_PI_115200").is_some()
 }
 
 pub fn record_attempt_is_crash_loop(starts: &mut VecDeque<Instant>, now: Instant) -> bool {

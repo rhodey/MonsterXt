@@ -85,7 +85,7 @@ const Config = struct {
     director_addr: ?sys.SockAddrV4 = null,
     listen_tcp: ?sys.SockAddrV4 = null,
     parent_fd: ?sys.fd_t = null,
-    laptop_timeouts: bool = false,
+    pi_115200: bool = false,
 };
 
 const SuperNode = struct {
@@ -1829,7 +1829,7 @@ fn usage() noreturn {
         \\  --peer ID=tcp://IP:PORT         Add TCP peer link (repeatable)
         \\  --peer ID=uart:///dev/ttySC0@921600  Add UART peer link (repeatable)
         \\  --parent-fd FD                  Optional inherited parent lifeline pipe fd
-        \\  --laptop-timeouts               Set MONSTERXT_LAPTOP_TIMEOUTS=1 for child
+        \\  --pi-115200                     Set MONSTERXT_PI_115200=1 for 115200-baud Pi UART tuning
         \\
     , .{});
     std.process.exit(2);
@@ -1887,8 +1887,8 @@ pub fn main(init: std.process.Init) !void {
             try sys.setCloExec(pfd);
             try sys.setNonBlock(pfd);
             cfg.parent_fd = pfd;
-        } else if (std.mem.eql(u8, a, "--laptop-timeouts")) {
-            cfg.laptop_timeouts = true;
+        } else if (std.mem.eql(u8, a, "--pi-115200")) {
+            cfg.pi_115200 = true;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             usage();
         } else {
@@ -1902,10 +1902,10 @@ pub fn main(init: std.process.Init) !void {
         usage();
     }
 
-    if (cfg.laptop_timeouts) {
-        try init.environ_map.put("MONSTERXT_LAPTOP_TIMEOUTS", "1");
+    if (cfg.pi_115200) {
+        try init.environ_map.put("MONSTERXT_PI_115200", "1");
     } else {
-        _ = init.environ_map.swapRemove("MONSTERXT_LAPTOP_TIMEOUTS");
+        _ = init.environ_map.swapRemove("MONSTERXT_PI_115200");
     }
 
     const bridge_udp = try sys.udpBind(cfg.bridge_bind);

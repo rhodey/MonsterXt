@@ -96,7 +96,10 @@ const CHILD_UNREAPABLE_LOG_TICKS: u32 = 10; // 5.0s active time unreapable after
 const CHILD_KILL_RETRY_MS: u64 = 250;
 const HUD_NODE_LIVE_TTL_MS: u64 = 3_500;
 const HUD_ELECTION_GRACE_MS: u64 = 3_000;
+const HUD_ELECTION_GRACE_PI_115200_MS: u64 = 5_000;
 const HUD_JOIN_GRACE_MS: u64 = 1_000;
+const XT_BLACKOUT_ALERT_MS: u64 = 2_500;
+const XT_BLACKOUT_ALERT_PI_115200_MS: u64 = 5_000;
 
 fn modeName(mode: u32) []const u8 {
     return switch (mode) {
@@ -158,7 +161,7 @@ const Config = struct {
     hz: i32 = 30,
     seconds: u64 = 0,
     chaos: bool = false,
-    laptop_timeouts: bool = true,
+    pi_115200: bool = false,
     teleport: bool = true,
     time_spec: []const u8 = "daylight",
     weather_spec: []const u8 = "fair",
@@ -522,6 +525,7 @@ const HudSnapshotArgs = struct {
     xt_live: [3]bool = .{ false, false, false },
     xt_leader_lost_ms: u64 = 0,
     xt_leader_elected_ms: u64 = 0,
+    xt_election_grace_ms: u64 = HUD_ELECTION_GRACE_MS,
     xt_seq: i64,
     xt_lat_us: u64,
     xt_imu: u32,
@@ -530,7 +534,7 @@ const HudSnapshotArgs = struct {
     toast: *const hud_mod.Toast,
 };
 
-fn writeClusterNodesJson(
+fn writeClusterNodesJsonWithGrace(
     w: *std.Io.Writer,
     leader: []const u8,
     followers: [3]bool,
@@ -538,9 +542,10 @@ fn writeClusterNodesJson(
     notes: *const [3]hud_mod.NodeNote,
     leader_lost_ms: u64,
     leader_elected_ms: u64,
+    election_grace_ms: u64,
     now_ms: u64,
 ) std.Io.Writer.Error!void {
-    const in_election_grace = leader.len == 0 and (now_ms -| leader_lost_ms) < HUD_ELECTION_GRACE_MS;
+    const in_election_grace = leader.len == 0 and (now_ms -| leader_lost_ms) < election_grace_ms;
     const in_join_grace = leader.len > 0 and leader_elected_ms > 0 and (now_ms -| leader_elected_ms) < HUD_JOIN_GRACE_MS;
     try w.writeByte('[');
     for (NODE_IDS, 0..) |id, idx| {
@@ -561,6 +566,29 @@ fn writeClusterNodesJson(
         try w.writeByte('}');
     }
     try w.writeByte(']');
+}
+
+fn writeClusterNodesJson(
+    w: *std.Io.Writer,
+    leader: []const u8,
+    followers: [3]bool,
+    live: [3]bool,
+    notes: *const [3]hud_mod.NodeNote,
+    leader_lost_ms: u64,
+    leader_elected_ms: u64,
+    now_ms: u64,
+) std.Io.Writer.Error!void {
+    return writeClusterNodesJsonWithGrace(
+        w,
+        leader,
+        followers,
+        live,
+        notes,
+        leader_lost_ms,
+        leader_elected_ms,
+        HUD_ELECTION_GRACE_MS,
+        now_ms,
+    );
 }
 
 fn formatHudSnapshot(buf: []u8, a: HudSnapshotArgs, logs: *const hud_mod.LogRing) ?[]const u8 {
@@ -602,7 +630,7 @@ fn formatHudSnapshot(buf: []u8, a: HudSnapshotArgs, logs: *const hud_mod.LogRing
         "}},\"xt\":{{\"seq\":{d},\"lat_ms\":{d:.2},\"imu\":{d},\"out\":{d},\"nodes\":",
         .{ a.xt_seq, lat_ms, a.xt_imu, a.xt_out },
     ) catch return null;
-    writeClusterNodesJson(&w, a.xt_leader, a.xt_followers, a.xt_live, a.xt_notes, a.xt_leader_lost_ms, a.xt_leader_elected_ms, a.now_ms) catch return null;
+    writeClusterNodesJsonWithGrace(&w, a.xt_leader, a.xt_followers, a.xt_live, a.xt_notes, a.xt_leader_lost_ms, a.xt_leader_elected_ms, a.xt_election_grace_ms, a.now_ms) catch return null;
 
     if (a.toast.isActive(a.now_ms)) {
         w.print("}},\"toast\":{{\"active\":true,\"kind\":\"{s}\",\"title\":", .{a.toast.kind.str()}) catch return null;
@@ -871,7 +899,7 @@ fn spawnSuperNode(
     bridge_bind_port: u16,
     out_target_port: u16,
     tcp_base_port: u16,
-    laptop_timeouts: bool,
+    pi_115200: bool,
     parent_rd_fd: sys.fd_t,
 ) !sys.pid_t {
     var bridge_bind_s: [32]u8 = undefined;
@@ -916,8 +944,8 @@ fn spawnSuperNode(
         p_count += 1;
     }
 
-    if (laptop_timeouts) {
-        try argv.append(alloc, "--laptop-timeouts");
+    if (pi_115200 and std.mem.eql(u8, kind, "xt")) {
+        try argv.append(alloc, "--pi-115200");
     }
 
     const child = try std.process.spawn(io, .{
@@ -930,6 +958,10 @@ fn spawnSuperNode(
     return child.id orelse return error.SpawnNoPid;
 }
 
+fn xtListenIp(external_xt_spec: ?[]const u8) [4]u8 {
+    return if (external_xt_spec != null) .{ 0, 0, 0, 0 } else .{ 127, 0, 0, 1 };
+}
+
 fn spawnFlightBridge(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -940,8 +972,13 @@ fn spawnFlightBridge(
 ) !sys.pid_t {
     var hz_s: [16]u8 = undefined;
     var parent_fd_s: [16]u8 = undefined;
+    var xt_bind_s: [32]u8 = undefined;
     const hz = try std.fmt.bufPrint(&hz_s, "{d}", .{cfg.hz});
     const pf = try std.fmt.bufPrint(&parent_fd_s, "{d}", .{parent_rd_fd});
+    const xt_ip = xtListenIp(cfg.external_xt_spec);
+    const xt_bind = try std.fmt.bufPrint(&xt_bind_s, "{d}.{d}.{d}.{d}:{d}", .{
+        xt_ip[0], xt_ip[1], xt_ip[2], xt_ip[3], BRIDGE_XT_PORT,
+    });
 
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
@@ -950,6 +987,7 @@ fn spawnFlightBridge(
         bridge_bin,
         "--addr",      cfg.xplane_addr,
         "--hz",        hz,
+        "--xt-bind",   xt_bind,
         "--parent-fd", pf,
     });
     if (cfg.external_xt_spec) |spec| {
@@ -1121,7 +1159,7 @@ fn usage() noreturn {
         \\  --hz N                  Sim dataref frequency in Hz (default 30)
         \\  --seconds N             Run duration in seconds (default 0 = Ctrl+C)
         \\  --chaos                 Enable automated 24-fault Chaos Director
-        \\  --strict-timeouts       Use tight Pi timeouts instead of laptop timeouts
+        \\  --pi-115200             Use 115200-baud Pi UART timeouts/retention and default --hz 10
         \\  --external-xt SPEC      Use remote Pi Xt super-nodes (1=IP:PORT,2=...,3=...)
         \\  --no-teleport           Skip initial SF Bay PREL teleport
         \\  --time SPEC             Time of day: daylight|morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default daylight)
@@ -1152,6 +1190,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var cfg: Config = .{};
+    var hz_set = false;
     var cleanup_tmp = false;
     var check_args = false;
     var i: usize = 1;
@@ -1179,12 +1218,13 @@ pub fn main(init: std.process.Init) !void {
                 return error.InvalidHz;
             }
             cfg.hz = hz;
+            hz_set = true;
         } else if (std.mem.eql(u8, a, "--seconds")) {
             cfg.seconds = try std.fmt.parseInt(u64, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--chaos")) {
             cfg.chaos = true;
-        } else if (std.mem.eql(u8, a, "--strict-timeouts")) {
-            cfg.laptop_timeouts = false;
+        } else if (std.mem.eql(u8, a, "--pi-115200")) {
+            cfg.pi_115200 = true;
         } else if (std.mem.eql(u8, a, "--no-teleport")) {
             cfg.teleport = false;
         } else if (std.mem.eql(u8, a, "--time")) {
@@ -1226,6 +1266,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (cfg.pi_115200 and !hz_set) {
+        cfg.hz = 10;
+    }
+
     if (check_args) return;
 
     if (cleanup_tmp) {
@@ -1254,8 +1298,9 @@ pub fn main(init: std.process.Init) !void {
 
     // Director UDP sockets:
     // - dir_udp (49300): receives mirrored Xt messages + sim_state from flight-bridge (or direct Xt in --no-xplane).
+    //   Bind localhost-only in local mode so stray LAN/Pi nodes cannot pollute local runs.
     // - ft_udp (49200): receives Ft Ground Control messages directly from Ft super-nodes.
-    const dir_udp = sys.udpBind(.{ .ip = .{ 0, 0, 0, 0 }, .port = DIRECTOR_UDP_PORT }) catch |err| {
+    const dir_udp = sys.udpBind(.{ .ip = xtListenIp(cfg.external_xt_spec), .port = DIRECTOR_UDP_PORT }) catch |err| {
         logError("DEMO_FATAL bind director UDP port {d} failed: {any}", .{ DIRECTOR_UDP_PORT, err });
         return err;
     };
@@ -1306,7 +1351,7 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.external_xt_spec == null) {
         logLine(
             "[demo] Spawning 3 local Xt super-nodes (4-proc xt-node, timeouts={s})...",
-            .{if (cfg.laptop_timeouts) "laptop" else "strict"},
+            .{if (cfg.pi_115200) "pi-115200" else "default"},
         );
         for (NODE_IDS, 0..) |id, idx| {
             var slot = SuperSlot{
@@ -1333,7 +1378,7 @@ pub fn main(init: std.process.Init) !void {
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
-                cfg.laptop_timeouts,
+                cfg.pi_115200,
                 lifeline.rd,
             ) catch |err| blk: {
                 logError("SUPER_EXIT xt-{s} initial spawn failed: {any}", .{ id, err });
@@ -1381,7 +1426,7 @@ pub fn main(init: std.process.Init) !void {
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
-                cfg.laptop_timeouts,
+                cfg.pi_115200,
                 lifeline.rd,
             ) catch |err| blk: {
                 logError("SUPER_EXIT ft-{s} initial spawn failed: {any}", .{ id, err });
@@ -2474,7 +2519,7 @@ pub fn main(init: std.process.Init) !void {
                     slot.bridge_bind_port,
                     slot.out_target_port,
                     slot.tcp_base_port,
-                    cfg.laptop_timeouts,
+                    cfg.pi_115200,
                     lifeline.rd,
                 )) |new_pid| {
                     spawned.items[slot.spawned_idx] = new_pid;
@@ -2571,7 +2616,8 @@ pub fn main(init: std.process.Init) !void {
             const telemetry_live = sim_state_fresh and !rref_stale_alerted;
             const control_ref_ms = last_control_ms orelse unpaused_since_ms.?;
             const gap_ms = t -| control_ref_ms;
-            if (telemetry_live and gap_ms >= 2500 and !blackout_alerted) {
+            const xt_blackout_alert_ms: u64 = if (cfg.pi_115200) XT_BLACKOUT_ALERT_PI_115200_MS else XT_BLACKOUT_ALERT_MS;
+            if (telemetry_live and gap_ms >= xt_blackout_alert_ms and !blackout_alerted) {
                 blackout_alerted = true;
                 blackout_since_ms = control_ref_ms;
                 logError("XT_BLACKOUT no fresh control for {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1})", .{
@@ -2692,6 +2738,7 @@ pub fn main(init: std.process.Init) !void {
                     .xt_live = nodeLiveMask(xt_node_live_ms, t),
                     .xt_leader_lost_ms = xt_leader_lost_ms,
                     .xt_leader_elected_ms = xt_leader_elected_ms,
+                    .xt_election_grace_ms = if (cfg.pi_115200) HUD_ELECTION_GRACE_PI_115200_MS else HUD_ELECTION_GRACE_MS,
                     .xt_seq = last_control_seq,
                     .xt_lat_us = last_control_lat_us,
                     .xt_imu = last_control_samples,
@@ -3158,6 +3205,7 @@ pub fn main(init: std.process.Init) !void {
                 .xt_live = nodeLiveMask(xt_node_live_ms, t),
                 .xt_leader_lost_ms = xt_leader_lost_ms,
                 .xt_leader_elected_ms = xt_leader_elected_ms,
+                .xt_election_grace_ms = if (cfg.pi_115200) HUD_ELECTION_GRACE_PI_115200_MS else HUD_ELECTION_GRACE_MS,
                 .xt_seq = last_control_seq,
                 .xt_lat_us = last_control_lat_us,
                 .xt_imu = last_control_samples,
@@ -3464,4 +3512,27 @@ test "writeClusterNodesJson keeps live healthy nodes electing or joining during 
         try std.testing.expectEqualStrings("offline", item.object.get("role").?.string);
     }
     parsed.deinit();
+
+    // 5. Custom Pi-115200 grace stays electing past HUD_ELECTION_GRACE_MS and expires at HUD_ELECTION_GRACE_PI_115200_MS.
+    notes = @splat(.{});
+    w = .fixed(&buf);
+    try writeClusterNodesJsonWithGrace(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, HUD_ELECTION_GRACE_PI_115200_MS, 5_000 + HUD_ELECTION_GRACE_MS + 500);
+    parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    for (parsed.value.array.items) |item| {
+        try std.testing.expectEqualStrings("electing", item.object.get("role").?.string);
+    }
+    parsed.deinit();
+
+    w = .fixed(&buf);
+    try writeClusterNodesJsonWithGrace(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, HUD_ELECTION_GRACE_PI_115200_MS, 5_000 + HUD_ELECTION_GRACE_PI_115200_MS);
+    parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    for (parsed.value.array.items) |item| {
+        try std.testing.expectEqualStrings("offline", item.object.get("role").?.string);
+    }
+    parsed.deinit();
+}
+
+test "xtListenIp binds localhost locally and 0.0.0.0 with external Xt" {
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, xtListenIp(null));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, xtListenIp("1=192.168.0.207:49101"));
 }

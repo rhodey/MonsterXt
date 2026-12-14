@@ -6,16 +6,25 @@ local_host=$(uname -n)
 local_pwd=$(CDPATH= cd -- "$caller_pwd" && pwd -P)
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 ssh_opts="-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
+pi_ssh_opts="-4 -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+pi_user=${MONSTERXT_PI_USER:-pi}
+pi1_host=${MONSTERXT_PI1_HOST:-pi1.local}
+pi2_host=${MONSTERXT_PI2_HOST:-pi2.local}
+pi3_host=${MONSTERXT_PI3_HOST:-pi3.local}
 
 usage() {
     cat <<EOF
 Usage:
-  $0 [host] [demo options...]   Build, deploy, and start detached demo (default host: mac2, default options: --chaos)
-  $0 [host] --stop | stop       Stop detached demo on host and fetch logs (log.txt*, error.txt*)
-  $0 -h | --help                Show this help
+  $0 [host] [--pi] [demo options...]   Build, deploy, and start detached demo (default host: mac2, default options: --chaos)
+  $0 [host] [--pi] --stop | stop       Stop detached demo on host (pass --pi to also stop Pis and fetch pi*.log)
+  $0 -h | --help                       Show this help
 
 Notes:
-  --log-file is managed automatically by $0 (log.txt).
+  --pi          With start: cross-compile/deploy Xt super-nodes onto the 3 Raspberry Pis (pi1/pi2/pi3)
+                and launch Ft + flight-bridge + demo on host with --external-xt and --pi-115200.
+                With --stop: also stop Xt super-nodes on the 3 Pis and fetch pi1.log, pi2.log, pi3.log.
+  --log-file    Managed automatically by $0 (log.txt).
+  Env overrides for --pi: MONSTERXT_PI_USER, MONSTERXT_PI1_HOST, MONSTERXT_PI2_HOST, MONSTERXT_PI3_HOST.
 EOF
 }
 
@@ -126,8 +135,296 @@ rm -f demo.pid
 EOF
 }
 
-if [ "${1:-}" = "--stop" ] || [ "${1:-}" = "stop" ]; then
-    if [ "$#" -gt 1 ]; then
+resolve_ipv4() {
+    python3 - "$1" <<'PY'
+import ipaddress
+import socket
+import sys
+import time
+
+host = sys.argv[1]
+try:
+    ipaddress.IPv4Address(host)
+    print(host)
+    sys.exit(0)
+except ValueError:
+    pass
+
+last_err = None
+for attempt in range(3):
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+        if infos:
+            print(infos[0][4][0])
+            sys.exit(0)
+    except socket.gaierror as e:
+        last_err = e
+    if attempt < 2:
+        time.sleep(0.5)
+
+print(f"ERROR: failed to resolve IPv4 for '{host}': {last_err or 'no IPv4 address found'}", file=sys.stderr)
+sys.exit(1)
+PY
+}
+
+resolve_mac2_ip() {
+    ssh $ssh_opts -- "$host" sh -s -- "$1" <<'EOF'
+set -eu
+iface=$(route -n get "$1" 2>/dev/null | awk '/interface:/ { print $2; exit }')
+ip=""
+if [ -n "$iface" ]; then
+    ip=$(ipconfig getifaddr "$iface" 2>/dev/null || true)
+fi
+if [ -z "$ip" ]; then
+    ip=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)
+fi
+if [ -z "$ip" ]; then
+    echo "ERROR: could not determine LAN IPv4 address on $(uname -n)" >&2
+    exit 1
+fi
+printf '%s\n' "$ip"
+EOF
+}
+
+stop_pi_node() {
+    _id=$1
+    _ip=$2
+    ssh $pi_ssh_opts -- "${pi_user}@${_ip}" sh -s -- "$_id" "$_ip" <<'EOF'
+set -eu
+id=$1
+ip=$2
+mkdir -p "$HOME/monsterxt"
+abs_home=$(cd "$HOME" && pwd -P)
+esc_home=$(printf '%s' "$abs_home" | sed 's/[][\.^$*+?(){}|]/\\&/g')
+super_pat="^${esc_home}/monsterxt/super-node([[:space:]]|$)"
+xt_pat="^${esc_home}/monsterxt/xt-node([[:space:]]|$)"
+stopped=0
+
+pid=""
+if [ -f "$HOME/monsterxt/super.pid" ]; then
+    pid=$(tr -dc '0-9' < "$HOME/monsterxt/super.pid" || true)
+fi
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -Eq "$super_pat"; then
+    stopped=1
+    echo "Stopping previous super-node on pi${id} (${ip}, pid=${pid})..."
+    kill -TERM "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "pi${id} super-node did not exit within 5s; sending SIGKILL..."
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+fi
+
+if pgrep -f "$super_pat" >/dev/null 2>&1; then
+    stopped=1
+    echo "Stopping previous super-node on pi${id} (${ip}, found via pgrep)..."
+    pkill -TERM -f "$super_pat" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if ! pgrep -f "$super_pat" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if pgrep -f "$super_pat" >/dev/null 2>&1; then
+        pkill -KILL -f "$super_pat" 2>/dev/null || true
+    fi
+fi
+
+i=0
+while [ "$i" -lt 25 ]; do
+    if ! pgrep -f "$super_pat" >/dev/null 2>&1 && ! pgrep -f "$xt_pat" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if pgrep -f "$super_pat" >/dev/null 2>&1 || pgrep -f "$xt_pat" >/dev/null 2>&1; then
+    stopped=1
+    pkill -KILL -f "$super_pat" 2>/dev/null || true
+    pkill -KILL -f "$xt_pat" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if ! pgrep -f "$super_pat" >/dev/null 2>&1 && ! pgrep -f "$xt_pat" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+fi
+
+if pgrep -f "$super_pat" >/dev/null 2>&1 || pgrep -f "$xt_pat" >/dev/null 2>&1; then
+    echo "ERROR: some MonsterXt processes on pi${id} (${ip}) survived SIGKILL:" >&2
+    pgrep -fl "$super_pat" >&2 || true
+    pgrep -fl "$xt_pat" >&2 || true
+    exit 1
+fi
+
+rm -rf "/tmp/mxt-pi-${id}" /tmp/mxt-pi-* /tmp/mxt-demo-* "$HOME/monsterxt/super.pid" "$HOME/monsterxt/super.pid.tmp" 2>/dev/null || true
+if [ "$stopped" -eq 1 ]; then
+    echo "pi${id} (${ip}): stopped"
+else
+    echo "pi${id} (${ip}): already idle"
+fi
+EOF
+}
+
+stop_all_pis() {
+    _ip1=$1
+    _ip2=$2
+    _ip3=$3
+    _sp1=""
+    _sp2=""
+    _sp3=""
+    if [ -n "$_ip1" ]; then
+        stop_pi_node 1 "$_ip1" &
+        _sp1=$!
+    fi
+    if [ -n "$_ip2" ]; then
+        stop_pi_node 2 "$_ip2" &
+        _sp2=$!
+    fi
+    if [ -n "$_ip3" ]; then
+        stop_pi_node 3 "$_ip3" &
+        _sp3=$!
+    fi
+    _rc=0
+    if [ -n "$_sp1" ]; then wait "$_sp1" || _rc=1; fi
+    if [ -n "$_sp2" ]; then wait "$_sp2" || _rc=1; fi
+    if [ -n "$_sp3" ]; then wait "$_sp3" || _rc=1; fi
+    return "$_rc"
+}
+
+fetch_pi_logs() {
+    _ip1=$1
+    _ip2=$2
+    _ip3=$3
+    pi_stage_dir=$(mktemp -d "$caller_pwd/.run-mac2-pilogs.XXXXXX")
+    cleanup_pi_stage() { rm -rf "$pi_stage_dir"; }
+    trap cleanup_pi_stage EXIT INT TERM
+    _lp1=""
+    _lp2=""
+    _lp3=""
+    if [ -n "$_ip1" ]; then
+        rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip1}:/tmp/mxt-pi.log" "$pi_stage_dir/pi1.log" 2>/dev/null &
+        _lp1=$!
+    fi
+    if [ -n "$_ip2" ]; then
+        rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip2}:/tmp/mxt-pi.log" "$pi_stage_dir/pi2.log" 2>/dev/null &
+        _lp2=$!
+    fi
+    if [ -n "$_ip3" ]; then
+        rsync -az -e "ssh $pi_ssh_opts" "${pi_user}@${_ip3}:/tmp/mxt-pi.log" "$pi_stage_dir/pi3.log" 2>/dev/null &
+        _lp3=$!
+    fi
+    if [ -n "$_lp1" ]; then wait "$_lp1" || true; fi
+    if [ -n "$_lp2" ]; then wait "$_lp2" || true; fi
+    if [ -n "$_lp3" ]; then wait "$_lp3" || true; fi
+    for _pf in pi1.log pi2.log pi3.log; do
+        if [ -e "$pi_stage_dir/$_pf" ]; then
+            mv -f "$pi_stage_dir/$_pf" "$caller_pwd/$_pf"
+        else
+            rm -f "$caller_pwd/$_pf"
+        fi
+    done
+    rm -rf "$pi_stage_dir"
+    trap - EXIT INT TERM
+}
+
+sync_pi_node() {
+    _id=$1
+    _ip=$2
+    ssh $pi_ssh_opts -- "${pi_user}@${_ip}" 'mkdir -p "$HOME/monsterxt"'
+    rsync -az -e "ssh $pi_ssh_opts" \
+        "$root/demo/pi/bin/super-node" \
+        "$root/demo/pi/bin/xt-node" \
+        "$root/demo/pi/bin/step.wasm" \
+        "${pi_user}@${_ip}:monsterxt/"
+}
+
+start_pi_node() {
+    _id=$1
+    _ip=$2
+    _peer1=$3
+    _peer2=$4
+    _out_addr=$5
+    _dir_addr=$6
+    ssh $pi_ssh_opts -- "${pi_user}@${_ip}" sh -s -- "$_id" "$_ip" "$_peer1" "$_peer2" "$_out_addr" "$_dir_addr" <<'EOF'
+set -eu
+id=$1
+ip=$2
+peer1=$3
+peer2=$4
+out_addr=$5
+dir_addr=$6
+rm -rf "/tmp/mxt-pi-${id}" /tmp/mxt-demo-* /tmp/mxt-pi.log
+nohup "$HOME/monsterxt/super-node" \
+    --kind xt \
+    --id "$id" \
+    --child-bin "$HOME/monsterxt/xt-node" \
+    --wasm "$HOME/monsterxt/step.wasm" \
+    --bridge-bind 0.0.0.0:49101 \
+    --out-addr "$out_addr" \
+    --director-addr "$dir_addr" \
+    --peer "$peer1" \
+    --peer "$peer2" \
+    --pi-115200 \
+    >/tmp/mxt-pi.log 2>&1 </dev/null &
+pid=$!
+printf '%s\n' "$pid" > "$HOME/monsterxt/super.pid.tmp" && mv "$HOME/monsterxt/super.pid.tmp" "$HOME/monsterxt/super.pid"
+sleep 1
+if ! kill -0 "$pid" 2>/dev/null; then
+    echo "ERROR: pi${id} (${ip}) super-node exited immediately after launch:" >&2
+    tail -n 30 /tmp/mxt-pi.log >&2 || true
+    rm -f "$HOME/monsterxt/super.pid"
+    exit 1
+fi
+EOF
+}
+
+pi_mode=0
+stop_mode=0
+nl=$(printf '\n_')
+nl=${nl%_}
+
+arg_count=$#
+i=0
+while [ "$i" -lt "$arg_count" ]; do
+    arg=$1
+    shift
+    case "$arg" in
+        *"$nl"*)
+            echo "ERROR: arguments must not contain newlines" >&2
+            exit 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --pi)
+            pi_mode=1
+            ;;
+        --stop|stop)
+            stop_mode=1
+            ;;
+        *)
+            set -- "$@" "$arg"
+            ;;
+    esac
+    i=$((i + 1))
+done
+
+if [ "$stop_mode" -eq 1 ]; then
+    if [ "$#" -gt 0 ]; then
         echo "ERROR: unexpected extra arguments with --stop: $*" >&2
         usage >&2
         exit 2
@@ -136,6 +433,7 @@ if [ "${1:-}" = "--stop" ] || [ "${1:-}" = "stop" ]; then
     stop_rc=0
     remote_stop_previous || stop_rc=$?
     echo "Fetching logs from $host into $caller_pwd..."
+    fetch_host_rc=0
     present=$(ssh $ssh_opts -- "$host" sh -s -- "$remote_rel" "$local_host" "$local_pwd" <<'EOF'
 set -eu
 cd "$HOME/$1" 2>/dev/null || exit 0
@@ -144,13 +442,20 @@ if [ "$(uname -n)" = "$2" ] && [ "$(pwd -P)" = "$3" ]; then
     exit 0
 fi
 for f in log.txt error.txt log.txt.1 error.txt.1; do
-    [ -e "$f" ] && printf '%s\n' "$f"
+    if [ -e "$f" ]; then
+        printf '%s\n' "$f"
+    fi
 done
 EOF
-)
-    if [ "$present" = "__SAME_DIR__" ]; then
+) || {
+        echo "WARNING: failed to query logs from $host" >&2
+        fetch_host_rc=1
+        stop_rc=1
+        present=""
+    }
+    if [ "$fetch_host_rc" -eq 0 ] && [ "$present" = "__SAME_DIR__" ]; then
         echo "Logs are already in $caller_pwd (same host and directory)."
-    else
+    elif [ "$fetch_host_rc" -eq 0 ]; then
         for f in log.txt error.txt; do
             case "
 $present
@@ -166,39 +471,48 @@ $f
         stage_dir=$(mktemp -d "$caller_pwd/.run-mac2-logs.XXXXXX")
         cleanup_stage() { rm -rf "$stage_dir"; }
         trap cleanup_stage EXIT INT TERM
+        rsync_host_ok=1
         if [ -n "$present" ]; then
-            printf '%s\n' "$present" | rsync -az --files-from=- -e "ssh $ssh_opts" "$host:$remote_rel/" "$stage_dir/"
-        fi
-        for f in log.txt log.txt.1 error.txt error.txt.1; do
-            if [ -e "$stage_dir/$f" ]; then
-                mv -f "$stage_dir/$f" "$caller_pwd/$f"
-            else
-                rm -f "$caller_pwd/$f"
+            if ! printf '%s\n' "$present" | rsync -az --files-from=- -e "ssh $ssh_opts" "$host:$remote_rel/" "$stage_dir/"; then
+                echo "WARNING: failed to fetch logs from $host" >&2
+                rsync_host_ok=0
+                stop_rc=1
             fi
-        done
+        fi
+        if [ "$rsync_host_ok" -eq 1 ]; then
+            for f in log.txt log.txt.1 error.txt error.txt.1; do
+                if [ -e "$stage_dir/$f" ]; then
+                    mv -f "$stage_dir/$f" "$caller_pwd/$f"
+                else
+                    rm -f "$caller_pwd/$f"
+                fi
+            done
+        fi
         rm -rf "$stage_dir"
         trap - EXIT INT TERM
     fi
+
+    if [ "$pi_mode" -eq 1 ]; then
+        pi1_ip=$(resolve_ipv4 "$pi1_host") || { pi1_ip=""; stop_rc=1; }
+        pi2_ip=$(resolve_ipv4 "$pi2_host") || { pi2_ip=""; stop_rc=1; }
+        pi3_ip=$(resolve_ipv4 "$pi3_host") || { pi3_ip=""; stop_rc=1; }
+        echo "Stopping Raspberry Pi Xt super-nodes (pi1=${pi1_ip:-unresolved}, pi2=${pi2_ip:-unresolved}, pi3=${pi3_ip:-unresolved})..."
+        stop_all_pis "$pi1_ip" "$pi2_ip" "$pi3_ip" || stop_rc=$?
+        echo "Fetching Pi logs into $caller_pwd (pi1.log, pi2.log, pi3.log)..."
+        fetch_pi_logs "$pi1_ip" "$pi2_ip" "$pi3_ip"
+    fi
+
     if [ "$stop_rc" -ne 0 ]; then
-        echo "ERROR: some demo processes on $host did not stop cleanly." >&2
+        echo "ERROR: some demo processes did not stop cleanly." >&2
         exit "$stop_rc"
     fi
     echo "Stopped cleanly."
     exit 0
 fi
 
-nl=$(printf '\n_')
-nl=${nl%_}
+no_xplane=0
 for arg in "$@"; do
     case "$arg" in
-        *"$nl"*)
-            echo "ERROR: arguments must not contain newlines" >&2
-            exit 2
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
         --log-file|--log-file=*)
             echo "ERROR: --log-file is managed by $0 (log.txt)" >&2
             exit 2
@@ -207,15 +521,69 @@ for arg in "$@"; do
             echo "ERROR: $arg cannot be used with detached launch" >&2
             exit 2
             ;;
-        --stop|stop)
-            echo "ERROR: pass --stop by itself: $0 $host --stop" >&2
-            exit 2
+        --external-xt|--external-xt=*)
+            if [ "$pi_mode" -eq 1 ]; then
+                echo "ERROR: --external-xt cannot be combined with --pi" >&2
+                exit 2
+            fi
+            ;;
+        --no-xplane)
+            no_xplane=1
             ;;
     esac
 done
 
 if [ "$#" -eq 0 ]; then
     set -- --chaos
+fi
+
+pi1_ip=""
+pi2_ip=""
+pi3_ip=""
+mac2_ip=""
+if [ "$pi_mode" -eq 1 ]; then
+    echo "Resolving Raspberry Pi and $host addresses..."
+    pi1_ip=$(resolve_ipv4 "$pi1_host")
+    pi2_ip=$(resolve_ipv4 "$pi2_host")
+    pi3_ip=$(resolve_ipv4 "$pi3_host")
+    mac2_ip=$(resolve_mac2_ip "$pi1_ip")
+    echo "Network layout: $host=$mac2_ip, pi1=$pi1_ip, pi2=$pi2_ip, pi3=$pi3_ip"
+    ssh $pi_ssh_opts -- "${pi_user}@${pi1_ip}" true &
+    _ck1=$!
+    ssh $pi_ssh_opts -- "${pi_user}@${pi2_ip}" true &
+    _ck2=$!
+    ssh $pi_ssh_opts -- "${pi_user}@${pi3_ip}" true &
+    _ck3=$!
+    _ck_rc=0
+    wait "$_ck1" || _ck_rc=1
+    wait "$_ck2" || _ck_rc=1
+    wait "$_ck3" || _ck_rc=1
+    if [ "$_ck_rc" -ne 0 ]; then
+        echo "ERROR: SSH key check failed for one or more Raspberry Pis." >&2
+        exit 1
+    fi
+fi
+
+if [ "$pi_mode" -eq 1 ]; then
+    echo "Building ARM64 Pi artifacts (step.wasm, super-node, xt-node)..."
+    "$root/demo/pi/build-arm64.sh"
+
+    echo "Building demo/cluster for $host (ft-node)..."
+    (cd "$root/demo/cluster" && cargo build --release --bin ft-node)
+
+    echo "Building demo/super for $host (demo, super-node, flight-bridge)..."
+    (cd "$root/demo/super" && zig build -Doptimize=ReleaseSafe)
+
+    set -- --external-xt "1=${pi1_ip}:49101,2=${pi2_ip}:49101,3=${pi3_ip}:49101" --pi-115200 "$@"
+else
+    echo "Building demo/autopilot (step.wasm)..."
+    "$root/demo/autopilot/build.sh"
+
+    echo "Building demo/cluster (xt-node, ft-node)..."
+    (cd "$root/demo/cluster" && cargo build --release --bins)
+
+    echo "Building demo/super (demo, super-node, flight-bridge)..."
+    (cd "$root/demo/super" && zig build -Doptimize=ReleaseSafe)
 fi
 
 # Build POSIX-quoted remote argument string.
@@ -225,38 +593,86 @@ for arg in "$@"; do
     quoted_args="$quoted_args '$esc'"
 done
 
-echo "Building demo/autopilot (step.wasm)..."
-"$root/demo/autopilot/build.sh"
-
-echo "Building demo/cluster (xt-node, ft-node)..."
-(cd "$root/demo/cluster" && cargo build --release --bins)
-
-echo "Building demo/super (demo, super-node, flight-bridge)..."
-(cd "$root/demo/super" && zig build -Doptimize=ReleaseSafe)
-
 echo "Validating demo options ($*)..."
 "$root/demo/super/zig-out/bin/demo" --check-args "$@"
 
 echo "Stopping any previous demo run on $host before syncing binaries..."
 remote_stop_previous
 
+if [ "$pi_mode" -eq 1 ]; then
+    echo "Stopping any previous Xt super-nodes on pi1/pi2/pi3 before syncing binaries..."
+    stop_all_pis "$pi1_ip" "$pi2_ip" "$pi3_ip"
+fi
+
 ssh $ssh_opts -- "$host" sh -s -- "$remote_rel" <<'EOF'
 set -eu
 mkdir -p "$HOME/$1/demo/autopilot/target" "$HOME/$1/demo/cluster/target/release" "$HOME/$1/demo/super/zig-out/bin"
 EOF
 
-rsync -az -e "ssh $ssh_opts" "$root/demo/autopilot/target/step.wasm" "$host:$remote_rel/demo/autopilot/target/"
-rsync -az -e "ssh $ssh_opts" \
-    "$root/demo/cluster/target/release/xt-node" \
-    "$root/demo/cluster/target/release/ft-node" \
-    "$host:$remote_rel/demo/cluster/target/release/"
-rsync -az -e "ssh $ssh_opts" \
-    "$root/demo/super/zig-out/bin/demo" \
-    "$root/demo/super/zig-out/bin/super-node" \
-    "$root/demo/super/zig-out/bin/flight-bridge" \
-    "$host:$remote_rel/demo/super/zig-out/bin/"
+if [ "$pi_mode" -eq 1 ]; then
+    rsync -az -e "ssh $ssh_opts" \
+        "$root/demo/cluster/target/release/ft-node" \
+        "$host:$remote_rel/demo/cluster/target/release/"
+    rsync -az -e "ssh $ssh_opts" \
+        "$root/demo/super/zig-out/bin/demo" \
+        "$root/demo/super/zig-out/bin/super-node" \
+        "$root/demo/super/zig-out/bin/flight-bridge" \
+        "$host:$remote_rel/demo/super/zig-out/bin/"
+
+    echo "Syncing ARM64 binaries to pi1 ($pi1_ip), pi2 ($pi2_ip), pi3 ($pi3_ip)..."
+    sync_pi_node 1 "$pi1_ip" &
+    sy1=$!
+    sync_pi_node 2 "$pi2_ip" &
+    sy2=$!
+    sync_pi_node 3 "$pi3_ip" &
+    sy3=$!
+    sync_rc=0
+    wait "$sy1" || sync_rc=1
+    wait "$sy2" || sync_rc=1
+    wait "$sy3" || sync_rc=1
+    if [ "$sync_rc" -ne 0 ]; then
+        echo "ERROR: failed to sync binaries to one or more Raspberry Pis." >&2
+        exit 1
+    fi
+
+    if [ "$no_xplane" -eq 1 ]; then
+        xt_out_addr="${mac2_ip}:49300"
+    else
+        xt_out_addr="${mac2_ip}:49100"
+    fi
+    dir_addr="${mac2_ip}:49300"
+
+    echo "Starting Xt super-nodes on pi1 ($pi1_ip), pi2 ($pi2_ip), pi3 ($pi3_ip) -> $xt_out_addr..."
+    start_pi_node 1 "$pi1_ip" "2=uart:///dev/ttySC0@115200" "3=uart:///dev/ttySC1@115200" "$xt_out_addr" "$dir_addr" &
+    st1=$!
+    start_pi_node 2 "$pi2_ip" "1=uart:///dev/ttySC0@115200" "3=uart:///dev/ttySC1@115200" "$xt_out_addr" "$dir_addr" &
+    st2=$!
+    start_pi_node 3 "$pi3_ip" "1=uart:///dev/ttySC0@115200" "2=uart:///dev/ttySC1@115200" "$xt_out_addr" "$dir_addr" &
+    st3=$!
+    start_rc=0
+    wait "$st1" || start_rc=1
+    wait "$st2" || start_rc=1
+    wait "$st3" || start_rc=1
+    if [ "$start_rc" -ne 0 ]; then
+        echo "ERROR: one or more Raspberry Pi super-nodes failed to start; cleaning up..." >&2
+        stop_all_pis "$pi1_ip" "$pi2_ip" "$pi3_ip" || true
+        exit 1
+    fi
+else
+    rsync -az -e "ssh $ssh_opts" "$root/demo/autopilot/target/step.wasm" "$host:$remote_rel/demo/autopilot/target/"
+    rsync -az -e "ssh $ssh_opts" \
+        "$root/demo/cluster/target/release/xt-node" \
+        "$root/demo/cluster/target/release/ft-node" \
+        "$host:$remote_rel/demo/cluster/target/release/"
+    rsync -az -e "ssh $ssh_opts" \
+        "$root/demo/super/zig-out/bin/demo" \
+        "$root/demo/super/zig-out/bin/super-node" \
+        "$root/demo/super/zig-out/bin/flight-bridge" \
+        "$host:$remote_rel/demo/super/zig-out/bin/"
+fi
 
 echo "Starting detached demo on $host under caffeinate -dimsu ($*)..."
+launch_rc=0
 launch_info=$(ssh $ssh_opts -- "$host" "sh -s -- '$remote_rel'$quoted_args" <<'EOF'
 set -eu
 remote_rel=$1
@@ -287,12 +703,28 @@ if [ -s error.txt ]; then
 fi
 printf '%s\n%s\n%s\n' "$pid" "$(uname -n)" "$abs_dir"
 EOF
-)
+) || launch_rc=$?
+
+if [ "$launch_rc" -ne 0 ]; then
+    if [ "$pi_mode" -eq 1 ]; then
+        stop_all_pis "$pi1_ip" "$pi2_ip" "$pi3_ip" || true
+    fi
+    exit "$launch_rc"
+fi
+
 remote_pid=$(printf '%s\n' "$launch_info" | sed -n '1p')
 remote_host=$(printf '%s\n' "$launch_info" | sed -n '2p')
 remote_dir=$(printf '%s\n' "$launch_info" | sed -n '3p')
 
 if [ "$remote_host" != "$local_host" ] || [ "$remote_dir" != "$local_pwd" ]; then
     rm -f "$caller_pwd/log.txt" "$caller_pwd/log.txt.1" "$caller_pwd/error.txt" "$caller_pwd/error.txt.1"
+    if [ "$pi_mode" -eq 1 ]; then
+        rm -f "$caller_pwd/pi1.log" "$caller_pwd/pi2.log" "$caller_pwd/pi3.log"
+    fi
 fi
-printf 'Detached demo running on %s (pid=%s). Stop and fetch logs with: %s %s --stop\n' "$host" "$remote_pid" "$0" "$host"
+if [ "$pi_mode" -eq 1 ]; then
+    printf 'Detached demo running on %s (pid=%s) with Raspberry Pis (pi1=%s, pi2=%s, pi3=%s). Stop and fetch logs with: %s %s --stop --pi\n' \
+        "$host" "$remote_pid" "$pi1_ip" "$pi2_ip" "$pi3_ip" "$0" "$host"
+else
+    printf 'Detached demo running on %s (pid=%s). Stop and fetch logs with: %s %s --stop\n' "$host" "$remote_pid" "$0" "$host"
+fi

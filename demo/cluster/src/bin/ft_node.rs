@@ -23,8 +23,8 @@ use monsterxt_demo_cluster::{
         self, ActiveIpc, ActiveIpcSlot, CleanupInFlightGuard, CloseOutcome, EmergencyCleanup,
         NODES, ParentArgs, WorkerFaultController, create_attempt_ipc_dir, disconnect_error_message,
         endpoints, fatal_exit_code, finish_parent_process, finish_parent_shutdown,
-        finish_worker_owner, forward_ipc_to_worker, laptop_timeouts_enabled, parse_parent_args,
-        prepare_parent_process, record_attempt_is_crash_loop, run_health_loop,
+        finish_worker_owner, forward_ipc_to_worker, parse_parent_args, prepare_parent_process,
+        record_attempt_is_crash_loop, run_health_loop,
     },
     protocol::{FaultInject, FtToSim, PollFtReply, SimToFt},
     superlink::{SuperLink, SuperLinkTasks},
@@ -83,15 +83,9 @@ fn join_error(err: tokio::task::JoinError) -> Error {
 
 fn proc_options() -> ProcOptions {
     let mut opts = ProcOptions::default();
-    if laptop_timeouts_enabled() {
-        opts.protocol.election_timeout = 600;
-        opts.protocol.append_timeout = 1_200;
-        opts.local_timeout = Duration::from_secs(1);
-    } else {
-        opts.protocol.election_timeout = 350;
-        opts.protocol.append_timeout = 1_000;
-        opts.local_timeout = Duration::from_secs(1);
-    }
+    opts.protocol.election_timeout = 600;
+    opts.protocol.append_timeout = 1_200;
+    opts.local_timeout = Duration::from_secs(1);
     opts.protocol.keep = Some(Retention {
         target: 2_000,
         trigger: 2_500,
@@ -114,9 +108,7 @@ fn supervisor_options() -> SupervisorOptions {
         restart_delay: Duration::from_millis(100),
         ..SupervisorOptions::default()
     };
-    if laptop_timeouts_enabled() {
-        opts.startup_timeout = opts.startup_timeout.max(Duration::from_secs(5));
-    }
+    opts.startup_timeout = opts.startup_timeout.max(Duration::from_secs(5));
     opts
 }
 

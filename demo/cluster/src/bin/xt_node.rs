@@ -2,6 +2,7 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use monsterxt::{
     apply::{Apply, Guest, Program, WasmGuest},
+    engine::Retention,
     error::{Code, Error, Result},
     gate::{EventKind, Gate, GateEvent, GateOptions},
     local::{COMPONENTS, Received, SendFrame},
@@ -24,9 +25,8 @@ use monsterxt_demo_cluster::{
         self, ActiveIpc, ActiveIpcSlot, CleanupInFlightGuard, CloseOutcome, EmergencyCleanup,
         NODES, ParentArgs, WORKER_DRAIN_DELAY, WorkerFaultController, create_attempt_ipc_dir,
         disconnect_error_message, endpoints, fatal_exit_code, finish_parent_process,
-        finish_parent_shutdown, finish_worker_owner, forward_ipc_to_worker,
-        laptop_timeouts_enabled, parse_parent_args, prepare_parent_process,
-        record_attempt_is_crash_loop, run_health_loop,
+        finish_parent_shutdown, finish_worker_owner, forward_ipc_to_worker, parse_parent_args,
+        pi_115200_enabled, prepare_parent_process, record_attempt_is_crash_loop, run_health_loop,
     },
     protocol::{
         FaultInject, NodeToSim, PollXtReply, SamplePayload, decode_sample_wire, encode_imu_sample,
@@ -54,14 +54,35 @@ use tokio::{
 };
 
 // TDMA schedule on MonsterXt's synchronized RunClock (gate.now()):
-//   - All 3 nodes poll their IMU/RF peripherals together at phase 0 ms (mod 33 ms).
-//   - The leader drains Gate::samples() at phase +12 ms so followers' samples arrive first.
-const TDMA_PERIOD_NS: u64 = 33_000_000;
+//   - Default: 30 Hz (33 ms period, leader drains at +12 ms, 100 ms IMU freshness).
+//   - --pi-115200: 10 Hz (100 ms period, leader drains at +30 ms, 250 ms IMU freshness).
 const TDMA_POLL_PHASE_NS: u64 = 0;
-const TDMA_FLIGHT_PHASE_NS: u64 = 12_000_000;
-const IMU_FRESHNESS_WINDOW: Duration = Duration::from_millis(100);
 const RF_RETRY_TTL: Duration = Duration::from_secs(5);
 const RF_RETRY_MAX: usize = 16;
+
+fn tdma_period_ns() -> u64 {
+    if pi_115200_enabled() {
+        100_000_000
+    } else {
+        33_000_000
+    }
+}
+
+fn tdma_flight_phase_ns() -> u64 {
+    if pi_115200_enabled() {
+        30_000_000
+    } else {
+        12_000_000
+    }
+}
+
+fn imu_freshness_window() -> Duration {
+    if pi_115200_enabled() {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(100)
+    }
+}
 
 struct InFlightSensor {
     run: String,
@@ -115,7 +136,19 @@ fn join_error(err: tokio::task::JoinError) -> Error {
 
 fn proc_options() -> monsterxt::proc::Options {
     let mut opts = monsterxt::proc::Options::default();
-    if laptop_timeouts_enabled() {
+    if pi_115200_enabled() {
+        opts.protocol.election_timeout = 2_500;
+        opts.protocol.append_timeout = 1_500;
+        opts.protocol.rpc_max = 16;
+        opts.protocol.rpc_max_bytes = 3_072;
+        opts.protocol.keep = Some(Retention {
+            target: 500,
+            trigger: 650,
+        });
+        opts.protocol.repair.pages = 1;
+        opts.protocol.repair.timeout = 45_000;
+        opts.local_timeout = Duration::from_millis(1_500);
+    } else {
         opts.protocol.election_timeout = 450;
         opts.protocol.append_timeout = 600;
         opts.local_timeout = Duration::from_millis(800);
@@ -125,18 +158,22 @@ fn proc_options() -> monsterxt::proc::Options {
 
 fn gate_options() -> GateOptions {
     let mut opts = GateOptions::default();
-    if laptop_timeouts_enabled() {
+    if pi_115200_enabled() {
+        opts.local_timeout = Duration::from_millis(1_500);
+        opts.apply_timeout = Some(Duration::from_millis(1_500));
+        opts.clock_sync_interval = Duration::from_millis(500);
+    } else {
         opts.local_timeout = Duration::from_millis(800);
         opts.apply_timeout = Some(Duration::from_millis(800));
-    } else {
-        opts.apply_timeout = Some(Duration::from_millis(250));
     }
     opts
 }
 
 fn supervisor_options() -> SupervisorOptions {
     let mut opts = SupervisorOptions::default();
-    if laptop_timeouts_enabled() {
+    if pi_115200_enabled() {
+        opts.startup_timeout = Duration::from_secs(5);
+    } else {
         opts.startup_timeout = Duration::from_secs(3);
     }
     opts
@@ -740,7 +777,8 @@ fn select_imu_batch(
     now: Instant,
     last_stepped_tick: &mut u64,
 ) -> Option<(f32, Vec<monsterxt_demo_cluster::autopilot::ImuSample>)> {
-    fresh_imu.retain(|_, (at, _, _, _)| now.duration_since(*at) <= IMU_FRESHNESS_WINDOW);
+    let freshness = imu_freshness_window();
+    fresh_imu.retain(|_, (at, _, _, _)| now.duration_since(*at) <= freshness);
     if fresh_imu.is_empty() {
         return None;
     }
@@ -1290,7 +1328,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
         loop {
             let delay = {
                 let g = p_gate.borrow();
-                next_tdma_delay(g.as_ref(), TDMA_PERIOD_NS, TDMA_POLL_PHASE_NS)
+                next_tdma_delay(g.as_ref(), tdma_period_ns(), TDMA_POLL_PHASE_NS)
             };
             tokio::time::sleep(delay).await;
             let Some(gate) = p_gate.borrow().clone() else {
@@ -1379,7 +1417,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
         loop {
             let delay = {
                 let g = loop_gate.borrow();
-                next_tdma_delay(g.as_ref(), TDMA_PERIOD_NS, TDMA_FLIGHT_PHASE_NS)
+                next_tdma_delay(g.as_ref(), tdma_period_ns(), tdma_flight_phase_ns())
             };
             tokio::time::sleep(delay).await;
             let Some(gate) = loop_gate.borrow().clone() else {

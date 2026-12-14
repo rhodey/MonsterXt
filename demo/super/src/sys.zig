@@ -711,9 +711,6 @@ pub fn rotateFileInPlace(
     return .rotated;
 }
 
-extern "c" fn cfsetispeed(termios_p: *posix.termios, speed: posix.speed_t) c_int;
-extern "c" fn cfsetospeed(termios_p: *posix.termios, speed: posix.speed_t) c_int;
-
 /// Open a POSIX UART serial device (e.g. /dev/ttySC0) in raw 8N1 non-blocking mode.
 /// Supports SC16IS752 SPI-UART speeds up to 921600 / 1000000 baud on Raspberry Pi OS.
 pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
@@ -725,24 +722,26 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
     }, 0);
     errdefer closeFd(fd);
 
-    var tio = try posix.tcgetattr(fd);
-    // Raw 8N1, no flow control, no echo, no canonical line buffering.
-    tio.iflag = .{};
-    tio.oflag = .{};
-    tio.lflag = .{};
-    tio.cflag.CSIZE = .CS8;
-    tio.cflag.CREAD = true;
-    tio.cflag.CLOCAL = true;
-    tio.cflag.PARENB = false;
-    tio.cflag.CSTOPB = false;
-    if (@hasField(@TypeOf(tio.cflag), "CRTSCTS")) {
-        tio.cflag.CRTSCTS = false;
-    }
-    tio.cc[@intFromEnum(posix.V.MIN)] = 0;
-    tio.cc[@intFromEnum(posix.V.TIME)] = 0;
-
     if (builtin.os.tag == .linux) {
-        const speed: posix.speed_t = switch (baud) {
+        const linux = std.os.linux;
+        var tio: linux.termios = undefined;
+        if (linux.errno(linux.tcgetattr(fd, &tio)) != .SUCCESS) return error.NotATerminal;
+        // Raw 8N1, no flow control, no echo, no canonical line buffering.
+        tio.iflag = .{};
+        tio.oflag = .{};
+        tio.lflag = .{};
+        tio.cflag = .{
+            .CSIZE = .CS8,
+            .CREAD = true,
+            .CLOCAL = true,
+            .PARENB = false,
+            .CSTOPB = false,
+            .CRTSCTS = false,
+        };
+        tio.cc[@intFromEnum(linux.V.MIN)] = 0;
+        tio.cc[@intFromEnum(linux.V.TIME)] = 0;
+
+        const speed: linux.speed_t = switch (baud) {
             115200 => .B115200,
             230400 => .B230400,
             460800 => .B460800,
@@ -750,19 +749,41 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
             1000000 => .B1000000,
             else => return error.UnsupportedBaudRate,
         };
-        if (cfsetispeed(&tio, speed) != 0 or cfsetospeed(&tio, speed) != 0) {
+        const cbaud_mask: u32 = 0o010017;
+        var cflag_bits: u32 = @bitCast(tio.cflag);
+        cflag_bits = (cflag_bits & ~cbaud_mask) | @intFromEnum(speed);
+        tio.cflag = @bitCast(cflag_bits);
+        tio.ispeed = speed;
+        tio.ospeed = speed;
+
+        if (linux.errno(linux.tcsetattr(fd, .NOW, &tio)) != .SUCCESS) {
             return error.UnsupportedBaudRate;
         }
+        return fd;
     } else if (builtin.os.tag == .macos) {
+        var tio = try posix.tcgetattr(fd);
+        // Raw 8N1, no flow control, no echo, no canonical line buffering.
+        tio.iflag = .{};
+        tio.oflag = .{};
+        tio.lflag = .{};
+        tio.cflag.CSIZE = .CS8;
+        tio.cflag.CREAD = true;
+        tio.cflag.CLOCAL = true;
+        tio.cflag.PARENB = false;
+        tio.cflag.CSTOPB = false;
+        if (@hasField(@TypeOf(tio.cflag), "CRTSCTS")) {
+            tio.cflag.CRTSCTS = false;
+        }
+        tio.cc[@intFromEnum(posix.V.MIN)] = 0;
+        tio.cc[@intFromEnum(posix.V.TIME)] = 0;
         // On macOS, speed_t is the literal integer baud rate in termios.
         tio.ispeed = @enumFromInt(baud);
         tio.ospeed = @enumFromInt(baud);
+        try posix.tcsetattr(fd, .NOW, tio);
+        return fd;
     } else {
         return error.UnsupportedOs;
     }
-
-    try posix.tcsetattr(fd, .NOW, tio);
-    return fd;
 }
 
 extern "c" fn shm_unlink(name: [*:0]const u8) c_int;
