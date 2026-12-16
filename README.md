@@ -9,7 +9,7 @@ MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
 called with `seq == 1 && idx == 0` at the right times. Watch live!
 
-<a href="https://www.youtube.com/@AmericanSmeagol/live">
+<a href="https://www.youtube.com/@americansmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
 </a>
 
