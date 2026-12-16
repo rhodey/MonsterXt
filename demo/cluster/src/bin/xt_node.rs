@@ -26,7 +26,7 @@ use monsterxt_demo_cluster::{
         NODES, ParentArgs, WORKER_DRAIN_DELAY, WorkerFaultController, cleanup_failed_attempt_ipc,
         cleanup_prev_active_ipc, create_attempt_ipc_dir, disconnect_error_message, endpoints,
         fatal_exit_code, finish_parent_process, finish_parent_shutdown, finish_worker_owner,
-        forward_ipc_to_worker, parse_parent_args, pi_115200_enabled, prepare_parent_process,
+        forward_ipc_to_worker, parse_parent_args, prepare_parent_process,
         record_attempt_is_crash_loop, remove_dir_all_ignore_not_found, run_health_loop,
     },
     protocol::{
@@ -55,26 +55,17 @@ use tokio::{
 };
 
 // TDMA schedule on MonsterXt's synchronized RunClock (gate.now()):
-//   - Default: 30 Hz (33 ms period, leader drains at +12 ms, 100 ms IMU freshness).
-//   - --pi-115200: 10 Hz (100 ms period, leader drains at +30 ms, 250 ms IMU freshness).
+//   - 30 Hz (33 ms period, leader drains at +12 ms, 100 ms IMU freshness).
 const TDMA_POLL_PHASE_NS: u64 = 0;
 const RF_RETRY_TTL: Duration = Duration::from_secs(5);
 const RF_RETRY_MAX: usize = 16;
 
 fn tdma_period_ns() -> u64 {
-    if pi_115200_enabled() {
-        100_000_000
-    } else {
-        33_000_000
-    }
+    33_000_000
 }
 
 fn tdma_flight_phase_ns() -> u64 {
-    if pi_115200_enabled() {
-        30_000_000
-    } else {
-        12_000_000
-    }
+    12_000_000
 }
 
 struct InFlightSensor {
@@ -129,46 +120,28 @@ fn join_error(err: tokio::task::JoinError) -> Error {
 
 fn proc_options() -> monsterxt::proc::Options {
     let mut opts = monsterxt::proc::Options::default();
-    if pi_115200_enabled() {
-        opts.protocol.election_timeout = 2_500;
-        opts.protocol.append_timeout = 1_500;
-        opts.protocol.rpc_max = 16;
-        opts.protocol.rpc_max_bytes = 3_072;
-        opts.protocol.keep = Some(Retention {
-            target: 500,
-            trigger: 650,
-        });
-        opts.protocol.repair.pages = 1;
-        opts.protocol.repair.timeout = 45_000;
-        opts.local_timeout = Duration::from_millis(1_500);
-    } else {
-        opts.protocol.election_timeout = 450;
-        opts.protocol.append_timeout = 600;
-        opts.local_timeout = Duration::from_millis(800);
-    }
+    opts.protocol.election_timeout = 450;
+    opts.protocol.append_timeout = 600;
+    opts.protocol.keep = Some(Retention {
+        target: 2_000,
+        trigger: 2_500,
+    });
+    opts.protocol.repair.pages = 16;
+    opts.protocol.repair.timeout = 5_000;
+    opts.local_timeout = Duration::from_millis(800);
     opts
 }
 
 fn gate_options() -> GateOptions {
     let mut opts = GateOptions::default();
-    if pi_115200_enabled() {
-        opts.local_timeout = Duration::from_millis(1_500);
-        opts.apply_timeout = Some(Duration::from_millis(1_500));
-        opts.clock_sync_interval = Duration::from_millis(500);
-    } else {
-        opts.local_timeout = Duration::from_millis(800);
-        opts.apply_timeout = Some(Duration::from_millis(800));
-    }
+    opts.local_timeout = Duration::from_millis(800);
+    opts.apply_timeout = Some(Duration::from_millis(800));
     opts
 }
 
 fn supervisor_options() -> SupervisorOptions {
     let mut opts = SupervisorOptions::default();
-    if pi_115200_enabled() {
-        opts.startup_timeout = Duration::from_secs(5);
-    } else {
-        opts.startup_timeout = Duration::from_secs(3);
-    }
+    opts.startup_timeout = Duration::from_secs(3);
     opts
 }
 

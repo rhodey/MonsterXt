@@ -95,7 +95,7 @@ echo "Building demo/cluster for $host (ft-node)..."
 echo "Building demo/super for $host (demo, super-node, flight-bridge)..."
 (cd "$root/demo/super" && zig build -Doptimize=ReleaseSafe)
 
-set -- --external-xt "1=${pi1_ip}:49101,2=${pi2_ip}:49101,3=${pi3_ip}:49101" --pi-115200 "$@"
+set -- --external-xt "1=${pi1_ip}:49101,2=${pi2_ip}:49101,3=${pi3_ip}:49101" "$@"
 
 echo "Validating demo options ($*)..."
 "$root/demo/super/zig-out/bin/demo" --check-args "$@"
@@ -128,7 +128,7 @@ dir_addr="${mac2_ip}:49300"
 
 start_all_pis "$xt_out_addr" "$dir_addr"
 
-if ! launch_mac_demo "$@"; then
+if ! launch_mac_demo_terminal "$@"; then
     remote_stop_previous 0 || true
     stop_all_pis || true
     exit 1

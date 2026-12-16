@@ -18,7 +18,7 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (matches superlin
 /// sole packet delimiter. No extra CRC32 is added because MonsterXt and MonsterFt
 /// already attach an 8-byte XXH3 checksum to every cluster frame before send().
 pub const UART_DELIM: u8 = 0x00;
-pub const MAX_UART_FRAME_BYTES: usize = 65536;
+pub const MAX_UART_FRAME_BYTES: usize = 256 * 1024;
 
 /// Encode `src` using COBS and append a trailing `0x00` packet delimiter into `out`.
 /// Encoded bytes never contain `0x00` except for the final delimiter.

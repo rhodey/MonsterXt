@@ -96,12 +96,69 @@ const CHILD_UNREAPABLE_LOG_TICKS: u32 = 10; // 5.0s active time unreapable after
 const CHILD_KILL_RETRY_MS: u64 = 250;
 const HUD_NODE_LIVE_TTL_MS: u64 = 3_500;
 pub const HUD_ELECTION_GRACE_MS: u64 = 3_000;
-pub const HUD_ELECTION_GRACE_PI_115200_MS: u64 = 5_000;
 pub const HUD_JOIN_GRACE_MS: u64 = 1_000;
+pub const HUD_OUT_DEGRADE_GRACE_MS: u64 = 200;
+
+/// Intentional display/log-only smoothing (`OutVoterDisplay`) with zero effect on 2-of-3
+/// actuation in `flight_bridge.zig`/`voter.zig`. Holds `3 -> 2` transitions for
+/// `HUD_OUT_DEGRADE_GRACE_MS` (200 ms) so 2-10 ms Raspberry Pi Wi-Fi arrival skew or a
+/// single dropped UDP packet does not cause false yellow `OUT 2/3` HUD flickers, while
+/// still dropping immediately (0 ms) on confirmed outliers, bad CRCs, or >500 ms blackouts.
+pub const OutVoterDisplay = struct {
+    displayed: u8 = 0,
+    degrade_since_ms: ?u64 = null,
+
+    pub fn observeVote(self: *OutVoterDisplay, voters: u8, has_outlier: bool, now_ms: u64) void {
+        if (voters >= 3) {
+            self.displayed = 3;
+            self.degrade_since_ms = null;
+            return;
+        }
+        if (voters < 2) return;
+        if (has_outlier or self.displayed < 3) {
+            self.displayed = 2;
+            self.degrade_since_ms = null;
+            return;
+        }
+        if (self.degrade_since_ms) |since| {
+            if ((now_ms -| since) >= HUD_OUT_DEGRADE_GRACE_MS) {
+                self.displayed = 2;
+                self.degrade_since_ms = null;
+            }
+        } else {
+            self.degrade_since_ms = now_ms;
+        }
+    }
+
+    /// Immediately reflect a confirmed 3rd-node dissent (outlier) or bad actuator CRC
+    /// when currently showing 3/3. Never fabricates 2/3 from 0/3.
+    pub fn observeDegraded(self: *OutVoterDisplay) void {
+        if (self.displayed >= 3) {
+            self.displayed = 2;
+        }
+        self.degrade_since_ms = null;
+    }
+
+    pub fn reset(self: *OutVoterDisplay) void {
+        self.displayed = 0;
+        self.degrade_since_ms = null;
+    }
+
+    pub fn value(self: *OutVoterDisplay, now_ms: u64) u8 {
+        if (self.displayed == 3) {
+            if (self.degrade_since_ms) |since| {
+                if ((now_ms -| since) >= HUD_OUT_DEGRADE_GRACE_MS) {
+                    self.displayed = 2;
+                    self.degrade_since_ms = null;
+                }
+            }
+        }
+        return self.displayed;
+    }
+};
 const FT_MANEUVER_INFLIGHT_TIMEOUT_MS: u64 = 3_000;
 const FT_WIPE_IGNORE_MS: u64 = 400;
 const XT_BLACKOUT_ALERT_MS: u64 = 2_500;
-const XT_BLACKOUT_ALERT_PI_115200_MS: u64 = 5_000;
 const EXT_XT_SILENT_MS: u64 = 10_000;
 const EXT_XT_BOOT_GRACE_MS: u64 = 15_000;
 
@@ -165,7 +222,6 @@ const Config = struct {
     hz: i32 = 30,
     seconds: u64 = 0,
     chaos: bool = false,
-    pi_115200: bool = false,
     teleport: bool = true,
     time_spec: []const u8 = "daylight",
     weather_spec: []const u8 = "fair",
@@ -1004,7 +1060,6 @@ fn spawnSuperNode(
     bridge_bind_port: u16,
     out_target_port: u16,
     tcp_base_port: u16,
-    pi_115200: bool,
     parent_rd_fd: sys.fd_t,
 ) !sys.pid_t {
     var bridge_bind_s: [32]u8 = undefined;
@@ -1047,10 +1102,6 @@ fn spawnSuperNode(
         try argv.append(alloc, "--peer");
         try argv.append(alloc, spec);
         p_count += 1;
-    }
-
-    if (pi_115200 and std.mem.eql(u8, kind, "xt")) {
-        try argv.append(alloc, "--pi-115200");
     }
 
     const child = try std.process.spawn(io, .{
@@ -1305,7 +1356,6 @@ fn usage() noreturn {
         \\  --hz N                  Sim dataref frequency in Hz (default 30)
         \\  --seconds N             Run duration in seconds (default 0 = Ctrl+C)
         \\  --chaos                 Enable automated 24-fault Chaos Director
-        \\  --pi-115200             Use 115200-baud Pi UART timeouts/retention and default --hz 10
         \\  --external-xt SPEC      Use remote Pi Xt super-nodes (1=IP:PORT,2=...,3=...)
         \\  --no-teleport           Skip initial SF Bay PREL teleport
         \\  --time SPEC             Time of day: daylight|morning|noon|afternoon|sunset|night|keep|HH:MM (UTC, default daylight)
@@ -1336,7 +1386,6 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var cfg: Config = .{};
-    var hz_set = false;
     var cleanup_tmp = false;
     var check_args = false;
     var i: usize = 1;
@@ -1364,13 +1413,10 @@ pub fn main(init: std.process.Init) !void {
                 return error.InvalidHz;
             }
             cfg.hz = hz;
-            hz_set = true;
         } else if (std.mem.eql(u8, a, "--seconds")) {
             cfg.seconds = try std.fmt.parseInt(u64, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--chaos")) {
             cfg.chaos = true;
-        } else if (std.mem.eql(u8, a, "--pi-115200")) {
-            cfg.pi_115200 = true;
         } else if (std.mem.eql(u8, a, "--no-teleport")) {
             cfg.teleport = false;
         } else if (std.mem.eql(u8, a, "--time")) {
@@ -1410,10 +1456,6 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("unknown flag: {s}\n", .{a});
             usage();
         }
-    }
-
-    if (cfg.pi_115200 and !hz_set) {
-        cfg.hz = 10;
     }
 
     if (check_args) return;
@@ -1498,10 +1540,7 @@ pub fn main(init: std.process.Init) !void {
     // 2. Spawn 3 local Xt super-nodes (unless talking to remote Raspberry Pis).
     const xt_push_port: u16 = if (cfg.no_xplane) DIRECTOR_UDP_PORT else BRIDGE_XT_PORT;
     if (cfg.external_xt_spec == null) {
-        logLine(
-            "[demo] Spawning 3 local Xt super-nodes (4-proc xt-node, timeouts={s})...",
-            .{if (cfg.pi_115200) "pi-115200" else "default"},
-        );
+        logLine("[demo] Spawning 3 local Xt super-nodes (4-proc xt-node)...", .{});
         for (NODE_IDS, 0..) |id, idx| {
             var slot = SuperSlot{
                 .kind = "xt",
@@ -1527,7 +1566,6 @@ pub fn main(init: std.process.Init) !void {
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
-                cfg.pi_115200,
                 lifeline.rd,
             ) catch |err| blk: {
                 logError("SUPER_EXIT xt-{s} initial spawn failed: {any}", .{ id, err });
@@ -1575,7 +1613,6 @@ pub fn main(init: std.process.Init) !void {
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
-                cfg.pi_115200,
                 lifeline.rd,
             ) catch |err| blk: {
                 logError("SUPER_EXIT ft-{s} initial spawn failed: {any}", .{ id, err });
@@ -1644,7 +1681,8 @@ pub fn main(init: std.process.Init) !void {
     var last_control_lat_us: u64 = 0;
     var last_control_samples: u32 = 0;
     var last_control_ms: ?u64 = null;
-    var actuator_voters: u8 = 0;
+    // Intentional display/log-only smoothing of `OUT x/3` (does not affect 2-of-3 actuation).
+    var out_voter_display: OutVoterDisplay = .{};
     var synth_voter: voter_mod.ActuatorVoter = .{};
     var last_outlier_seq: i64 = -1;
     var last_outlier_node: SmallStr = .{};
@@ -2273,7 +2311,9 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 if (m.voters >= 2) {
-                    actuator_voters = m.voters;
+                    out_voter_display.observeVote(m.voters, m.outlier != null, t);
+                } else if (m.outlier != null) {
+                    out_voter_display.observeDegraded();
                 }
                 if (m.applied) {
                     const run_s = m.run orelse "";
@@ -2330,6 +2370,9 @@ pub fn main(init: std.process.Init) !void {
                         // Headless mode: synth_voter is the single authoritative 2-of-3 actuator voter.
                         const vote = synth_voter.submit(from, run_s, m.seq, cmd);
                         if (vote.crc_bad) {
+                            if (!(run_s.len > 0 and synth_voter.isRetiredRun(run_s))) {
+                                out_voter_display.observeDegraded();
+                            }
                             if ((t -| last_out_crc_log_ms) >= 2000) {
                                 last_out_crc_log_ms = t;
                                 logLine("[XT-FC] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped (2/3 majority flying)", .{ from, m.seq });
@@ -2379,7 +2422,11 @@ pub fn main(init: std.process.Init) !void {
                             last_control_ms = t;
                             stale_logged = false;
                         }
-                        if (vote.voters >= 2) actuator_voters = vote.voters;
+                        if (vote.voters >= 2) {
+                            out_voter_display.observeVote(vote.voters, vote.outlier_mask != 0, t);
+                        } else if (vote.outlier_mask != 0) {
+                            out_voter_display.observeDegraded();
+                        }
                         if (m.sample_count > 0 and vote.voters > 0 and !vote.is_outlier) {
                             if (xt_leader.isEmpty() and nodeIndex(from) != null and !(xt_cleared_leader.eql(from) and (t -| xt_leader_lost_ms) < 5_000)) {
                                 xt_leader.set(from);
@@ -2393,6 +2440,9 @@ pub fn main(init: std.process.Init) !void {
                         // X-Plane mode: flight-bridge is the single authoritative voter (via actuator_voted);
                         // mirrored control frames only validate CRC/range for logging and extract leader timing/IMU count.
                         if (!cmd.isValid() or !cmd.verifyCrc32()) {
+                            if (!(run_s.len > 0 and synth_voter.isRetiredRun(run_s))) {
+                                out_voter_display.observeDegraded();
+                            }
                             if ((t -| last_out_crc_log_ms) >= 2000) {
                                 last_out_crc_log_ms = t;
                                 logLine("[XT-FC] ACTUATOR CRC BAD from=xt-{s} :{d} — dropped (2/3 majority flying)", .{ from, m.seq });
@@ -2813,7 +2863,6 @@ pub fn main(init: std.process.Init) !void {
                     slot.bridge_bind_port,
                     slot.out_target_port,
                     slot.tcp_base_port,
-                    cfg.pi_115200,
                     lifeline.rd,
                 )) |new_pid| {
                     spawned.items[slot.spawned_idx] = new_pid;
@@ -2933,7 +2982,7 @@ pub fn main(init: std.process.Init) !void {
             clearClusterLeader(&xt_leader, &xt_followers, &xt_follower_mask, &xt_leader_lost_ms, &xt_cleared_leader, t);
             last_xt_leader_activity_ms = 0;
             xt_leader_from_control = false;
-            actuator_voters = 0;
+            out_voter_display.reset();
             last_control_samples = 0;
             hud_dirty = true;
             logLine("[XT-FC] NO FRESH CONTROL (>500ms) — emergency fail-safe active while cluster elects", .{});
@@ -2945,8 +2994,7 @@ pub fn main(init: std.process.Init) !void {
             const telemetry_live = isXtTelemetryLive(cfg.no_xplane, bridge_alive, sim_state_fresh, rref_stale_alerted);
             const control_ref_ms = last_control_ms orelse unpaused_since_ms.?;
             const gap_ms = t -| control_ref_ms;
-            const xt_blackout_alert_ms: u64 = if (cfg.pi_115200) XT_BLACKOUT_ALERT_PI_115200_MS else XT_BLACKOUT_ALERT_MS;
-            if (telemetry_live and gap_ms >= xt_blackout_alert_ms and !blackout_alerted) {
+            if (telemetry_live and gap_ms >= XT_BLACKOUT_ALERT_MS and !blackout_alerted) {
                 blackout_alerted = true;
                 blackout_since_ms = control_ref_ms;
                 logError("XT_BLACKOUT no fresh control for {d}ms (alt={d:.0}ft ias={d:.0}kt pitch={d:.1} roll={d:.1})", .{
@@ -3078,11 +3126,11 @@ pub fn main(init: std.process.Init) !void {
                     .xt_live = nodeLiveMask(xt_node_live_ms, t),
                     .xt_leader_lost_ms = xt_leader_lost_ms,
                     .xt_leader_elected_ms = xt_leader_elected_ms,
-                    .xt_election_grace_ms = if (cfg.pi_115200) HUD_ELECTION_GRACE_PI_115200_MS else HUD_ELECTION_GRACE_MS,
+                    .xt_election_grace_ms = HUD_ELECTION_GRACE_MS,
                     .xt_seq = last_control_seq,
                     .xt_lat_us = last_control_lat_us,
                     .xt_imu = last_control_samples,
-                    .xt_out = actuator_voters,
+                    .xt_out = out_voter_display.value(t),
                     .xt_notes = &xt_node_notes,
                     .toast = &hud_toast,
                 });
@@ -3509,7 +3557,7 @@ pub fn main(init: std.process.Init) !void {
                         last_control_seq,
                         @as(f64, @floatFromInt(last_control_lat_us)) / 1000.0,
                         last_control_samples,
-                        actuator_voters,
+                        out_voter_display.value(t),
                         modeName(out.mode),
                         phaseName(out.phase),
                         sim.alt_ft,
@@ -3560,11 +3608,11 @@ pub fn main(init: std.process.Init) !void {
                 .xt_live = nodeLiveMask(xt_node_live_ms, t),
                 .xt_leader_lost_ms = xt_leader_lost_ms,
                 .xt_leader_elected_ms = xt_leader_elected_ms,
-                .xt_election_grace_ms = if (cfg.pi_115200) HUD_ELECTION_GRACE_PI_115200_MS else HUD_ELECTION_GRACE_MS,
+                .xt_election_grace_ms = HUD_ELECTION_GRACE_MS,
                 .xt_seq = last_control_seq,
                 .xt_lat_us = last_control_lat_us,
                 .xt_imu = last_control_samples,
-                .xt_out = actuator_voters,
+                .xt_out = out_voter_display.value(t),
                 .xt_notes = &xt_node_notes,
                 .toast = &hud_toast,
             });

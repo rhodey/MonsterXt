@@ -28,7 +28,8 @@ const writeClusterNodesJson = demo.writeClusterNodesJson;
 const writeClusterNodesJsonWithGrace = demo.writeClusterNodesJsonWithGrace;
 const HUD_JOIN_GRACE_MS = demo.HUD_JOIN_GRACE_MS;
 const HUD_ELECTION_GRACE_MS = demo.HUD_ELECTION_GRACE_MS;
-const HUD_ELECTION_GRACE_PI_115200_MS = demo.HUD_ELECTION_GRACE_PI_115200_MS;
+const HUD_OUT_DEGRADE_GRACE_MS = demo.HUD_OUT_DEGRADE_GRACE_MS;
+const OutVoterDisplay = demo.OutVoterDisplay;
 const xtListenIp = demo.xtListenIp;
 const isSimActive = demo.isSimActive;
 const xtNonLeaderAppliesToRun = demo.xtNonLeaderAppliesToRun;
@@ -377,10 +378,11 @@ test "writeClusterNodesJson keeps live healthy nodes electing or joining during 
     }
     parsed.deinit();
 
-    // 5. Custom Pi-115200 grace stays electing past HUD_ELECTION_GRACE_MS and expires at HUD_ELECTION_GRACE_PI_115200_MS.
+    // 5. Custom election grace stays electing past HUD_ELECTION_GRACE_MS and expires at custom grace.
+    const custom_grace_ms: u64 = HUD_ELECTION_GRACE_MS + 2_000;
     notes = @splat(.{});
     w = .fixed(&buf);
-    try writeClusterNodesJsonWithGrace(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, HUD_ELECTION_GRACE_PI_115200_MS, 5_000 + HUD_ELECTION_GRACE_MS + 500);
+    try writeClusterNodesJsonWithGrace(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, custom_grace_ms, 5_000 + HUD_ELECTION_GRACE_MS + 500);
     parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
     for (parsed.value.array.items) |item| {
         try std.testing.expectEqualStrings("electing", item.object.get("role").?.string);
@@ -388,7 +390,7 @@ test "writeClusterNodesJson keeps live healthy nodes electing or joining during 
     parsed.deinit();
 
     w = .fixed(&buf);
-    try writeClusterNodesJsonWithGrace(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, HUD_ELECTION_GRACE_PI_115200_MS, 5_000 + HUD_ELECTION_GRACE_PI_115200_MS);
+    try writeClusterNodesJsonWithGrace(&w, "", .{ false, false, false }, .{ true, true, true }, &notes, 5_000, 0, custom_grace_ms, 5_000 + custom_grace_ms);
     parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
     for (parsed.value.array.items) |item| {
         try std.testing.expectEqualStrings("offline", item.object.get("role").?.string);
@@ -611,4 +613,90 @@ test "pollSlotChildPgroupDrain returns draining, timed_out, then clear" {
     try std.testing.expectEqual(PgroupDrainState.timed_out, pollSlotChildPgroupDrain(&slot, 2_000 + SUPER_PGROUP_WAIT_CAP_MS));
     try std.testing.expectEqual(@as(sys.pid_t, 0), slot.last_child_pid);
     try std.testing.expectEqual(PgroupDrainState.clear, pollSlotChildPgroupDrain(&slot, 5_000));
+}
+
+test "OutVoterDisplay upgrades immediately on startup and recovery" {
+    var d: OutVoterDisplay = .{};
+    try std.testing.expectEqual(@as(u8, 0), d.value(100));
+
+    // Ignored < 2 votes at startup.
+    d.observeVote(1, false, 110);
+    try std.testing.expectEqual(@as(u8, 0), d.value(110));
+
+    // 0 -> 2 immediately.
+    d.observeVote(2, false, 120);
+    try std.testing.expectEqual(@as(u8, 2), d.value(120));
+
+    // 2 -> 3 immediately.
+    d.observeVote(3, false, 125);
+    try std.testing.expectEqual(@as(u8, 3), d.value(125));
+
+    // Reset (blackout) -> 0 immediately, then recover 0 -> 2 -> 3 immediately.
+    d.reset();
+    try std.testing.expectEqual(@as(u8, 0), d.value(200));
+    d.observeVote(2, false, 210);
+    try std.testing.expectEqual(@as(u8, 2), d.value(210));
+    d.observeVote(3, false, 215);
+    try std.testing.expectEqual(@as(u8, 3), d.value(215));
+}
+
+test "OutVoterDisplay hides transient Wi-Fi stagger and clears grace timer on 3/3" {
+    var d: OutVoterDisplay = .{};
+    d.observeVote(3, false, 1_000);
+
+    // 2nd Pi arrives at t=1_050, 3rd Pi arrives 8ms later at t=1_058.
+    d.observeVote(2, false, 1_050);
+    try std.testing.expectEqual(@as(u8, 3), d.value(1_055));
+    d.observeVote(3, false, 1_058);
+    try std.testing.expectEqual(@as(u8, 3), d.value(1_058));
+    try std.testing.expectEqual(@as(?u64, null), d.degrade_since_ms);
+
+    // Next stagger much later at t=1_500 must start a fresh grace window rather than degrading immediately.
+    d.observeVote(2, false, 1_500);
+    try std.testing.expectEqual(@as(u8, 3), d.value(1_500 + HUD_OUT_DEGRADE_GRACE_MS - 1));
+    d.observeVote(3, false, 1_500 + HUD_OUT_DEGRADE_GRACE_MS - 1);
+    try std.testing.expectEqual(@as(u8, 3), d.value(1_500 + HUD_OUT_DEGRADE_GRACE_MS + 50));
+}
+
+test "OutVoterDisplay degrades cleanly at grace expiry on sustained 2/3" {
+    var d: OutVoterDisplay = .{};
+    d.observeVote(3, false, 2_000);
+
+    // Repeated 2/3 votes do not push out degrade_since_ms.
+    d.observeVote(2, false, 2_100);
+    try std.testing.expectEqual(@as(?u64, 2_100), d.degrade_since_ms);
+    d.observeVote(2, false, 2_180);
+    try std.testing.expectEqual(@as(?u64, 2_100), d.degrade_since_ms);
+    try std.testing.expectEqual(@as(u8, 3), d.value(2_100 + HUD_OUT_DEGRADE_GRACE_MS - 1));
+
+    // Degrades at exact boundary via observeVote.
+    d.observeVote(2, false, 2_100 + HUD_OUT_DEGRADE_GRACE_MS);
+    try std.testing.expectEqual(@as(u8, 2), d.value(2_100 + HUD_OUT_DEGRADE_GRACE_MS));
+
+    // Also degrades at exact boundary purely via value(t) even if no further votes arrive.
+    d.observeVote(3, false, 3_000);
+    d.observeVote(2, false, 3_050);
+    try std.testing.expectEqual(@as(u8, 3), d.value(3_050 + HUD_OUT_DEGRADE_GRACE_MS - 1));
+    try std.testing.expectEqual(@as(u8, 2), d.value(3_050 + HUD_OUT_DEGRADE_GRACE_MS));
+    try std.testing.expectEqual(@as(?u64, null), d.degrade_since_ms);
+}
+
+test "OutVoterDisplay drops 3->2 immediately on outlier or bad CRC without fabricating 2 from 0" {
+    var d: OutVoterDisplay = .{};
+    // Never fabricate 2/3 from 0/3.
+    d.observeDegraded();
+    try std.testing.expectEqual(@as(u8, 0), d.value(100));
+
+    // Case A: rogue arrived 1st or 2nd -> observeVote(2, has_outlier=true).
+    d.observeVote(3, false, 1_000);
+    d.observeVote(2, true, 1_010);
+    try std.testing.expectEqual(@as(u8, 2), d.value(1_010));
+    try std.testing.expectEqual(@as(?u64, null), d.degrade_since_ms);
+
+    // Case B: rogue arrived 3rd (voters=0, outlier!=null) or bad actuator CRC -> observeDegraded().
+    d.observeVote(3, false, 2_000);
+    d.observeVote(2, false, 2_010); // even if a grace timer is pending
+    d.observeDegraded();
+    try std.testing.expectEqual(@as(u8, 2), d.value(2_010));
+    try std.testing.expectEqual(@as(?u64, null), d.degrade_since_ms);
 }

@@ -36,14 +36,15 @@ too. [![24/7 Live Demo](https://img.shields.io/badge/YouTube-24%2F7%20Live%20Dem
 - **RF CRC Bad** — Broadcasts a spoofed RF command with invalid CRC32; rejected deterministically by `step.c` under `SYNC`.
 - **RF Link Blackout** — Drops the shared GCS ⇄ Aircraft radio link for 6 s; Xt flies autonomously while Ft queues pending maneuvers until RF returns.
 
-### MacBook Neo
+### MacBook Neo + Raspi
 
-X-Plane 12 + OBS Studio + Ft and Xt clusters are running on 1 MacBook Neo with
-only 8GB RAM. The demo was written for the Xt cluster to run on 3x Raspi Zero
-2w connected by UART/serial but the dual-channel UART boards I got in the mail
-are maxed at 115200 baud. While waiting for new dual-channel UART boards all
-remains on the Mac and the situation is the Mac is seeing some CPU stalls under
-pressure.
+X-Plane 12 + OBS Studio + the Ft cluster run on 1 MacBook Neo. The demo allows
+running the Xt cluster on the MacBook too but instead Xt is hosted by 3x
+Raspberry Pi Zero 2W. Each Raspi has an FT2232H dual-channel UART and every Xt
+node has a 750 KB/s connection to every other node. The livestream sometimes
+shows IMU at 2/3 instead of 3/3 even with no chaos element active and this is
+due to Ft to Xt comms now being UDP over LAN. The clusters don't mind! And
+actually IMU 1/3 flies no problem too thanks to other system design parameters.
 
 ### Copyright
 LOCK HOST, INC. 2026.

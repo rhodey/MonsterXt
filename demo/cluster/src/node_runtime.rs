@@ -6,7 +6,6 @@ use bytes::Bytes;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
-    env,
     fs::{File, OpenOptions},
     future::Future,
     io,
@@ -744,10 +743,6 @@ where
 
 pub fn endpoints(role: &str) -> (String, String) {
     (format!("gate-{role}"), format!("{role}-gate"))
-}
-
-pub fn pi_115200_enabled() -> bool {
-    env::var_os("MONSTERXT_PI_115200").is_some()
 }
 
 pub fn record_attempt_is_crash_loop(starts: &mut VecDeque<Instant>, now: Instant) -> bool {

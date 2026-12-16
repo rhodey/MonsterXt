@@ -8,7 +8,7 @@ usage() {
 Usage: prepare-image.sh <hostname> [options]
 
 Clone the base Raspberry Pi OS Lite arm64 image and bake headless Wi-Fi,
-key-only SSH auth (password login disabled), and SC16IS752 SPI dual-UART overlay configuration into bootfs.
+key-only SSH auth (password login disabled), and UART configuration into bootfs.
 
 Options:
   --ssid NAME         Wi-Fi SSID (default: SETUP-E16E)
@@ -17,8 +17,6 @@ Options:
   --ssh-key PATH      SSH public key to authorize (default: ~/.ssh/id_ed25519.pub, or ~/.ssh/id_rsa.pub)
   --user NAME         Login username (default: pi)
   --pass PASS         Local console fallback password (default: pi; SSH password login disabled)
-  --int-pin GPIO      SC16IS752 IRQ BCM GPIO pin (default: 24)
-  --xtal HZ           SC16IS752 crystal frequency in Hz (default: 1843200)
   --base-img PATH     Base decompressed .img (default: demo/pi/images/raspios-lite-arm64.img)
   --out-img PATH      Output .img path (default: demo/pi/images/<hostname>.img)
   --keep-mounted      Leave bootfs mounted after configuring (prints disk node)
@@ -51,8 +49,6 @@ elif [ -s "$HOME/.ssh/id_rsa.pub" ]; then
 fi
 pi_user="pi"
 pi_pass="pi"
-int_pin="24"
-xtal="1843200"
 base_img="$script_dir/images/raspios-lite-arm64.img"
 out_img=""
 keep_mounted=0
@@ -65,8 +61,6 @@ while [ "$#" -gt 0 ]; do
         --ssh-key) ssh_key_file=$2; shift 2 ;;
         --user) pi_user=$2; shift 2 ;;
         --pass) pi_pass=$2; shift 2 ;;
-        --int-pin) int_pin=$2; shift 2 ;;
-        --xtal) xtal=$2; shift 2 ;;
         --base-img) base_img=$2; shift 2 ;;
         --out-img) out_img=$2; shift 2 ;;
         --keep-mounted) keep_mounted=1; shift ;;
@@ -140,8 +134,6 @@ export CFG_WIFI_FILE="$wifi_file"
 export CFG_SSH_KEY_FILE="$ssh_key_file"
 export CFG_USER="$pi_user"
 export CFG_PASS_HASH="$pass_hash"
-export CFG_INT_PIN="$int_pin"
-export CFG_XTAL="$xtal"
 
 python3 - <<'PY'
 import json
@@ -156,8 +148,6 @@ wifi_file = Path(os.environ["CFG_WIFI_FILE"])
 ssh_key_file = Path(os.environ["CFG_SSH_KEY_FILE"])
 pi_user = os.environ["CFG_USER"]
 pass_hash = os.environ["CFG_PASS_HASH"]
-int_pin = os.environ["CFG_INT_PIN"]
-xtal = os.environ["CFG_XTAL"]
 
 wifi_pass = wifi_file.read_text(encoding="utf-8").rstrip("\r\n")
 if not wifi_pass:
@@ -170,16 +160,7 @@ if not ssh_pubkey or "\n" in ssh_pubkey:
 config_path = mnt / "config.txt"
 config_text = config_path.read_text(encoding="utf-8")
 
-overlay_dir = mnt / "overlays"
-if (overlay_dir / "sc16is75x-spi.dtbo").exists():
-    overlay_line = f"dtoverlay=sc16is75x-spi,sc16is752,spi0-0,int_pin={int_pin},xtal={xtal}"
-elif (overlay_dir / "sc16is752-spi0.dtbo").exists():
-    overlay_line = f"dtoverlay=sc16is752-spi0,int_pin={int_pin},xtal={xtal}"
-else:
-    raise SystemExit("Neither sc16is75x-spi.dtbo nor sc16is752-spi0.dtbo found in overlays/")
-
 lines = config_text.splitlines()
-gpio_prefix = f"gpio={int_pin}="
 drop_exact = {
     "dtparam=audio=on",
     "dtparam=audio=off",
@@ -193,12 +174,12 @@ drop_exact = {
     "dtparam=spi=on",
     "# MonsterXt SC16IS752 (CJMCU-752) dual UART on SPI0 CE0",
     "# MonsterXt headless Pi Zero 2 W tuning + SC16IS752 (CJMCU-752) on SPI0 CE0",
+    "# MonsterXt headless Pi Zero 2 W tuning (FT2232H USB UART)",
 }
 filtered = [
     ln for ln in lines
     if ln.strip() not in drop_exact
     and not ln.strip().startswith("gpu_mem=")
-    and not ln.strip().startswith(gpio_prefix)
     and not ln.strip().startswith("dtoverlay=sc16is75")
 ]
 
@@ -213,15 +194,12 @@ if last_section != "[all]":
     filtered.append("[all]")
 
 filtered.extend([
-    "# MonsterXt headless Pi Zero 2 W tuning + SC16IS752 (CJMCU-752) on SPI0 CE0",
+    "# MonsterXt headless Pi Zero 2 W tuning (FT2232H USB UART)",
     "camera_auto_detect=0",
     "display_auto_detect=0",
     "dtparam=audio=off",
     "gpu_mem=16",
     "dtoverlay=disable-bt",
-    "dtparam=spi=on",
-    f"gpio={int_pin}=ip,pu",
-    overlay_line,
 ])
 config_path.write_text("\n".join(filtered) + "\n", encoding="utf-8")
 
@@ -292,6 +270,10 @@ if user_data_path.exists() and network_cfg_path.exists():
         "enable_ssh: true",
         "ssh_pwauth: false",
         "write_files:",
+        "  - path: /etc/udev/rules.d/50-monsterxt-ftdi-latency.rules",
+        '    permissions: "0644"',
+        "    content: |",
+        '      ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1", ATTR{event_char}="256"',
         "  - path: /etc/ssh/sshd_config.d/10-monsterxt-key-only.conf",
         '    permissions: "0644"',
         "    content: |",

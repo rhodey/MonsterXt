@@ -207,9 +207,28 @@ pub fn udpBind(addr: SockAddrV4) !fd_t {
     return fd;
 }
 
+var last_udp_send_err_ms = std.atomic.Value(u64).init(0);
+
 pub fn udpSendTo(fd: fd_t, data: []const u8, dest: SockAddrV4) void {
     var sa = dest.toPosix();
-    _ = c.sendto(fd, data.ptr, data.len, 0, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+    const rc = c.sendto(fd, data.ptr, data.len, 0, @ptrCast(&sa), @sizeOf(posix.sockaddr.in));
+    if (rc < 0) {
+        const err = c.errno(rc);
+        if (err == .AGAIN or err == .INTR) return;
+        const now = nowMs();
+        const prev = last_udp_send_err_ms.load(.monotonic);
+        if ((prev == 0 or (now -| prev) >= 5_000) and
+            last_udp_send_err_ms.cmpxchgStrong(prev, now, .monotonic, .monotonic) == null)
+        {
+            const hint: []const u8 = if (builtin.os.tag == .macos and err == .HOSTUNREACH)
+                " (macOS Local Network Privacy?)"
+            else
+                "";
+            std.debug.print("[sys] udpSendTo({d}.{d}.{d}.{d}:{d}) failed: {s}{s}\n", .{
+                dest.ip[0], dest.ip[1], dest.ip[2], dest.ip[3], dest.port, @tagName(err), hint,
+            });
+        }
+    }
 }
 
 /// Non-blocking UDP receive. Returns null when no packet is waiting.
@@ -741,9 +760,10 @@ pub fn rotateFileInPlace(
     return .rotated;
 }
 
-/// Open a POSIX UART serial device (e.g. /dev/ttySC0) in raw 8N1 non-blocking mode.
-/// Supports SC16IS752 SPI-UART speeds up to 921600 / 1000000 baud on Raspberry Pi OS.
+/// Open a POSIX UART serial device (e.g. /dev/ttyUSB0) in raw 8N1 non-blocking mode.
+/// Supports standard rates up to 4 Mbaud plus arbitrary rates (e.g. 6M) via Linux termios2.
 pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
+    if (baud == 0) return error.UnsupportedBaudRate;
     const fd = try posix.openat(posix.AT.FDCWD, path, .{
         .ACCMODE = .RDWR,
         .NOCTTY = true,
@@ -754,13 +774,8 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
 
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
-        var tio: linux.termios = undefined;
-        if (linux.errno(linux.tcgetattr(fd, &tio)) != .SUCCESS) return error.NotATerminal;
-        // Raw 8N1, no flow control, no echo, no canonical line buffering.
-        tio.iflag = .{};
-        tio.oflag = .{};
-        tio.lflag = .{};
-        tio.cflag = .{
+        const CFlag = @FieldType(linux.termios, "cflag");
+        const base_cflag: CFlag = .{
             .CSIZE = .CS8,
             .CREAD = true,
             .CLOCAL = true,
@@ -768,28 +783,73 @@ pub fn uartOpen(path: []const u8, baud: u32) !fd_t {
             .CSTOPB = false,
             .CRTSCTS = false,
         };
-        tio.cc[@intFromEnum(linux.V.MIN)] = 0;
-        tio.cc[@intFromEnum(linux.V.TIME)] = 0;
-
-        const speed: linux.speed_t = switch (baud) {
+        const std_speed: ?linux.speed_t = switch (baud) {
             115200 => .B115200,
             230400 => .B230400,
             460800 => .B460800,
             921600 => .B921600,
             1000000 => .B1000000,
-            else => return error.UnsupportedBaudRate,
+            2000000 => .B2000000,
+            3000000 => .B3000000,
+            4000000 => .B4000000,
+            else => null,
         };
-        const cbaud_mask: u32 = 0o010017;
-        var cflag_bits: u32 = @bitCast(tio.cflag);
-        cflag_bits = (cflag_bits & ~cbaud_mask) | @intFromEnum(speed);
-        tio.cflag = @bitCast(cflag_bits);
-        tio.ispeed = speed;
-        tio.ospeed = speed;
+        if (std_speed) |speed| {
+            var tio: linux.termios = undefined;
+            if (linux.errno(linux.tcgetattr(fd, &tio)) != .SUCCESS) return error.NotATerminal;
+            // Raw 8N1, no flow control, no echo, no canonical line buffering.
+            tio.iflag = .{};
+            tio.oflag = .{};
+            tio.lflag = .{};
+            tio.cflag = base_cflag;
+            tio.cc[@intFromEnum(linux.V.MIN)] = 0;
+            tio.cc[@intFromEnum(linux.V.TIME)] = 0;
 
-        if (linux.errno(linux.tcsetattr(fd, .NOW, &tio)) != .SUCCESS) {
-            return error.UnsupportedBaudRate;
+            const cbaud_mask: u32 = 0o010017;
+            var cflag_bits: u32 = @bitCast(tio.cflag);
+            cflag_bits = (cflag_bits & ~cbaud_mask) | @intFromEnum(speed);
+            tio.cflag = @bitCast(cflag_bits);
+            tio.ispeed = speed;
+            tio.ospeed = speed;
+
+            if (linux.errno(linux.tcsetattr(fd, .NOW, &tio)) != .SUCCESS) {
+                return error.UnsupportedBaudRate;
+            }
+            return fd;
+        } else {
+            const Termios2 = extern struct {
+                c_iflag: u32,
+                c_oflag: u32,
+                c_cflag: u32,
+                c_lflag: u32,
+                c_line: u8,
+                c_cc: [19]u8,
+                c_ispeed: u32,
+                c_ospeed: u32,
+            };
+            comptime {
+                std.debug.assert(@sizeOf(Termios2) == 44);
+            }
+            const TCGETS2: u32 = 0x802C542A;
+            const TCSETS2: u32 = 0x402C542B;
+            const BOTHER: u32 = 0o010000;
+
+            var tio2: Termios2 = undefined;
+            if (linux.errno(linux.ioctl(fd, TCGETS2, @intFromPtr(&tio2))) != .SUCCESS) {
+                return error.NotATerminal;
+            }
+            tio2.c_iflag = 0;
+            tio2.c_oflag = 0;
+            tio2.c_lflag = 0;
+            tio2.c_cflag = @as(u32, @bitCast(base_cflag)) | BOTHER;
+            @memset(&tio2.c_cc, 0);
+            tio2.c_ispeed = baud;
+            tio2.c_ospeed = baud;
+            if (linux.errno(linux.ioctl(fd, TCSETS2, @intFromPtr(&tio2))) != .SUCCESS) {
+                return error.UnsupportedBaudRate;
+            }
+            return fd;
         }
-        return fd;
     } else if (builtin.os.tag == .macos) {
         var tio = try posix.tcgetattr(fd);
         // Raw 8N1, no flow control, no echo, no canonical line buffering.

@@ -114,7 +114,6 @@ pub const Config = struct {
     director_addr: ?sys.SockAddrV4 = null,
     listen_tcp: ?sys.SockAddrV4 = null,
     parent_fd: ?sys.fd_t = null,
-    pi_115200: bool = false,
     log_file: ?[]const u8 = null,
 };
 
@@ -957,7 +956,12 @@ pub const SuperNode = struct {
                 },
                 .uart => {
                     if (p.fd) |fd| {
-                        if (frame.len > wire.MAX_UART_FRAME_BYTES) return;
+                        if (frame.len > wire.MAX_UART_FRAME_BYTES) {
+                            std.debug.print("[super-{s}-{s}] dropping oversized UART frame for peer {s} ({} > {})\n", .{
+                                self.tagPrefix(), self.cfg.id, p.id, frame.len, wire.MAX_UART_FRAME_BYTES,
+                            });
+                            return;
+                        }
                         const est_cobs_len = frame.len + (frame.len / 254) + 3;
                         const cur_tx = p.buf.txLen();
                         if (canQueuePeerBytes(cur_tx, est_cobs_len, wire.MAX_UART_FRAME_BYTES * 2)) {
@@ -2117,10 +2121,9 @@ fn usage() noreturn {
         \\  --director-addr IP:PORT         Optional UDP target of demo director for 1s supervision heartbeats
         \\  --listen-tcp IP:PORT            TCP listen address for peer super-nodes (optional)
         \\  --peer ID=tcp://IP:PORT         Add TCP peer link (repeatable)
-        \\  --peer ID=uart:///dev/ttySC0@921600  Add UART peer link (repeatable)
-        \\  --parent-fd FD                  Optional inherited parent lifeline pipe fd
-        \\  --pi-115200                     Set MONSTERXT_PI_115200=1 for 115200-baud Pi UART tuning
-        \\  --log-file PATH                 Rotate stdout/stderr log file at 20 MiB (.1 backup)
+        \\  --peer ID=uart:///dev/ttyUSB0@6000000 Add UART peer link (repeatable)
+        \\  --parent-fd FD                      Optional inherited parent lifeline pipe fd
+        \\  --log-file PATH                     Rotate stdout/stderr log file at 20 MiB (.1 backup)
         \\
     , .{});
     std.process.exit(2);
@@ -2178,8 +2181,6 @@ pub fn main(init: std.process.Init) !void {
             try sys.setCloExec(pfd);
             try sys.setNonBlock(pfd);
             cfg.parent_fd = pfd;
-        } else if (std.mem.eql(u8, a, "--pi-115200")) {
-            cfg.pi_115200 = true;
         } else if (std.mem.eql(u8, a, "--log-file")) {
             const lf = next(args, &i);
             if (lf.len == 0 or lf.len > 4090) {
@@ -2198,12 +2199,6 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.child_bin.len == 0) {
         std.debug.print("missing --child-bin\n", .{});
         usage();
-    }
-
-    if (cfg.pi_115200) {
-        try init.environ_map.put("MONSTERXT_PI_115200", "1");
-    } else {
-        _ = init.environ_map.swapRemove("MONSTERXT_PI_115200");
     }
 
     if (cfg.parent_fd) |pfd| {

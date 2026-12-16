@@ -152,7 +152,7 @@ elif [ "$stop_mode" -eq 1 ] || [ "$had_prev" -eq 1 ]; then
     echo "ERROR: ./demo/super/zig-out/bin/demo is missing; cannot run --cleanup-tmp" >&2
     exit 1
 fi
-rm -f demo.pid demo.pid.tmp
+rm -f demo.pid demo.pid.tmp "/tmp/mxt-demo-launch-$(id -u).command"
 EOF
 }
 
@@ -202,6 +202,112 @@ if ! kill -0 "$pid" 2>/dev/null; then
     echo '--- log.txt ---' >&2
     tail -n 30 log.txt >&2 || true
     rm -f demo.pid demo.pid.tmp
+    exit 1
+fi
+if [ -s error.txt ]; then
+    echo 'WARNING: error.txt already has entries 1s after launch:' >&2
+    tail -n 20 error.txt >&2 || true
+fi
+printf '__RUN_DEMO_PID__|%s\n' "$pid"
+EOF
+    ) || _launch_rc=$?
+
+    remote_pid=""
+    if [ "$_launch_rc" -ne 0 ]; then
+        return "$_launch_rc"
+    fi
+
+    _launch_line=$(printf '%s\n' "$_launch_info" | grep '^__RUN_DEMO_PID__|' | tail -n 1 || true)
+    if [ -n "$_launch_line" ]; then
+        remote_pid=${_launch_line#__RUN_DEMO_PID__|}
+    fi
+    case "$remote_pid" in
+        ""|*[!0-9]*)
+            echo "ERROR: failed to parse remote launch PID from $host; cleaning up..." >&2
+            remote_pid=""
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Intentionally launch via Terminal.app for run-pi.sh instead of nohup: macOS Local Network
+# Privacy (TN3179) revokes LAN UDP (EHOSTUNREACH) as soon as sshd exits on detached nohup jobs.
+launch_mac_demo_terminal() {
+    quote_args "$@"
+    echo "Starting detached demo on $host via Terminal.app under caffeinate -dimsu ($*)..."
+    _launch_rc=0
+    _launch_info=$(ssh $ssh_opts -- "$host" "sh -s -- '$remote_rel'$quoted_args" <<'EOF'
+set -eu
+remote_rel=$1
+shift
+cd "$HOME/$remote_rel"
+abs_dir=$(pwd -P)
+esc_dir=$(printf '%s' "$abs_dir" | sed 's/[][\.^$*+?(){}|]/\\&/g')
+demo_pat="^${esc_dir}/demo/super/zig-out/bin/demo([[:space:]]|$)"
+rm -f log.txt.1 log.txt.1.tmp error.txt.1 error.txt.1.tmp demo.pid demo.pid.tmp
+: > log.txt
+: > error.txt
+q_abs_dir=$(printf '%s' "$abs_dir" | sed "s/'/'\\\\''/g")
+cmd_args=""
+for _arg in "$@"; do
+    _esc=$(printf '%s' "$_arg" | sed "s/'/'\\\\''/g")
+    cmd_args="$cmd_args '$_esc'"
+done
+launch_cmd="/tmp/mxt-demo-launch-$(id -u).command"
+cat > "${launch_cmd}.tmp" <<CMD_EOF
+#!/bin/sh
+cd '$q_abs_dir' || exit 1
+printf '%s\n' "\$\$" > demo.pid.tmp && mv demo.pid.tmp demo.pid
+nohup caffeinate -dimsu -w "\$\$" >/dev/null 2>&1 </dev/null &
+exec '$q_abs_dir/demo/super/zig-out/bin/demo' --log-file log.txt$cmd_args >>log.txt 2>&1 </dev/null
+CMD_EOF
+chmod 700 "${launch_cmd}.tmp"
+mv "${launch_cmd}.tmp" "$launch_cmd"
+open -g -j -a Terminal "$launch_cmd"
+pid=""
+started=0
+i=0
+while [ "$i" -lt 80 ]; do
+    if [ -f demo.pid ]; then
+        pid=$(tr -dc '0-9' < demo.pid || true)
+        if [ -n "$pid" ]; then
+            if kill -0 "$pid" 2>/dev/null; then
+                if ps -p "$pid" -o args= 2>/dev/null | grep -Eq "$demo_pat"; then
+                    started=1
+                    break
+                fi
+            else
+                break
+            fi
+        fi
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+if [ "$started" -ne 1 ]; then
+    echo "ERROR: demo failed to start via Terminal.app on $(hostname -s 2>/dev/null || echo mac)" >&2
+    if [ -s error.txt ]; then
+        echo '--- error.txt ---' >&2
+        tail -n 20 error.txt >&2 || true
+    fi
+    if [ -s log.txt ]; then
+        echo '--- log.txt ---' >&2
+        tail -n 30 log.txt >&2 || true
+    fi
+    rm -f demo.pid demo.pid.tmp "$launch_cmd"
+    exit 1
+fi
+sleep 1
+if ! kill -0 "$pid" 2>/dev/null || ! ps -p "$pid" -o args= 2>/dev/null | grep -Eq "$demo_pat"; then
+    echo 'ERROR: demo exited immediately after launch:' >&2
+    if [ -s error.txt ]; then
+        echo '--- error.txt ---' >&2
+        tail -n 20 error.txt >&2 || true
+    fi
+    echo '--- log.txt ---' >&2
+    tail -n 30 log.txt >&2 || true
+    rm -f demo.pid demo.pid.tmp "$launch_cmd"
     exit 1
 fi
 if [ -s error.txt ]; then

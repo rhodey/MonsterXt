@@ -235,12 +235,23 @@ fetch_pi_logs() {
 sync_pi_node() {
     _id=$1
     _ip=$2
-    ssh $pi_ssh_opts -- "${pi_user}@${_ip}" 'mkdir -p "$HOME/monsterxt"'
-    rsync -az -e "ssh $pi_ssh_opts" \
-        "$root/demo/pi/bin/super-node" \
-        "$root/demo/pi/bin/xt-node" \
-        "$root/demo/pi/bin/step.wasm" \
-        "${pi_user}@${_ip}:monsterxt/"
+    _try=1
+    while [ "$_try" -le 3 ]; do
+        if ssh $pi_ssh_opts -- "${pi_user}@${_ip}" 'mkdir -p "$HOME/monsterxt"' && \
+           rsync -az -e "ssh $pi_ssh_opts" \
+               "$root/demo/pi/bin/super-node" \
+               "$root/demo/pi/bin/xt-node" \
+               "$root/demo/pi/bin/step.wasm" \
+               "${pi_user}@${_ip}:monsterxt/"; then
+            return 0
+        fi
+        if [ "$_try" -lt 3 ]; then
+            echo "WARNING: sync to pi${_id} (${_ip}) failed (attempt ${_try}/3); retrying..." >&2
+            sleep 1
+        fi
+        _try=$((_try + 1))
+    done
+    return 1
 }
 
 sync_all_pis() {
@@ -282,7 +293,6 @@ nohup "$abs_home/monsterxt/super-node" \
     --director-addr "$dir_addr" \
     --peer "$peer1" \
     --peer "$peer2" \
-    --pi-115200 \
     --log-file /tmp/mxt-pi.log \
     >>/tmp/mxt-pi.log 2>&1 </dev/null &
 pid=$!
@@ -300,13 +310,13 @@ EOF
 start_all_pis() {
     _out_addr=$1
     _dir_addr=$2
-    echo "Starting Xt super-nodes on pi1 ($pi1_ip), pi2 ($pi2_ip), pi3 ($pi3_ip) -> ${_out_addr}..."
+    echo "Starting Xt super-nodes on pi1 ($pi1_ip), pi2 ($pi2_ip), pi3 ($pi3_ip) (6000000 baud) -> ${_out_addr}..."
     for id in 1 2 3; do
         _ip=$(pi_ip_for_id "$id")
         case "$id" in
-            1) _peer1="2=uart:///dev/ttySC0@115200"; _peer2="3=uart:///dev/ttySC1@115200" ;;
-            2) _peer1="1=uart:///dev/ttySC0@115200"; _peer2="3=uart:///dev/ttySC1@115200" ;;
-            3) _peer1="1=uart:///dev/ttySC0@115200"; _peer2="2=uart:///dev/ttySC1@115200" ;;
+            1) _peer1="2=uart:///dev/ttyUSB0@6000000"; _peer2="3=uart:///dev/ttyUSB1@6000000" ;;
+            2) _peer1="1=uart:///dev/ttyUSB0@6000000"; _peer2="3=uart:///dev/ttyUSB1@6000000" ;;
+            3) _peer1="1=uart:///dev/ttyUSB0@6000000"; _peer2="2=uart:///dev/ttyUSB1@6000000" ;;
         esac
         if ! start_pi_node "$id" "$_ip" "$_peer1" "$_peer2" "$_out_addr" "$_dir_addr"; then
             echo "ERROR: pi${id} (${_ip}) super-node failed to start; cleaning up..." >&2

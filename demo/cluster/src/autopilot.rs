@@ -1,4 +1,3 @@
-use crate::node_runtime::pi_115200_enabled;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -281,11 +280,7 @@ pub fn verify_control_output_crc(out: &ControlOutput) -> bool {
 }
 
 pub fn imu_freshness_window() -> Duration {
-    if pi_115200_enabled() {
-        Duration::from_millis(250)
-    } else {
-        Duration::from_millis(100)
-    }
+    Duration::from_millis(100)
 }
 
 pub fn select_imu_batch(
