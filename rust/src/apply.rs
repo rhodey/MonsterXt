@@ -179,18 +179,30 @@ impl<G: Guest> Apply<G> {
         self.fatal_error.as_ref()
     }
     pub fn hello(&mut self, seed: Seed) -> Result<()> {
+        match self.hello_inner(seed) {
+            Ok(()) => Ok(()),
+            Err(error) => self.fail(error),
+        }
+    }
+    fn hello_inner(&mut self, seed: Seed) -> Result<()> {
         self.check_running()?;
         if seed == [0; 16] {
-            return self.fail(Error::new(Code::RpcIllegal, "seed must be nonzero"));
+            return Err(Error::new(Code::RpcIllegal, "seed must be nonzero"));
         }
         if self.past_hello {
-            return self.fail(illegal("Apply received hello after startup"));
+            return Err(illegal("Apply received hello after startup"));
         }
         self.seed = Some(seed);
         Ok(())
     }
     pub fn open(&mut self) -> Result<WasmId> {
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        match self.open_inner() {
+            Ok(value) => Ok(value),
+            Err(error) => self.fail(error),
+        }
+    }
+    fn open_inner(&mut self) -> Result<WasmId> {
+        catch_unwind(AssertUnwindSafe(|| {
             self.check_running()?;
             if self.seed.is_none() {
                 return Err(illegal("Apply has not received hello"));
@@ -211,11 +223,7 @@ impl<G: Guest> Apply<G> {
                 ram_hash,
             })
         }))
-        .unwrap_or_else(|panic| Err(panic_error(panic).with_code(Code::ApplyError)));
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => self.fail(error),
-        }
+        .unwrap_or_else(|panic| Err(panic_error(panic).with_code(Code::ApplyError)))
     }
     fn check_running(&self) -> Result<()> {
         if self.stop.is_stopped() {
@@ -228,13 +236,36 @@ impl<G: Guest> Apply<G> {
         }
     }
     fn fail<T>(&mut self, error: Error) -> Result<T> {
-        if !self.stop.is_stopped() {
-            self.stop.stop();
-            self.ready = false;
+        self.fail_with_reply(error, None, None)
+    }
+    fn fail_with_reply<T>(
+        &mut self,
+        error: Error,
+        send: Option<&mut SendFrame>,
+        reply: Option<LocalReply>,
+    ) -> Result<T> {
+        let first = !self.stop.is_stopped();
+        if first {
             self.fatal_error = Some(error.clone());
+        }
+        let close_needed = self.close_result.is_none();
+        if close_needed {
+            self.close_resources();
+        }
+        // Send best-effort fatal ERR after closing resources and before local error
+        // listeners run (a child owner may exit synchronously inside an error listener).
+        if first
+            && let Some(send) = send
+            && let Some(reply) = reply
+        {
+            let _ = send_reply(send, reply);
+        }
+        if first {
             self.diagnostics.error(&error);
         }
-        let _ = self.close();
+        if close_needed {
+            self.diagnostics.close();
+        }
         Err(error)
     }
     pub async fn execute(&mut self, request: Execute) -> Result<ApplyCompletion> {
@@ -308,12 +339,14 @@ impl<G: Guest> Apply<G> {
         })
     }
     pub fn repair(&mut self, request: RepairApplyRequest) -> Result<LocalReply> {
-        let result = catch_unwind(AssertUnwindSafe(|| self.repair_inner(request)))
-            .unwrap_or_else(|panic| Err(panic_error(panic).with_code(Code::ApplyError)));
-        match result {
+        match self.repair_run(request) {
             Ok(reply) => Ok(reply),
             Err(error) => self.fail(error),
         }
+    }
+    fn repair_run(&mut self, request: RepairApplyRequest) -> Result<LocalReply> {
+        catch_unwind(AssertUnwindSafe(|| self.repair_inner(request)))
+            .unwrap_or_else(|panic| Err(panic_error(panic).with_code(Code::ApplyError)))
     }
     fn repair_inner(&mut self, request: RepairApplyRequest) -> Result<LocalReply> {
         self.check_running()?;
@@ -472,16 +505,19 @@ impl<G: Guest> Apply<G> {
         }
         Ok(reply)
     }
-    pub fn close(&mut self) -> Result<()> {
-        if let Some(result) = &self.close_result {
-            return result.clone();
-        }
+    fn close_resources(&mut self) {
         self.stop.stop();
         self.ready = false;
         self.snapshot.borrow_mut().take();
         self.staging = None;
         self.guest = None;
         self.close_result = Some(Ok(()));
+    }
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(result) = &self.close_result {
+            return result.clone();
+        }
+        self.close_resources();
         self.diagnostics.close();
         Ok(())
     }
@@ -521,10 +557,9 @@ impl<G: Guest> Apply<G> {
             let request = match parse_request(&incoming.frame) {
                 (_, Ok(request)) => request,
                 (correlation, Err(error)) => {
-                    if let Some((cid, tick_count)) = correlation {
-                        let _ = send_reply(&mut send, error_reply(cid, tick_count, error.clone()));
-                    }
-                    let _ = self.fail::<()>(error);
+                    let reply = correlation
+                        .map(|(cid, tick_count)| error_reply(cid, tick_count, error.clone()));
+                    let _ = self.fail_with_reply::<()>(error, Some(&mut send), reply);
                     break;
                 }
             };
@@ -533,9 +568,9 @@ impl<G: Guest> Apply<G> {
                     let cid = request.cid();
                     let result = match request {
                         StartupRequest::Hello { seed, .. } => {
-                            self.hello(seed).map(|()| LocalReply::ack(cid))
+                            self.hello_inner(seed).map(|()| LocalReply::ack(cid))
                         }
-                        StartupRequest::Open { .. } => self.open().map(|id| {
+                        StartupRequest::Open { .. } => self.open_inner().map(|id| {
                             let mut reply = LocalReply::ack(cid);
                             if let LocalReply::Ack {
                                 module_hash,
@@ -557,21 +592,22 @@ impl<G: Guest> Apply<G> {
                             }
                         }
                         Err(error) => {
-                            let _ = send_reply(&mut send, error_reply(cid, None, error.clone()));
-                            let _ = self.fail::<()>(error);
+                            let reply = error_reply(cid, None, error.clone());
+                            let _ = self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
                         }
                     }
                 }
                 Request::Repair(request) => {
                     let cid = request.cid();
-                    match self.repair(request) {
+                    match self.repair_run(request) {
                         Ok(reply) => {
                             if let Err(error) = send_reply(&mut send, reply) {
                                 let _ = self.fail::<()>(error);
                             }
                         }
                         Err(error) => {
-                            let _ = send_reply(&mut send, error_reply(cid, None, error));
+                            let reply = error_reply(cid, None, error.clone());
+                            let _ = self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
                         }
                     }
                 }
@@ -641,11 +677,8 @@ impl<G: Guest> Apply<G> {
                             }
                         }
                         Err(error) if !self.is_stopped() => {
-                            let _ = send_reply(
-                                &mut send,
-                                error_reply(cid, Some(tick_count), error.clone()),
-                            );
-                            let _ = self.fail::<()>(error);
+                            let reply = error_reply(cid, Some(tick_count), error.clone());
+                            let _ = self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
                         }
                         _ => (),
                     }

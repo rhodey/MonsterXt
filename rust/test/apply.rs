@@ -533,6 +533,81 @@ fn execution_error_reply_is_attempted_before_fatal_listeners() {
 }
 
 #[test]
+fn startup_and_repair_error_replies_precede_fatal_listeners() {
+    run(async {
+        // 1. Startup failure (Open before Hello)
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
+        let observed = events.clone();
+        apply
+            .diagnostics()
+            .on_error(move |_| observed.borrow_mut().push("error"));
+        let observed = events.clone();
+        apply
+            .diagnostics()
+            .on_close(move || observed.borrow_mut().push("close"));
+        let observed = events.clone();
+        let send = Box::new(move |_: &str, frame: Bytes| {
+            let reply: LocalReply = wire::decode_frame(&frame)?;
+            assert!(matches!(reply, LocalReply::Err { .. }));
+            observed.borrow_mut().push("reply");
+            Ok(())
+        });
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Received {
+            from: "gate".into(),
+            frame: wire::encode_frame(&monsterxt::local::StartupRequest::Open { cid: CID })
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            apply.run(rx, send).await.unwrap_err().code,
+            Some(Code::MonsterIllegal)
+        );
+        assert_eq!(*events.borrow(), vec!["reply", "error", "close"]);
+
+        // 2. Repair failure (RepairRamRead for missing snapshot)
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let apply = owner(Counter::default());
+        let observed = events.clone();
+        apply
+            .diagnostics()
+            .on_error(move |_| observed.borrow_mut().push("error"));
+        let observed = events.clone();
+        apply
+            .diagnostics()
+            .on_close(move || observed.borrow_mut().push("close"));
+        let observed = events.clone();
+        let send = Box::new(move |_: &str, frame: Bytes| {
+            let reply: LocalReply = wire::decode_frame(&frame)?;
+            assert!(matches!(reply, LocalReply::Err { .. }));
+            observed.borrow_mut().push("reply");
+            Ok(())
+        });
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Received {
+            from: "gate".into(),
+            frame: wire::encode_frame(&Repair::RepairRamRead {
+                cid: CID,
+                run: RUN.into(),
+                seq: 1,
+                offset: 0,
+                length: 1,
+            })
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            apply.run(rx, send).await.unwrap_err().code,
+            Some(Code::MonsterIllegal)
+        );
+        assert_eq!(*events.borrow(), vec!["reply", "error", "close"]);
+    });
+}
+
+#[test]
 fn repair_ram_stage_rejects_mismatched_size_before_allocating() {
     let mut apply = Apply::new("A", [7; 16], Counter::default()).unwrap();
     apply.hello([1; 16]).unwrap();
