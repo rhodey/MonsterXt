@@ -983,7 +983,7 @@ impl GateRunner {
         }
         Ok(())
     }
-    fn startup_reply(&mut self, from: &str, wasm_id: Option<WasmId>) -> Result<()> {
+    fn startup_reply(&mut self, from: &str, wasm_id: Option<WasmId>, frame: Bytes) -> Result<()> {
         self.phase_wait.remove(from);
         if !self.phase_wait.is_empty() {
             return Ok(());
@@ -991,7 +991,7 @@ impl GateRunner {
         match self.stage {
             Stage::OpenProcs => self.startup(Stage::OpenApply, &["apply"]),
             Stage::OpenApply => {
-                let wasm_id = wasm_id.ok_or_else(|| {
+                wasm_id.ok_or_else(|| {
                     Error::new(Code::RpcIllegal, "Apply open WASM identity missing")
                 })?;
                 if self.queue.len() >= self.max_inbox {
@@ -1002,7 +1002,7 @@ impl GateRunner {
                 }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
-                self.queue.push_front(Input::Start { wasm_id });
+                self.queue.push_front(Input::Start { frame });
                 Ok(())
             }
             _ => Err(Error::new(
@@ -1244,13 +1244,23 @@ impl GateRunner {
         };
         let purpose = pending.purpose.clone();
         if let Purpose::RepairApply(request) = &purpose {
-            let value: Value = wire::decode_payload(payload)?;
-            let encoded: Value = wire::decode_payload(&wire::encode_payload(request)?)?;
-            let result_type = format!("{}_result", local::kind(&encoded)?);
-            let input: RepairInput = local::decode_value(Value::Map(vec![
-                ("type".into(), result_type.into()),
-                ("reply".into(), value),
-            ]))?;
+            let input = match request {
+                RepairApplyRequest::RepairRamPin { .. } => {
+                    RepairInput::RepairRamPinResult { frame }
+                }
+                RepairApplyRequest::RepairRamRead { .. } => {
+                    RepairInput::RepairRamReadResult { frame }
+                }
+                RepairApplyRequest::RepairRamRelease { .. } => {
+                    RepairInput::RepairRamReleaseResult { frame }
+                }
+                RepairApplyRequest::RepairRamStage { .. } => {
+                    RepairInput::RepairRamStageResult { frame }
+                }
+                RepairApplyRequest::RepairRamInstall { .. } => {
+                    RepairInput::RepairInstallResult { frame }
+                }
+            };
             self.requests.remove(&key);
             return self.enqueue(Input::Repair(input));
         }
@@ -1294,7 +1304,7 @@ impl GateRunner {
             self.requests.remove(&key);
             return match purpose {
                 Purpose::InstallProc => self.install_proc_reply(&from, value),
-                Purpose::InstallRam => self.install_ram_reply(value),
+                Purpose::InstallRam => self.install_ram_reply(value, frame),
                 _ => unreachable!(),
             };
         }
@@ -1356,7 +1366,7 @@ impl GateRunner {
                     } else {
                         None
                     };
-                    self.startup_reply(&from, wasm_id)
+                    self.startup_reply(&from, wasm_id, frame)
                 }
                 Purpose::Input(tick) => {
                     if tick_count != Some(tick)
@@ -1443,7 +1453,7 @@ impl GateRunner {
         )
     }
 
-    fn install_ram_reply(&mut self, value: Value) -> Result<()> {
+    fn install_ram_reply(&mut self, value: Value, frame: Bytes) -> Result<()> {
         let work = self
             .installation
             .take()
@@ -1463,18 +1473,7 @@ impl GateRunner {
                 "installed RAM differs from repair checkpoint",
             ));
         }
-        self.enqueue(Input::Repair(local::decode_value(Value::Map(vec![
-            ("type".into(), "repair_install_result".into()),
-            (
-                "reply".into(),
-                Value::Map(vec![
-                    ("cid".into(), work.cid.into()),
-                    ("run".into(), work.run.into()),
-                    ("seq".into(), work.seq.into()),
-                    ("ramHash".into(), Value::Binary(wasm_id.ram_hash.to_vec())),
-                ]),
-            ),
-        ]))?))
+        self.enqueue(Input::Repair(RepairInput::RepairInstallResult { frame }))
     }
 
     fn input_reply(&mut self, from: &str, outputs: Vec<Bytes>) -> Result<()> {

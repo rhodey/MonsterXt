@@ -1,7 +1,7 @@
 use monsterxt::{
     Bytes, Code, Result, Value,
     local::{Input, LocalReply, OrderedInput},
-    protocol::{self, ApplyCompletion, Entry, Execute, Outcome, WasmId},
+    protocol::{self, ApplyCompletion, Entry, Execute, Outcome},
     repair::types::{RepairApplyRequest, RepairInput},
     rpc::{ReplyFields, Rpc, RpcEnvelope},
     storage::Receipt,
@@ -139,15 +139,28 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
     };
     let parsed: OrderedInput = wire::decode_frame(&wire::encode_frame(&input)?)?;
     parsed.validate()?;
-    let value: Value = wire::decode_payload(&wire::encode_payload(&local)?)?;
+    let pin_frame = wire::encode_frame(&local)?;
     let input = OrderedInput {
         cid: cid(),
         tick_count: 2,
         timems: 10,
-        input: Input::Repair(RepairInput::RepairRamPinResult { reply: value }),
+        input: Input::Repair(RepairInput::RepairRamPinResult {
+            frame: pin_frame.clone(),
+        }),
     };
     let parsed: OrderedInput = wire::decode_frame(&wire::encode_frame(&input)?)?;
     parsed.validate()?;
+    let mut bad_pin = pin_frame.to_vec();
+    *bad_pin.last_mut().unwrap() ^= 0xff;
+    assert_eq!(
+        RepairInput::RepairRamPinResult {
+            frame: bad_pin.into(),
+        }
+        .validate()
+        .unwrap_err()
+        .code,
+        Some(monsterxt::Code::FrameCorrupt)
+    );
     let req = RepairApplyRequest::RepairRamStage {
         cid: cid(),
         run: run(),
@@ -170,18 +183,42 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
         .validate()
         .is_err()
     );
+    let mut open = LocalReply::ack(cid());
+    if let LocalReply::Ack {
+        module_hash,
+        ram_hash,
+        ..
+    } = &mut open
+    {
+        *module_hash = Some([1; 16]);
+        *ram_hash = Some([2; 16]);
+    }
+    let open_frame = wire::encode_frame(&open)?;
     let start = OrderedInput {
         cid: cid(),
         tick_count: 0,
         timems: 0,
         input: Input::Start {
-            wasm_id: WasmId {
-                module_hash: [1; 16],
-                ram_hash: [2; 16],
-            },
+            frame: open_frame.clone(),
         },
     };
     wire::decode_payload::<OrderedInput>(&wire::encode_payload(&start)?)?.validate()?;
+    let mut bad_open = open_frame.to_vec();
+    *bad_open.last_mut().unwrap() ^= 0xff;
+    assert_eq!(
+        OrderedInput {
+            cid: cid(),
+            tick_count: 0,
+            timems: 0,
+            input: Input::Start {
+                frame: bad_open.into(),
+            },
+        }
+        .validate()
+        .unwrap_err()
+        .code,
+        Some(monsterxt::Code::FrameCorrupt)
+    );
     Ok(())
 }
 #[test]

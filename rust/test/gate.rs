@@ -1062,12 +1062,16 @@ async fn installation_waits_for_both_db1_owners_then_validates_apply_before_orde
             let(to,frame)=h.local.recv().await.unwrap();assert_eq!(to,"apply");let request:monsterxt::repair::types::RepairApplyRequest=wire::decode_frame(&frame).unwrap();assert!(matches!(request,monsterxt::repair::types::RepairApplyRequest::RepairRamInstall{..}));
             let mut ack=LocalReply::ack(cid);
             if let LocalReply::Ack{run:r,seq,module_hash,ram_hash,..}=&mut ack{*r=Some(run.into());*seq=Some(7);*module_hash=Some([2;16]);*ram_hash=Some([if corrupt{4}else{3};16]);}
-            h.gate.on_receive(wire::encode_frame(&ack).unwrap(),Some("apply")).unwrap();
+            let install_frame = wire::encode_frame(&ack).unwrap();
+            h.gate.on_receive(install_frame.clone(),Some("apply")).unwrap();
             if corrupt {
                 assert_eq!(h.errors.recv().await.unwrap().code,Some(Code::MonsterIllegal));assert!(h.gate.is_stopped());
             } else {
                 for(to,input)in h.next_input().await{
-                    assert!(matches!(&input.input,Input::Repair(monsterxt::repair::types::RepairInput::RepairInstallResult{reply}) if reply.cid==cid && reply.run==run && reply.seq==7));
+                    assert!(matches!(&input.input,Input::Repair(monsterxt::repair::types::RepairInput::RepairInstallResult{frame}) if frame == &install_frame));
+                    if let Input::Repair(r) = &input.input {
+                        assert!(matches!(r.decode().unwrap(), monsterxt::repair::types::DecodedRepairInput::RepairInstallResult { reply } if reply.cid==cid && reply.run==run && reply.seq==7));
+                    }
                     h.complete(&to,&input,vec![]);
                 }
                 assert!(h.gate.is_open());

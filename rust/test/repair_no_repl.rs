@@ -68,7 +68,7 @@ fn donor_keeps_normal_retention_during_copy_and_cancels_an_expired_suffix() {
         ("moduleHash".into(), Value::Binary(MODULE.to_vec())),
     ]);
     p.input(Input::Repair(RepairInput::RepairRamPinResult {
-        reply: ack,
+        frame: monsterxt::wire::encode_frame(&ack).unwrap(),
     }));
     p.send(
         "b",

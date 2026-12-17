@@ -4,7 +4,7 @@ use monsterxt::{
     error::Code,
     local::{Input, LocalReply, OrderedInput, StartupRequest},
     proc::{Options, Proc},
-    protocol::{Envelope, WasmId},
+    protocol::Envelope,
     storage::ProcRole,
     wire,
 };
@@ -58,15 +58,22 @@ fn input(proc: &mut Proc, tick: i64, time: u64, input: Input) {
     );
 }
 fn start(proc: &mut Proc) {
+    let mut open = LocalReply::ack(1);
+    if let LocalReply::Ack {
+        module_hash,
+        ram_hash,
+        ..
+    } = &mut open
+    {
+        *module_hash = Some([2; 16]);
+        *ram_hash = Some([3; 16]);
+    }
     input(
         proc,
         1,
         1,
         Input::Start {
-            wasm_id: WasmId {
-                module_hash: [2; 16],
-                ram_hash: [3; 16],
-            },
+            frame: wire::encode_frame(&open).unwrap(),
         },
     );
     assert!(proc.is_open(), "{:?}", proc.fatal_error());

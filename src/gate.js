@@ -446,11 +446,9 @@ class Gate extends EventEmitter {
       utilm.validateApplyRequest(message)
       const execute = message.type === 'execute'
       this._request('apply', message, execute ? this.applyTimeout : this.localTimeout,
-        wire.framePayload(payload, hash)).then((reply) => {
+        wire.framePayload(payload, hash)).then((replyFrame) => {
         if (this._stopped) { return }
-        this._enqueue(execute
-          ? { type: 'apply_result', frame: reply }
-          : { type: `${message.type}_result`, reply })
+        this._enqueue({ type: execute ? 'apply_result' : `${message.type}_result`, frame: replyFrame })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
       if (message.type === 'repair_install') {
@@ -472,15 +470,16 @@ class Gate extends EventEmitter {
     if (!results[0].digest.equals(results[1].digest)) {
       throw new Err.ErrorWithCode('installed DB1 images disagree', Err.LOCAL_DISAGREE)
     }
-    const installed = await this._request('apply', {
+    const installedFrame = await this._request('apply', {
       type: 'repair_ram_install', cid, run, seq, checkpointDigest,
     }, this.applyTimeout)
+    const installed = wire.decodeFrame(installedFrame)
     if (installed.type === 'err') { throw wire.errorFromWire(installed) }
     if (installed.run !== run || installed.seq !== seq ||
         !utilm.digestCheckpoint(run, seq, installed.moduleHash, installed.ramHash).equals(checkpointDigest)) {
       throw monsterIllegal('installed RAM differs from repair checkpoint')
     }
-    this._enqueue({ type: 'repair_install_result', reply: { cid, run, seq, ramHash: installed.ramHash } })
+    this._enqueue({ type: 'repair_install_result', frame: installedFrame })
   }
 
   async _runInput(input) {
@@ -575,14 +574,14 @@ class Gate extends EventEmitter {
       if (!request) { return }
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
-      if (from === 'apply' && request.message.type === 'execute') {
-        // Execution ACK/ERR frame stays untouched so Procs independently verify Apply's checksum.
+      if (from === 'apply' && request.message.type === 'open' && message.type === 'ack') {
+        // Open ACK frame stays untouched so Procs independently verify Apply's WASM identity checksum.
         request.finish(null, utilm.asBuffer(frame))
         return
       }
-      if (from === 'apply' && request.message.type.startsWith('repair_')) {
-        // Repair ACK/ERR are replies for the ordered Proc input.
-        request.finish(null, message)
+      if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
+        // Execution and repair ACK/ERR frames stay untouched so Procs independently verify Apply's checksum.
+        request.finish(null, utilm.asBuffer(frame))
         return
       }
       const error = message.type === 'err' ? wire.errorFromWire(message.error ?? message) : null
@@ -607,16 +606,14 @@ class Gate extends EventEmitter {
       this._appendTimeout = settings[0].appendTimeout
       this.applyTimeout ??= 2 * this._appendTimeout
       await this._startupRequest('open')
-      const wasmId = await this._request('apply', { type: 'open' })
+      const wasmIdFrame = await this._request('apply', { type: 'open' })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       if (this._queue.length >= this.maxInbox) {
         throw new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR)
       }
       this._open = true
       await new Promise((resolve, reject) => {
-        this._queue.unshift({ input: { type: 'start', wasmId: {
-          moduleHash: wasmId.moduleHash, ramHash: wasmId.ramHash,
-        } }, resolve, reject })
+        this._queue.unshift({ input: { type: 'start', frame: wasmIdFrame }, resolve, reject })
         this._schedulePump()
       })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }

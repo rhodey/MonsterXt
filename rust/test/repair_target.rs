@@ -5,7 +5,7 @@ use monsterxt::{
     Bytes, Code, Value,
     engine::Options,
     local::Input,
-    repair::types::{RepairIdentity, RepairInput, RepairOptions},
+    repair::types::{RepairInput, RepairOptions},
     rpc::{RepairSource, ReplyFields, Rpc, field},
 };
 
@@ -97,7 +97,7 @@ fn staged(p: &mut Protocol, out: &Outputs) -> Outputs {
         fields.push((key.into(), field(&msg, key).unwrap().clone()));
     }
     p.input(Input::Repair(RepairInput::RepairRamStageResult {
-        reply: Value::Map(fields),
+        frame: monsterxt::wire::encode_frame(&Value::Map(fields)).unwrap(),
     }))
 }
 #[test]
@@ -132,14 +132,19 @@ fn empty_ram_is_staged_once_and_confirmation_retries_until_total_deadline() {
     let stage = pages(&mut p, &first);
     let install = staged(&mut p, &stage);
     let msg = named(&install, "repair_install").unwrap();
-    let request = RepairIdentity {
-        ram_hash: RAM,
-        cid: field(&msg, "cid").unwrap().as_u64().unwrap(),
-        run: run_id("a"),
-        seq: 3,
+    let install_frame = |cid: u64| {
+        monsterxt::wire::encode_frame(&Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), cid.into()),
+            ("run".into(), run_id("a").into()),
+            ("seq".into(), 3.into()),
+            ("moduleHash".into(), Value::Binary(MODULE.to_vec())),
+            ("ramHash".into(), Value::Binary(RAM.to_vec())),
+        ]))
+        .unwrap()
     };
     let confirm = p.input(Input::Repair(RepairInput::RepairInstallResult {
-        reply: request,
+        frame: install_frame(field(&msg, "cid").unwrap().as_u64().unwrap()),
     }));
     assert!(named(&confirm, "repair_installed").is_some());
     p.at(90);
@@ -157,12 +162,18 @@ fn duplicate_repair_instruction_after_confirmation_only_repeats_confirmation() {
     let install = staged(&mut p, &stage);
     let msg = named(&install, "repair_install").unwrap();
     let out = p.input(Input::Repair(RepairInput::RepairInstallResult {
-        reply: RepairIdentity {
-            ram_hash: RAM,
-            cid: field(&msg, "cid").unwrap().as_u64().unwrap(),
-            run: run_id("a"),
-            seq: 3,
-        },
+        frame: monsterxt::wire::encode_frame(&Value::Map(vec![
+            ("type".into(), "ack".into()),
+            (
+                "cid".into(),
+                field(&msg, "cid").unwrap().as_u64().unwrap().into(),
+            ),
+            ("run".into(), run_id("a").into()),
+            ("seq".into(), 3.into()),
+            ("moduleHash".into(), Value::Binary(MODULE.to_vec())),
+            ("ramHash".into(), Value::Binary(RAM.to_vec())),
+        ]))
+        .unwrap(),
     }));
     let confirm = rpc(&out, "a", "repair_installed");
     p.ack(

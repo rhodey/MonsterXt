@@ -253,7 +253,12 @@ test('fenced MonsterProc still sends its fence ACK when stop cleanup throws', (t
       cid: rpcId('start'),
       tickCount: 1n,
       timems: 1,
-      wasmId: { moduleHash: Buffer.alloc(16, 2), ramHash: Buffer.alloc(16, 3) },
+      frame: encodeFrame({
+        type: 'ack',
+        cid: rpcId('open'),
+        moduleHash: Buffer.alloc(16, 2),
+        ramHash: Buffer.alloc(16, 3),
+      }),
     }), 'gate')
     let closeCalls = 0
     const origClose = proc._repair1.close.bind(proc._repair1)
@@ -299,6 +304,33 @@ test('wire rejects truncated containers, trailing bytes, and detaches large slab
   const small = encodeFrame({ type: 'tick', tickCount: 7n })
   t.ok(small.buffer.byteLength <= 64 * 1024, 'small encode after large frame does not pin oversized slab')
   t.deepEqual(decodeFrame(small), { type: 'tick', tickCount: 7n })
+  t.end()
+})
+
+test('Proc verifies raw Apply frames on start and repair replies', async (t) => {
+  const { parseProcRequest } = await import('../src/utilm.js')
+  const nodes = ['a', 'b', 'c']
+  const base = (type, frame) => ({ type, cid: rpcId(type), tickCount: 1n, timems: 1, frame })
+  const goodFrames = [
+    ['start', encodeFrame({
+      type: 'ack', cid: rpcId('open'), moduleHash: Buffer.alloc(16, 2), ramHash: Buffer.alloc(16, 3),
+    })],
+    ['repair_install_result', encodeFrame({
+      type: 'ack', cid: rpcId('inst'), run: 'a'.repeat(16), seq: 1n,
+      moduleHash: Buffer.alloc(16, 2), ramHash: Buffer.alloc(16, 3),
+    })],
+    ['repair_ram_pin_result', encodeFrame({ type: 'ack', cid: rpcId('pin') })],
+    ['repair_ram_read_result', encodeFrame({ type: 'ack', cid: rpcId('read') })],
+    ['repair_ram_release_result', encodeFrame({ type: 'ack', cid: rpcId('rel') })],
+    ['repair_ram_stage_result', encodeFrame({ type: 'ack', cid: rpcId('stage') })],
+  ]
+  for (const [type, frame] of goodFrames) {
+    t.equal(parseProcRequest(base(type, frame), 'a', nodes).message.type, type, `${type}: valid frame accepted`)
+    const tampered = Buffer.from(frame)
+    tampered[tampered.length - 1] ^= 0xff
+    t.throws(() => parseProcRequest(base(type, tampered), 'a', nodes),
+      (err) => err.code === Err.FRAME_CORRUPT, `${type}: tampered frame rejected with FRAME_CORRUPT`)
+  }
   t.end()
 })
 

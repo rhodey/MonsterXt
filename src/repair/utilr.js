@@ -41,13 +41,18 @@ const localApplyRequests = {
 const installSchema = requestSchema.extend({ type: z.literal('repair_install'), run: schemas.run,
   seq: schemas.nonnegativeSeq, digest: schemas.digest })
 const installResultSchema = z.looseObject({ run: schemas.run, seq: schemas.nonnegativeSeq, digest: schemas.digest })
-const repairInputSchemas = {
-  repair_install_result: z.looseObject({
-    reply: requestSchema.omit({ type: true }).extend({ run: schemas.run, seq: schemas.nonnegativeSeq, ramHash: schemas.hash }),
+const repairReplySchemas = {
+  repair_install_result: requestSchema.extend({
+    type: z.literal('ack'), run: schemas.run, seq: schemas.nonnegativeSeq,
+    moduleHash: schemas.hash, ramHash: schemas.hash,
   }),
 }
+const repairInputSchemas = {
+  repair_install_result: z.looseObject({ frame: schemas.buffer }),
+}
 for (const type of ['repair_ram_pin', 'repair_ram_read', 'repair_ram_release', 'repair_ram_stage']) {
-  repairInputSchemas[`${type}_result`] = z.looseObject({ reply: ackErrSchema })
+  repairReplySchemas[`${type}_result`] = ackErrSchema
+  repairInputSchemas[`${type}_result`] = z.looseObject({ frame: schemas.buffer })
 }
 
 function normalizeRepairOptions(opts = {}) {
@@ -74,5 +79,5 @@ function validateRepairInstallResult(message, request) {
 
 export {
   normalizeRepairOptions, repairBeginSchema, clusterRequests, localApplyRequests,
-  installSchema, repairInputSchemas, validateRepairInstallResult,
+  installSchema, repairInputSchemas, repairReplySchemas, validateRepairInstallResult,
 }

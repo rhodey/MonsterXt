@@ -158,7 +158,7 @@ class MonsterProc extends EventEmitter {
     this._emitSafe('close')
   }
 
-  _input(message, clusterMessage, warning, applyReply) {
+  _input(message, parsed) {
     if (message.tickCount !== this.tickCount + 1n || message.timems < this.executor.timems) {
       throw new Err.ErrorWithCode('Proc input order is illegal', Err.MONSTER_ILLEGAL)
     }
@@ -170,19 +170,19 @@ class MonsterProc extends EventEmitter {
     let repairError = null
     this.executor.run(message.timems, () => {
       switch (message.type) {
-        case 'start': this.engine.start(message.wasmId); break
+        case 'start': this.engine.start(parsed.wasmId); break
         case 'cluster_message':
-          if (warning) { this.engine.warn(warning) }
-          else { this.engine.receive(clusterMessage.from, clusterMessage) }
+          if (parsed.warning) { this.engine.warn(parsed.warning) }
+          else { this.engine.receive(parsed.clusterMessage.from, parsed.clusterMessage) }
           break
         case 'append': this.engine.submit(message.clientId, message.items); break
         case 'drain': this.engine.drain(message.clientId); break
-        case 'apply_result': this.engine.receiveApply(applyReply); break
-        case 'repair_install_result': this.engine.repairTarget.onInstalled(message.reply); break
-        case 'repair_ram_pin_result': this.engine.receiveRepairRamPinResult(message.reply); break
-        case 'repair_ram_stage_result': this.engine.repairTarget.onRamStaged(message.reply); break
-        case 'repair_ram_read_result': this.engine.receiveRepairRamReadResult(message.reply); break
-        case 'repair_ram_release_result': this.engine.receiveRepairRamReleaseResult(message.reply); break
+        case 'apply_result': this.engine.receiveApply(parsed.applyReply); break
+        case 'repair_install_result': this.engine.repairTarget.onInstalled(parsed.repairReply); break
+        case 'repair_ram_pin_result': this.engine.receiveRepairRamPinResult(parsed.repairReply); break
+        case 'repair_ram_stage_result': this.engine.repairTarget.onRamStaged(parsed.repairReply); break
+        case 'repair_ram_read_result': this.engine.receiveRepairRamReadResult(parsed.repairReply); break
+        case 'repair_ram_release_result': this.engine.receiveRepairRamReleaseResult(parsed.repairReply); break
         case 'tick': break
       }
     }, () => {
@@ -264,7 +264,7 @@ class MonsterProc extends EventEmitter {
         if (!utilm.isInputType(message.type) || message.type === 'start') {
           throw new Err.ErrorWithCode('Proc startup is complete', Err.MONSTER_ILLEGAL)
         }
-        this._input(message, parsed.clusterMessage, parsed.warning, parsed.applyReply)
+        this._input(message, parsed)
       }
     } catch (err) {
       if (this._stopped) { return }

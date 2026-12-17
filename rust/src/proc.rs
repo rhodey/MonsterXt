@@ -247,10 +247,13 @@ impl Proc {
     fn prepare_input(&self, input: &OrderedInput) -> Result<(Task, Option<Error>)> {
         input.validate()?;
         let task = match &input.input {
-            Input::Start { wasm_id } => Task::Start {
-                module_hash: wasm_id.module_hash,
-                ram_hash: wasm_id.ram_hash,
-            },
+            Input::Start { frame } => {
+                let wasm_id = local::decode_start_frame(frame)?;
+                Task::Start {
+                    module_hash: wasm_id.module_hash,
+                    ram_hash: wasm_id.ram_hash,
+                }
+            }
             Input::Tick => Task::Tick,
             Input::Append { client_id, items } => Task::Submit {
                 client_id: *client_id,
@@ -318,7 +321,7 @@ impl Proc {
                     }
                 }
             }
-            Input::Repair(input) => Task::Repair(RepairTask::Input(input.clone())),
+            Input::Repair(input) => Task::Repair(RepairTask::Input(Box::new(input.decode()?))),
             Input::ClusterMessage { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.
                 let payload = wire::verify_frame(frame)?;

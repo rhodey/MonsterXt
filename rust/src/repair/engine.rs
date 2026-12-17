@@ -4,12 +4,12 @@ use crate::{
     engine::{AppendKind, Context, Engine, RequestKind, Task},
     error::{Code, Error, Result},
     executor::TimerId,
-    local::{self, LocalReply},
+    local::LocalReply,
     protocol::{Entry, State, digest_checkpoint},
     repair::{
         db1::RepairDb1,
         target::{Target, TargetOp},
-        types::{RepairApplyRequest, RepairInput},
+        types::{DecodedRepairInput, RepairApplyRequest},
     },
     rpc::{ApplyRequest, Output, OutputMessage, RepairSource, ReplyFields, Rpc},
     storage::ProtocolStore,
@@ -67,7 +67,7 @@ impl RepairState {
 }
 #[derive(Clone, Debug)]
 pub enum RepairTask {
-    Input(RepairInput),
+    Input(Box<DecodedRepairInput>),
     Report { seq: i64 },
     DonorTimeout { id: u64 },
     TargetTimeout { id: u64 },
@@ -632,19 +632,21 @@ impl Engine {
                     }
                 }
             }
-            RepairTask::Input(input) => match input {
-                RepairInput::RepairInstallResult { reply } => self.on_installed(ctx, reply)?,
-                RepairInput::RepairRamPinResult { reply } => {
-                    self.ram_pin_result(ctx, local::decode_value(reply)?)?
+            RepairTask::Input(input) => match *input {
+                DecodedRepairInput::RepairInstallResult { reply } => {
+                    self.on_installed(ctx, reply)?
                 }
-                RepairInput::RepairRamReadResult { reply } => {
-                    self.ram_read_result(ctx, local::decode_value(reply)?)?
+                DecodedRepairInput::RepairRamPinResult { reply } => {
+                    self.ram_pin_result(ctx, reply)?
                 }
-                RepairInput::RepairRamStageResult { reply } => {
-                    self.ram_staged(ctx, local::decode_value(reply)?)?
+                DecodedRepairInput::RepairRamReadResult { reply } => {
+                    self.ram_read_result(ctx, reply)?
                 }
-                RepairInput::RepairRamReleaseResult { reply } => {
-                    if let LocalReply::Err { error, .. } = local::decode_value(reply)? {
+                DecodedRepairInput::RepairRamStageResult { reply } => {
+                    self.ram_staged(ctx, reply)?
+                }
+                DecodedRepairInput::RepairRamReleaseResult { reply } => {
+                    if let LocalReply::Err { error, .. } = reply {
                         self.fatal(ctx, error);
                     }
                 }
