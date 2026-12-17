@@ -193,6 +193,17 @@ Requires both Procs to agree on every output before releasing any.
 
 no findings
 
+## `_nextTimems`
+
+Computes monotonic elapsed milliseconds since the first ordered input (`start`)
+using `process.hrtime.bigint()`, failing fatally with `MONSTER_ILLEGAL` if the
+monotonic clock regresses, `timems` was corrupted upward, or a post-start step
+exceeds `max(10 * appendTimeout, 2 * localTimeout)`.
+
+### findings
+
+no findings
+
 ## `_schedulePump`
 
 Schedules ordered processing of queued inputs.

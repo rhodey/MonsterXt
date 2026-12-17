@@ -69,7 +69,9 @@ no findings
 
 ## `_input`
 
-Applies an ordered input and publishes its committed results, including restart fences.
+Applies an ordered input and publishes its committed results, including restart
+fences. Rejects input reordering, clock regressions, and post-start clock steps
+exceeding `max(10 * electionTimeout, 2 * localTimeout)` with `MONSTER_ILLEGAL`.
 
 ### findings
 

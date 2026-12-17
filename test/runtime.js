@@ -290,6 +290,43 @@ test('fenced MonsterProc still sends its fence ACK when stop cleanup throws', (t
   t.end()
 })
 
+test('MonsterProc enforces bounded clock steps after start', (t) => {
+  const replies = []
+  const errors = []
+  const proc = new MonsterProc('procA', 'a', ['a', 'b', 'c'], (to, frame) => {
+    t.equal(to, 'gate')
+    replies.push(decodeFrame(frame))
+  }, { electionTimeout: 100, localTimeout: 200 })
+  proc.on('error', (err) => errors.push(err))
+  try {
+    proc.onReceive(encodeFrame({ type: 'hello', cid: rpcId('hello'), seed: Buffer.alloc(16, 1) }), 'gate')
+    proc.onReceive(encodeFrame({ type: 'open', cid: rpcId('open') }), 'gate')
+    proc.onReceive(encodeFrame({
+      type: 'start',
+      cid: rpcId('start'),
+      tickCount: 1n,
+      timems: 50_000,
+      frame: encodeFrame({
+        type: 'ack',
+        cid: rpcId('open'),
+        moduleHash: Buffer.alloc(16, 2),
+        ramHash: Buffer.alloc(16, 3),
+      }),
+    }), 'gate')
+    t.equal(replies.at(-1).type, 'ack', 'start with arbitrary initial timestamp succeeds')
+    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('ok'), tickCount: 2n, timems: 51_000 }), 'gate')
+    t.equal(replies.at(-1).type, 'ack', 'step at max(10*electionTimeout, 2*localTimeout) succeeds')
+    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('jump'), tickCount: 3n, timems: 52_001 }), 'gate')
+    t.equal(replies.at(-1).type, 'err')
+    t.equal(replies.at(-1).code, Err.MONSTER_ILLEGAL, 'oversized clock step fails fatally')
+    t.equal(errors[0].code, Err.MONSTER_ILLEGAL)
+    t.notOk(proc.isOpen)
+  } finally {
+    proc.close()
+  }
+  t.end()
+})
+
 test('wire rejects truncated containers, trailing bytes, and detaches large slabs', (t) => {
   const arrayBomb = Buffer.from([0xdd, 0x7f, 0xff, 0xff, 0xff])
   t.throws(() => decodePayload(arrayBomb), (err) => err.code === Err.FRAME_CORRUPT,

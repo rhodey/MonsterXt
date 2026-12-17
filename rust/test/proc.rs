@@ -96,8 +96,8 @@ fn proc_b_checksums_match_proc_a_payloads() {
     start(&mut a);
     start(&mut b);
     for tick in 2..5 {
-        input(&mut a, tick, 1000 * tick as u64, Input::Tick);
-        input(&mut b, tick, 1000 * tick as u64, Input::Tick);
+        input(&mut a, tick, 500 * tick as u64, Input::Tick);
+        input(&mut b, tick, 500 * tick as u64, Input::Tick);
     }
     assert!(!a.is_stopped());
     assert!(!b.is_stopped());
@@ -320,6 +320,19 @@ fn best_effort_err_send_failure_does_not_mask_original_fatal_error() {
     start(&mut proc);
     *fail_send.borrow_mut() = true;
     input(&mut proc, 1, 2, Input::Tick);
+    assert!(proc.is_stopped());
+    assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+}
+
+#[test]
+fn proc_enforces_bounded_clock_steps_after_start() {
+    let (mut proc, _replies) = owner(ProcRole::A);
+    // Default Options: election_timeout = 100, local_timeout = 250 -> max_time_step = 1_000.
+    // start() delivers tick_count = 1, timems = 1.
+    start(&mut proc);
+    input(&mut proc, 2, 1_001, Input::Tick);
+    assert!(proc.is_open(), "{:?}", proc.fatal_error());
+    input(&mut proc, 3, 2_002, Input::Tick);
     assert!(proc.is_stopped());
     assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
 }
