@@ -154,10 +154,10 @@ onboard: they're running the flight control loop on Xt.
 
 | Batch size | Latency (p95 ms) | Throughput (CMD/s) |
 | ---: | ---: | ---: |
-| 1 | 0.296 | 4,438 |
-| 256 | 0.659 | 432,449 |
-| 512 | 0.987 | 549,453 |
-| 1024 | 1.681 | 626,338 |
+| 1 | 0.298 | 4,461 |
+| 256 | 0.632 | 455,839 |
+| 512 | 0.949 | 570,625 |
+| 1024 | 1.614 | 647,787 |
 
 ### Collaborations
 
@@ -168,7 +168,7 @@ Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.9.0`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.9.1`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype. See
 [PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 
