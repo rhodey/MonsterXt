@@ -230,7 +230,14 @@ class MonsterEngine extends RaftEngine {
     if (!entry.quorum) {
       return false
     }
-    return utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
+    const matches = utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
+    if (entry.agree.includes(this.id) && !matches) {
+      throw failure('SYNC agree contradicts local digest', Err.MONSTER_CORRUPT)
+    }
+    if (entry.disagree.includes(this.id) && matches) {
+      throw failure('SYNC disagree contradicts local digest', Err.MONSTER_CORRUPT)
+    }
+    return matches
   }
 
   writeCommandDecision(entry, seq, hash, repair) {

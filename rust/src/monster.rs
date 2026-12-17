@@ -233,10 +233,21 @@ impl Engine {
                 .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
             let repair = if !quorum {
                 REPAIR_NO_QUORUM
-            } else if digest == command.digest {
-                REPAIR_NONE
             } else {
-                REPAIR_OUTSIDE
+                let matches = digest == command.digest;
+                if agree.contains(&self.id) && !matches {
+                    return Err(Error::new(
+                        Code::MonsterCorrupt,
+                        "SYNC agree contradicts local digest",
+                    ));
+                }
+                if disagree.contains(&self.id) && matches {
+                    return Err(Error::new(
+                        Code::MonsterCorrupt,
+                        "SYNC disagree contradicts local digest",
+                    ));
+                }
+                if matches { REPAIR_NONE } else { REPAIR_OUTSIDE }
             };
             (command.seq, repair)
         };
