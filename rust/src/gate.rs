@@ -46,7 +46,7 @@ impl Default for GateOptions {
     fn default() -> Self {
         Self {
             tick_interval: Duration::from_millis(5),
-            local_timeout: Duration::from_millis(250),
+            local_timeout: Duration::from_millis(500),
             apply_timeout: None,
             max_samples: DEFAULT_MAX_SAMPLES,
             max_sample_bytes: DEFAULT_MAX_SAMPLE_BYTES,

@@ -326,7 +326,7 @@ fn one_way_commit_waits_for_local_data_and_a_periodic_heartbeat_recovers_its_los
 fn leader_accepts_higher_term_err_from_peer_with_null_run() {
     let mut a = Protocol::new(&["a", "b", "c"], Options::default());
     a.leader();
-    let beats = a.at(a.now + 30);
+    let beats = a.at(a.now + 60);
     let beat = rpc(&beats, "b", "append");
     let cid = beat.cid().unwrap();
     let old_term = a.status.as_ref().unwrap().term;

@@ -115,10 +115,10 @@ disagree and then queues repair.
 ```js
 // library defaults
 const opts = {
-  keepTarget: 10_000,
-  keepTrigger: 12_000,
-  repairPages: 32,
-  repairTimeout: 3_000,
+  keepTarget: 500,
+  keepTrigger: 600,
+  repairPages: 128,
+  repairTimeout: 10_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, opts
@@ -127,7 +127,7 @@ const proc = new MonsterProc(
 
 At `keepTrigger` applied log entries, retention prunes back to `keepTarget`.
 `repairPages` limits Raft log pages per RPC and sets the RAM RPC size in units
-of 4,096 bytes. The defaults equate to 128 KiB of RAM per repair RPC and a 3-second
+of 4,096 bytes. The defaults equate to 512 KiB of RAM per repair RPC and a 10-second
 repair deadline. Size retention so the target can catch up after repair.
 
 ### Examples

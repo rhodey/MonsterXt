@@ -327,12 +327,33 @@ fn best_effort_err_send_failure_does_not_mask_original_fatal_error() {
 #[test]
 fn proc_enforces_bounded_clock_steps_after_start() {
     let (mut proc, _replies) = owner(ProcRole::A);
-    // Default Options: election_timeout = 100, local_timeout = 250 -> max_time_step = 1_000.
+    // Default Options: election_timeout = 200, local_timeout = 500 -> max_time_step = 2_000.
     // start() delivers tick_count = 1, timems = 1.
     start(&mut proc);
-    input(&mut proc, 2, 1_001, Input::Tick);
+    input(&mut proc, 2, 2_001, Input::Tick);
     assert!(proc.is_open(), "{:?}", proc.fatal_error());
-    input(&mut proc, 3, 2_002, Input::Tick);
+    input(&mut proc, 3, 4_002, Input::Tick);
     assert!(proc.is_stopped());
     assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+}
+
+#[test]
+fn default_options_match_64_mib_baseline() {
+    let proc_opts = Options::default();
+    assert_eq!(proc_opts.local_timeout, Duration::from_millis(500));
+    assert_eq!(proc_opts.protocol.election_timeout, 200);
+    assert_eq!(proc_opts.protocol.append_timeout, 500);
+    let keep = proc_opts.protocol.keep.expect("default retention enabled");
+    assert_eq!(keep.target, 500);
+    assert_eq!(keep.trigger, 600);
+    assert_eq!(proc_opts.protocol.repair.pages, 128);
+    assert_eq!(proc_opts.protocol.repair.timeout, 10_000);
+    assert_eq!(
+        monsterxt::gate::GateOptions::default().local_timeout,
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        monsterxt::supervisor::SupervisorOptions::default().startup_timeout,
+        Duration::from_secs(3)
+    );
 }
