@@ -125,8 +125,17 @@ function validateSyncEntry(node, entry) {
   }
   return { agree: entry.agree, disagree: entry.disagree }
 }
-const commandBytes = (items, nodes) =>
-  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
+function commandBytes(items, nodes) {
+  let maxNodeIdBytes = 0
+  for (const id of nodes) {
+    const bytes = Buffer.byteLength(id, 'utf8')
+    if (bytes > maxNodeIdBytes) { maxNodeIdBytes = bytes }
+  }
+  return items.reduce(
+    (total, item) => total + item.byteLength + 6,
+    256 + 2 * maxNodeIdBytes + 9 * nodes.length,
+  )
+}
 
 function validateCommandResult(msg, count, lengthCode = Err.MONSTER_ILLEGAL) {
   validate(monsterSchemas.commandResult, msg, 'command result')

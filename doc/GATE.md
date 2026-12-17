@@ -232,6 +232,10 @@ Validates and completes pending local requests.
 ## `open`
 
 Initializes the local owners and starts protocol processing with their agreed settings.
+If pre-open cluster traffic fills the ordered input queue to `XT_MAX_INBOX`, Gate
+evicts the oldest droppable `cluster_message` (or `tick`) to make room for `start`
+(and does the same at runtime for critical internal completions like `apply_result`
+and repair replies).
 
 ### findings
 

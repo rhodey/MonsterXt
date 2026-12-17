@@ -1173,7 +1173,7 @@ async fn drain_cmd_rejects_when_ordered_queue_is_at_capacity_without_stopping_ga
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
+async fn saturated_pre_open_queue_evicts_cluster_message_and_opens_at_open_apply() {
     LocalSet::new()
         .run_until(async {
             let mut h = Harness::with_max_inbox(
@@ -1213,18 +1213,59 @@ async fn saturated_pre_open_queue_fatals_startup_at_open_apply() {
                     .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
                     .unwrap();
             }
-            for _ in 0..4 {
-                h.trigger();
+            for term in 1i64..=4 {
+                let payload = monsterxt::peer::encode(
+                    "a",
+                    monsterxt::rpc::RpcEnvelope {
+                        from: "b".into(),
+                        run: None,
+                        rpc: monsterxt::rpc::Rpc::VoteRequest {
+                            cid: term as u64,
+                            term,
+                            term_p: -1,
+                            seq_p: -1,
+                        },
+                    },
+                )
+                .unwrap();
+                h.gate
+                    .on_receive(
+                        wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
             let reply = startup_reply("open", apply_open_cid.unwrap());
             h.gate
                 .on_receive(wire::encode_frame(&reply).unwrap(), Some("apply"))
                 .unwrap();
-            let err = opening.await.unwrap_err();
-            assert_eq!(err.code, Some(Code::SendError));
-            assert!(h.gate.is_stopped());
-            assert_eq!(h.errors.recv().await.unwrap().code, Some(Code::SendError));
+            let starts = h.next_input().await;
+            assert!(matches!(starts[0].1.input, Input::Start { .. }));
+            for (to, input) in starts {
+                h.complete(&to, &input, vec![]);
+            }
+            opening
+                .await
+                .expect("saturated pre-open queue must evict cluster_message and open");
+            assert!(h.gate.is_open());
+            let mut terms = Vec::new();
+            for _ in 0..3 {
+                let reqs = h.next_input().await;
+                let Input::ClusterMessage { frame } = &reqs[0].1.input else {
+                    panic!("expected buffered cluster_message");
+                };
+                let payload = wire::verify_frame(frame).unwrap();
+                let env = monsterxt::peer::decode(payload).unwrap();
+                let monsterxt::rpc::Rpc::VoteRequest { term, .. } = env.message.rpc else {
+                    panic!("expected vote_request");
+                };
+                terms.push(term);
+                for (to, input) in reqs {
+                    h.complete(&to, &input, vec![]);
+                }
+            }
+            assert_eq!(terms, vec![2, 3, 4]);
             h.close().await;
             driver.abort();
         })
@@ -1349,6 +1390,201 @@ async fn gate_listener_off_removes_protocol_warn_and_error_listeners() {
             assert_eq!(*events.borrow(), vec!["warn1", "commit2"]);
 
             h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_apply_result_evicts_droppable_cluster_message_when_inbox_full() {
+    use monsterxt::{protocol::Execute, rpc::ApplyRequest, storage::Receipt};
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::with_max_inbox(
+                GateOptions {
+                    tick_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                4,
+            );
+            let driver = h.start();
+            h.open().await;
+            h.trigger();
+            let requests = h.next_input().await;
+            let exec_tick = requests[0].1.tick_count;
+            let exec_cid = 505u64;
+            let execute = Execute {
+                cid: exec_cid,
+                run: "aaaaaaaaaaaaaaaa".into(),
+                tick_count: exec_tick,
+                seq: 1,
+                entry_hash: [0; 16].into(),
+                items: vec![Bytes::from_static(b"work")],
+            };
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute { execute }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            let (apply_to, _) = h.local.recv().await.unwrap();
+            assert_eq!(apply_to, "apply");
+
+            // Occupy in-flight slot and fill all 4 queue slots with cluster_messages.
+            let _a0 = h.gate.append(Bytes::from_static(b"hold"));
+            let held = h.next_input().await;
+            for _ in 0..4 {
+                h.trigger();
+                tokio::task::yield_now().await;
+            }
+            // Deliver Apply execute completion while queue is saturated.
+            let mut apply_reply = LocalReply::ack(exec_cid);
+            if let LocalReply::Ack {
+                tick_count,
+                receipt,
+                outcomes,
+                ..
+            } = &mut apply_reply
+            {
+                *tick_count = Some(exec_tick);
+                *receipt = Some(Receipt {
+                    seq: 1,
+                    entry_hash: [0; 16].into(),
+                    local_digest: [0; 16].into(),
+                });
+                *outcomes = Some(vec![monsterxt::protocol::Outcome::Fulfilled(
+                    Bytes::from_static(b"ok"),
+                )]);
+            }
+            h.gate
+                .on_receive(wire::encode_frame(&apply_reply).unwrap(), Some("apply"))
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                h.gate.is_open(),
+                "apply_result must evict droppable cluster_message"
+            );
+
+            for (to, input) in held {
+                h.complete(&to, &input, vec![]);
+            }
+            let mut saw_apply_result = false;
+            for _ in 0..4 {
+                let reqs = h.next_input().await;
+                if matches!(reqs[0].1.input, Input::ApplyResult { .. }) {
+                    saw_apply_result = true;
+                }
+                for (to, input) in reqs {
+                    h.complete(&to, &input, vec![]);
+                }
+            }
+            assert!(saw_apply_result);
+            assert!(h.gate.is_open());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn command_bytes_boundary_accounts_for_longest_node_id_and_protobuf_envelopes() {
+    use monsterxt::{
+        log::LogEntry,
+        peer,
+        protocol::{Entry, Execute},
+        rpc::{ApplyRequest, Rpc, RpcEnvelope},
+    };
+    LocalSet::new()
+        .run_until(async {
+            let long_id = format!("node-{}", "x".repeat(80));
+            let nodes = vec!["a".into(), "b".into(), long_id.clone()];
+            let limit = wire::max_frame_bytes().unwrap();
+            let max_item_len = limit - (256 + 2 * long_id.len() + 9 * nodes.len() + 6);
+            let at_limit = Bytes::from(vec![7u8; max_item_len]);
+            let over_limit = Bytes::from(vec![7u8; max_item_len + 1]);
+
+            let packed_cmd = wire::encode_payload(&Entry::Cmd {
+                items: vec![at_limit.clone()],
+                match_index: vec![1 << 60, 1 << 60, 1 << 60],
+            })
+            .unwrap();
+            let append_rpc = peer::encode(
+                &long_id,
+                RpcEnvelope {
+                    from: long_id.clone(),
+                    run: Some("aaaaaaaaaaaaaaaa".into()),
+                    rpc: Rpc::Append {
+                        cid: (1u64 << 63) - 1,
+                        term: (1i64 << 62) - 1,
+                        seq_p: (1i64 << 62) - 1,
+                        term_p: (1i64 << 62) - 1,
+                        commit_seq: (1i64 << 62) - 1,
+                        repl_cancelled: None,
+                        repair_required: true,
+                        run_active: true,
+                        data: Some(vec![LogEntry {
+                            term: (1i64 << 62) - 1,
+                            entry: packed_cmd,
+                        }]),
+                    },
+                },
+            )
+            .unwrap();
+            assert!(append_rpc.len() + wire::HASH_BYTES <= limit);
+
+            let fwd_rpc = peer::encode(
+                &long_id,
+                RpcEnvelope {
+                    from: long_id.clone(),
+                    run: Some("aaaaaaaaaaaaaaaa".into()),
+                    rpc: Rpc::FwdCmd {
+                        cid: (1u64 << 63) - 1,
+                        term: (1i64 << 62) - 1,
+                        items: vec![at_limit.clone()],
+                    },
+                },
+            )
+            .unwrap();
+            assert!(fwd_rpc.len() + wire::HASH_BYTES <= limit);
+
+            let exec_frame = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute {
+                    execute: Execute {
+                        cid: (1u64 << 63) - 1,
+                        run: "aaaaaaaaaaaaaaaa".into(),
+                        tick_count: (1i64 << 62) - 1,
+                        seq: (1i64 << 62) - 1,
+                        entry_hash: [1; 16].into(),
+                        items: vec![at_limit.clone()],
+                    },
+                }),
+            })
+            .unwrap();
+            assert!(exec_frame.len() + wire::HASH_BYTES <= limit);
+
+            let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+            let (gate, runner) = Gate::new(
+                "a",
+                nodes,
+                Box::new(move |_, _| Ok(())),
+                Box::new(move |to, frame| {
+                    let _ = local_tx.send((to.to_owned(), frame));
+                    Ok(())
+                }),
+                GateOptions::default(),
+            )
+            .unwrap();
+            let driver = tokio::task::spawn_local(runner.run());
+            assert_eq!(
+                gate.append(over_limit).await.unwrap_err().code,
+                Some(Code::ArgumentIllegal)
+            );
+            assert!(local_rx.try_recv().is_err());
+            gate.close().await.unwrap();
             driver.abort();
         })
         .await;
