@@ -36,15 +36,19 @@ too. [![24/7 Live Demo](https://img.shields.io/badge/YouTube-24%2F7%20Live%20Dem
 - **RF CRC Bad** — Broadcasts a spoofed RF command with invalid CRC32; rejected deterministically by `step.c` under `SYNC`.
 - **RF Link Blackout** — Drops the shared GCS ⇄ Aircraft radio link for 6 s; Xt flies autonomously while Ft queues pending maneuvers until RF returns.
 
-### MacBook Neo + Raspi
+## Hardware
 
-X-Plane 12 + OBS Studio + the Ft cluster run on 1 MacBook Neo. The demo allows
-running the Xt cluster on the MacBook too but instead Xt is hosted by 3x
-Raspberry Pi Zero 2W. Each Raspi has an FT2232H dual-channel UART and every Xt
-node has a 750 KB/s connection to every other node. The livestream sometimes
-shows IMU at 2/3 instead of 3/3 even with no chaos element active and this is
-due to Ft to Xt comms now being UDP over LAN. The clusters don't mind! And
-actually IMU 1/3 flies no problem too thanks to other system design parameters.
+3x [Raspi Zero 2W](https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/) + 3x [FT2232H UART](https://www.digikey.com/en/products/detail/ftdi-future-technology-devices-international-ltd/FT2232H-MINI-MODULE/2027252) give 750 KB/s full duplex between every Xt cluster node. The Ft cluster nodes run on a Macbook Neo alongside the X-Plane 12 simulator.
+
+![three raspberry pi zero 2w connected by uart](https://rhodey.org/assets/md-img/raspi3.jpg)
+
+## Arch/System
+
+3 `ft-node` and 3 `xt-node` are wrapped by 6 total `super-node`. The ft node leader commits airshow stunts and logs `record_black_box` snapshots every 1.5s. All ft nodes listen for `sync` events (cluster agreement) and forward stunts onto the RF uplink so that only 1 of 3 ft needs RF to succeed.
+
+All xt nodes forward RF commands and IMU samples onto the leader and leader uses a TDMA-like schedule to collect RF and IMU buffers and append them to the cluster. All xt nodes run their C/WASM state machine over input buffers. Again the `sync` event is listened to for agreement, then control outputs go to `flight-bridge` which emulates 2 of 3 voting over actuator controls.
+
+6 `super-node` basically wrap ft/xt nodes as child processes and middle-man all their cluster-wide comms and serve all RF and IMU reads so that the many different fault simulations can be stepped through. `flight-bridge` deals with X-Plane UDP API and `demo` is the parent/root that spawns everything and orchestrates the chaos schedule.
 
 ### Copyright
 LOCK HOST, INC. 2026.
