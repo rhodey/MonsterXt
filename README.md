@@ -9,7 +9,7 @@ MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
 called with `seq == 1 && idx == 0` at the right times. [Xt Modeling](MODEL.md)
 and [Ft Modeling](https://github.com/rhodey/MonsterFt/blob/main/MODEL.md) report
-error rates of 1 in 100 Billion server-years 🚨!! Watch live!
+error rates of 1 in 100 Billion server-years 🚨!!
 
 <a href="https://www.youtube.com/@americansmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
