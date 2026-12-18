@@ -59,8 +59,6 @@ run, or `null` when closed, outside a run, or before follower initial sync.
 
 - **Accepted scope:** bypasses `ProcA`/`ProcB` and reads the local monotonic
   clock in Gate directly.
-- **Accepted policy:** throws `ARGUMENT_ILLEGAL` when clock sampling is
-  disabled.
 
 ## `RunClock._probe`
 

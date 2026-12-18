@@ -73,7 +73,6 @@ Removes completed log history according to retention settings.
 
 ### findings
 
-- **Accepted:** retention does not reserve a repair suffix. Transfer and catch-up must fit the configured window or the target restarts for another repair.
 - **Deferred:** full manual `VACUUM` is deferred (`PRAGMA auto_vacuum = FULL` reclaims freed pages on commit).
 
 ## `start`
