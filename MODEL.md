@@ -41,10 +41,10 @@ Achieving these reliability numbers assumes high-assurance callers enforce simpl
 3. **Internal Cluster Integrity Pump (Recommended: `1 s` pump when idle):**
    - MonsterXt hashes 100% of WASM linear memory on every command batch (`Apply::execute_inner`) and has **no separate background scrubber**.
    - While a control loop or workload is active (e.g., 10–100+ Hz), every batch automatically verifies all WASM RAM and continuously rotates `DB1` across the quorum.
-   - During quiet/idle intervals, run an internal **pump**: **any node in the cluster** — the leader locally, or any follower forwarding through `gate.append(...)` — appends a lightweight no-op command on a timer whenever no real commands have executed for **`1 s`** (`~0.42%` of 1 core on 64 MiB server, `~0.33%` of 1 core on 4 MiB Pi). Because any member can contribute to the pump, it needs no external RF/base-station link and survives leader failover automatically.
+   - During quiet/idle intervals, run an internal **pump**: **any node in the cluster** — the leader locally, or any follower forwarding through `gate.append(...)` — appends a lightweight no-op command on a timer whenever no real commands have executed for **`1 s`**. Nodes decide to do this themselves without an RF link needing to drive the pump.
    - See §3.4 for the full sensitivity comparison across `1 s`, `2 s`, `10 s`, `60 s`, and no pump.
 4. **Deterministic WASM Reactor Hygiene:**
-   - Keep all mutable state inside **exported linear memory** (snapshots/swaps cover linear memory only, not mutable WASM globals or tables).
+   - Keep all mutable state inside **exported linear memory**.
    - Size linear memory statically at compile/init time (post-init `memory.grow` is unsupported across repair swap).
    - Use import-free reactors and return encoded error bytes for business errors rather than trapping (traps have no rollback and restart the member).
    - Keep `quorum` configuration identical across all nodes.
