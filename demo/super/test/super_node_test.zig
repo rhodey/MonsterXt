@@ -663,11 +663,60 @@ test "kill_node clears stale pending_disk_fault" {
     };
     defer node.deinit();
 
-    node.handleBridgePacket("{\"type\":\"wipe_sqlite\",\"restart_ms\":3000}", 100);
+    node.handleBridgePacket("{\"type\":\"wipe_sqlite\",\"restart_ms\":3000,\"first_ever\":true}", 100);
     try std.testing.expectEqual(DiskFault.wipe, node.pending_disk_fault);
+    try std.testing.expect(node.pending_wipe_first_ever);
 
     node.handleBridgePacket("{\"type\":\"kill_node\",\"restart_ms\":1000}", 200);
     try std.testing.expectEqual(DiskFault.none, node.pending_disk_fault);
+    try std.testing.expect(!node.pending_wipe_first_ever);
+}
+
+test "wipe_sqlite arms next_spawn_first_ever only when first_ever is true" {
+    const gpa = std.testing.allocator;
+    const pid = std.c.getpid();
+    var dir_buf: [128]u8 = undefined;
+    const data_prefix = try std.fmt.bufPrint(&dir_buf, "/tmp/mxt-wipe-test-{d}-", .{pid});
+    var file_buf: [160]u8 = undefined;
+    const file_len = (try std.fmt.bufPrint(&file_buf, "{s}1a", .{data_prefix})).len;
+    file_buf[file_len] = 0;
+    const db1a_z: [*:0]const u8 = @ptrCast(&file_buf);
+    defer _ = c.unlink(db1a_z);
+
+    const bridge_udp = try sys.udpBind(.{ .ip = .{ 127, 0, 0, 1 }, .port = 0 });
+    var node = SuperNode{
+        .alloc = gpa,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .cfg = .{ .kind = .ft, .id = "1", .data_dir = data_prefix },
+        .bridge_udp_fd = bridge_udp,
+        .prng = std.Random.DefaultPrng.init(130),
+        .next_spawn_first_ever = true,
+    };
+    defer node.deinit();
+
+    // 1. Single-node chaos wipe omits first_ever, unlinks files, and clears next_spawn_first_ever.
+    const fd1 = c.open(db1a_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o600));
+    try std.testing.expect(fd1 >= 0);
+    _ = c.close(fd1);
+    node.handleBridgePacket("{\"type\":\"wipe_sqlite\",\"restart_ms\":3000}", 100);
+    try std.testing.expectEqual(DiskFault.wipe, node.pending_disk_fault);
+    try std.testing.expect(!node.pending_wipe_first_ever);
+    node.applyPendingDiskFault();
+    try std.testing.expectEqual(DiskFault.none, node.pending_disk_fault);
+    try std.testing.expect(c.access(db1a_z, c.F_OK) != 0);
+    try std.testing.expect(!node.next_spawn_first_ever);
+
+    // 2. Full-cluster recovery wipe sets first_ever=true and arms next_spawn_first_ever.
+    const fd2 = c.open(db1a_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o600));
+    try std.testing.expect(fd2 >= 0);
+    _ = c.close(fd2);
+    node.handleBridgePacket("{\"type\":\"wipe_sqlite\",\"restart_ms\":500,\"first_ever\":true}", 200);
+    try std.testing.expectEqual(DiskFault.wipe, node.pending_disk_fault);
+    try std.testing.expect(node.pending_wipe_first_ever);
+    node.applyPendingDiskFault();
+    try std.testing.expect(c.access(db1a_z, c.F_OK) != 0);
+    try std.testing.expect(node.next_spawn_first_ever);
 }
 
 test "beginFinishDeadChild drains trailing TAG_OUT_SEND before closing child socket" {
