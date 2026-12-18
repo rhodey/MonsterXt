@@ -17,13 +17,13 @@ export interface ProcOptions {
   rpcMaxBytes?: number
   /** Entries per SQLite iteration step; defaults to 1,024. */
   iterStepSize?: number
-  /** Retained entries after pruning; defaults to 10,000. Zero disables retention and ignores keepTrigger. */
+  /** Retained entries after pruning; defaults to 1,000. Zero disables retention and ignores keepTrigger. */
   keepTarget?: number
-  /** Prune at this entry count; defaults to 12,000. Must exceed an enabled keepTarget, which must be >= 2. */
+  /** Prune at this entry count; defaults to 1,500. Must exceed an enabled keepTarget, which must be >= 2. */
   keepTrigger?: number
-  /** Pages per DB1 transfer group and 4096-byte RAM transfer units; defaults to 32. */
+  /** Pages per DB1 transfer group and 4096-byte RAM transfer units; defaults to 256. */
   repairPages?: number
-  /** Total milliseconds per repair attempt; defaults to 3,000. Retries do not extend this deadline. */
+  /** Total milliseconds per repair attempt; defaults to 10,000. Retries do not extend this deadline. */
   repairTimeout?: number
 }
 

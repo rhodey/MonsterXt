@@ -8,13 +8,16 @@ import * as utilr from './repair/utilr.js'
 const requestSchema = z.looseObject({ type: z.string(), cid: schemas.cid })
 const helloSchema = requestSchema.extend({ type: z.literal('hello'), seed: schemas.seed })
 const wasmIdSchema = z.looseObject({ moduleHash: schemas.hash, ramHash: schemas.hash })
+const openAckSchema = requestSchema.extend({
+  type: z.literal('ack'), moduleHash: schemas.hash, ramHash: schemas.hash,
+})
 const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
 const clientAckErrSchema = z.looseObject({ type: z.enum(['ack', 'err']), clientId: schemas.cid })
 const completionSchema = z.looseObject({ tickCount: schemas.tickCount })
 const applyReplySchema = ackErrSchema.extend({ tickCount: schemas.tickCount })
 const inputSchema = requestSchema.extend({ tickCount: schemas.tickCount, timems: schemas.timems })
 const inputSchemas = {
-  start: inputSchema.extend({ wasmId: wasmIdSchema }),
+  start: inputSchema.extend({ frame: schemas.buffer }),
   tick: inputSchema,
   cluster_message: inputSchema.extend({ frame: schemas.buffer }),
   append: inputSchema.extend({ clientId: schemas.cid, items: z.array(schemas.buffer).min(1) }),
@@ -79,7 +82,7 @@ const digestCmd = (run, seq, moduleHash, ramHash, outcomes) =>
 const digestCheckpoint = (run, seq, moduleHash, ramHash) =>
   cmdHash(wire.encodePayload([run, seq.toString(), moduleHash, ramHash]))
 function normalizeKeepOptions(opts = {}) {
-  const { keepTarget = 10_000, keepTrigger = 12_000 } = opts
+  const { keepTarget = 1_000, keepTrigger = 1_500 } = opts
   if (keepTarget === 0) return null
   if (
     !Number.isSafeInteger(keepTarget) ||
@@ -122,8 +125,17 @@ function validateSyncEntry(node, entry) {
   }
   return { agree: entry.agree, disagree: entry.disagree }
 }
-const commandBytes = (items, nodes) =>
-  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
+function commandBytes(items, nodes) {
+  let maxNodeIdBytes = 0
+  for (const id of nodes) {
+    const bytes = Buffer.byteLength(id, 'utf8')
+    if (bytes > maxNodeIdBytes) { maxNodeIdBytes = bytes }
+  }
+  return items.reduce(
+    (total, item) => total + item.byteLength + 6,
+    256 + 2 * maxNodeIdBytes + 9 * nodes.length,
+  )
+}
 
 function validateCommandResult(msg, count, lengthCode = Err.MONSTER_ILLEGAL) {
   validate(monsterSchemas.commandResult, msg, 'command result')
@@ -201,13 +213,27 @@ function validateEvent(message, nodes, id) {
 }
 
 function parseProcRequest(message, id, nodes) {
-  const parsed = { message, clusterMessage: null, warning: null, applyReply: null }
+  const parsed = {
+    message, clusterMessage: null, warning: null, applyReply: null, repairReply: null, wasmId: null,
+  }
   if (!isInputType(message?.type)) { validateRequest(message); return parsed }
   validate(inputSchemas[message.type], message, 'Proc input')
+  if (message.type === 'start') {
+    const payload = wire.verifyFrame(message.frame)
+    const reply = validate(openAckSchema, wire.decodePayload(payload), 'Proc start open')
+    parsed.wasmId = { moduleHash: reply.moduleHash, ramHash: reply.ramHash }
+    return parsed
+  }
   if (message.type === 'apply_result') {
     const payload = wire.verifyFrame(message.frame)
     const reply = wire.decodePayload(payload)
     parsed.applyReply = validate(applyReplySchema, reply, 'Proc apply_result')
+    return parsed
+  }
+  if (Object.hasOwn(utilr.repairReplySchemas, message.type)) {
+    const payload = wire.verifyFrame(message.frame)
+    const reply = wire.decodePayload(payload)
+    parsed.repairReply = validate(utilr.repairReplySchemas[message.type], reply, `Proc ${message.type}`)
     return parsed
   }
   if (message.type !== 'cluster_message') { return parsed }

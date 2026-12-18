@@ -69,6 +69,9 @@ impl ProtocolStore {
     pub fn db(&self) -> Result<&Connection> {
         self.log.db()
     }
+    pub fn db_mut(&mut self) -> Result<&mut Connection> {
+        self.log.db_mut()
+    }
     pub fn load(&self) -> Result<Meta> {
         read_meta(self.db()?)
     }

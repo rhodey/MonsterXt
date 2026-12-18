@@ -471,3 +471,33 @@ test('receiveApply rejects mismatched local_digest with MONSTER_ILLEGAL', (t) =>
   }
   t.end()
 })
+
+test('applySync rejects SYNC whose agree or disagree contradicts localDigest', (t) => {
+  for (const [name, flipDigest, agreeList, disagreeList, message] of [
+    ['agree contradicts local digest', true, ['a', 'b'], [], 'SYNC agree contradicts local digest'],
+    ['disagree contradicts local digest', false, ['b', 'c'], ['a'], 'SYNC disagree contradicts local digest']
+  ]) {
+    const f = engines()
+    try {
+      f.until(() => f.leader()?.engine.admitted.size === 3)
+      const node = f.nodes.get('a')
+      const localDigest = Buffer.alloc(16, 7)
+      const syncDigest = Buffer.from(localDigest)
+      if (flipDigest) syncDigest[0] ^= 1
+      node.engine.pendingCommand = { cmdSeq: 1n, localDigest, values: null }
+      t.throws(
+        () =>
+          node.engine.applySync(
+            { type: 'sync', cmdSeq: 1n, quorum: true, digest: syncDigest, agree: agreeList, disagree: disagreeList },
+            2n,
+            Buffer.alloc(16, 2)
+          ),
+        (err) => err.code === Err.MONSTER_CORRUPT && err.message === message,
+        name
+      )
+    } finally {
+      f.close()
+    }
+  }
+  t.end()
+})

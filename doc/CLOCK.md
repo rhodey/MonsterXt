@@ -54,13 +54,12 @@ no findings
 
 Returns strictly monotonic nanoseconds elapsed since the start of the active
 run, or `null` when closed, outside a run, or before follower initial sync.
+Rejects monotonic regressions and corrupted clock-anchor jumps (`MONSTER_ILLEGAL`).
 
 ### findings
 
 - **Accepted scope:** bypasses `ProcA`/`ProcB` and reads the local monotonic
   clock in Gate directly.
-- **Accepted policy:** throws `ARGUMENT_ILLEGAL` when clock sampling is
-  disabled.
 
 ## `RunClock._probe`
 

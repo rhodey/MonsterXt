@@ -326,7 +326,7 @@ fn one_way_commit_waits_for_local_data_and_a_periodic_heartbeat_recovers_its_los
 fn leader_accepts_higher_term_err_from_peer_with_null_run() {
     let mut a = Protocol::new(&["a", "b", "c"], Options::default());
     a.leader();
-    let beats = a.at(a.now + 30);
+    let beats = a.at(a.now + 60);
     let beat = rpc(&beats, "b", "append");
     let cid = beat.cid().unwrap();
     let old_term = a.status.as_ref().unwrap().term;
@@ -644,5 +644,52 @@ fn non_leader_higher_term_vote_preserves_election_deadline() {
     assert!(matches!(
         rpc(&election, "a", "vote_request"),
         Rpc::VoteRequest { term: 3, .. }
+    ));
+}
+
+#[test]
+fn cross_run_vote_request_does_not_bump_active_leader_term() {
+    let mut a = Protocol::new(&["a", "b", "c"], Options::default());
+    let votes = a.at(300);
+    let vote = rpc(&votes, "b", "vote_request");
+    a.peer(
+        "b",
+        None,
+        Rpc::Vote {
+            cid: vote.cid().unwrap(),
+            term: 1,
+            vote_granted: true,
+        },
+    );
+    assert_eq!(
+        a.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Leader
+    );
+    assert_eq!(a.status.as_ref().unwrap().term, 1);
+    assert!(a.status.as_ref().unwrap().run.is_some());
+
+    // Partitioned unattached node (run = None) with a runaway term must not step down active leader.
+    let reply = a.peer(
+        "c",
+        None,
+        Rpc::VoteRequest {
+            cid: 99,
+            term: 50,
+            term_p: -1,
+            seq_p: -1,
+        },
+    );
+    assert_eq!(
+        a.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Leader
+    );
+    assert_eq!(a.status.as_ref().unwrap().term, 1);
+    assert!(matches!(
+        rpc(&reply, "c", "vote"),
+        Rpc::Vote {
+            term: 1,
+            vote_granted: false,
+            ..
+        }
     ));
 }

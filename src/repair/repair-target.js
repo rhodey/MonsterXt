@@ -1,5 +1,6 @@
 import * as Err from '../error.js'
 import * as util from '../util.js'
+import * as utilm from '../utilm.js'
 
 const PHASE_REQUEST = 'request'
 const PHASE_STATUS = 'status'
@@ -186,9 +187,15 @@ class RepairTarget {
   }
 
   onInstalled(reply) {
-    this.acceptInstall(reply)
-    this.engine.ramHash = reply.ramHash
-    const attempt = this.active
+    const attempt = this.acceptInstall(reply)
+    const moduleHash = reply.moduleHash instanceof Uint8Array ? util.asBuffer(reply.moduleHash) : null
+    const ramHash = reply.ramHash instanceof Uint8Array ? util.asBuffer(reply.ramHash) : null
+    const expectedModule = util.asBuffer(this.engine.wasmId.moduleHash)
+    if (!moduleHash || !ramHash || !moduleHash.equals(expectedModule) ||
+        !utilm.digestCheckpoint(reply.run, reply.seq, moduleHash, ramHash).equals(attempt.checkpointDigest)) {
+      throw new Err.ErrorWithCode('installed RAM differs from repair checkpoint', Err.MONSTER_ILLEGAL)
+    }
+    this.engine.ramHash = ramHash
     attempt.phase = PHASE_CONFIRM
     this.request({ type: 'repair_installed', seq: attempt.seq, repairNonce: attempt.repairNonce }, () => {
       if (this.active !== attempt) { return }

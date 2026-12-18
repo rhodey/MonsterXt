@@ -34,7 +34,7 @@ Collects ordered DB1 page groups from the donor.
 
 ### findings
 
-- **Accepted memory cost:** the target collects a complete DB1 image before installation, and installation transiently holds up to 3×–4× DB1 in RAM (collected pages/concat buffer, deserialized target DB, and re-serialized verification image). Users should size retention and memory configs accordingly for their systems.
+no findings
 
 ## `readRam`
 
@@ -70,7 +70,7 @@ no findings
 
 ## `onInstalled`
 
-Confirms installation with the donor before resuming ordinary processing.
+Verifies the installed `moduleHash` and checkpoint digest, then confirms installation with the donor before resuming ordinary processing.
 
 ### findings
 

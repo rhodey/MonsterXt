@@ -233,10 +233,21 @@ impl Engine {
                 .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
             let repair = if !quorum {
                 REPAIR_NO_QUORUM
-            } else if digest == command.digest {
-                REPAIR_NONE
             } else {
-                REPAIR_OUTSIDE
+                let matches = digest == command.digest;
+                if agree.contains(&self.id) && !matches {
+                    return Err(Error::new(
+                        Code::MonsterCorrupt,
+                        "SYNC agree contradicts local digest",
+                    ));
+                }
+                if disagree.contains(&self.id) && matches {
+                    return Err(Error::new(
+                        Code::MonsterCorrupt,
+                        "SYNC disagree contradicts local digest",
+                    ));
+                }
+                if matches { REPAIR_NONE } else { REPAIR_OUTSIDE }
             };
             (command.seq, repair)
         };
@@ -758,7 +769,7 @@ impl Engine {
         };
         let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
-            if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+            if command_bytes(&request.items, &self.nodes) > max_bytes {
                 Err(Error::new(Code::RpcIllegal, "command items are illegal"))
             } else if self.state != State::Leader && self.leader.is_none() {
                 Err(Error::new(Code::NoLeader, "forward no leader"))
@@ -834,7 +845,7 @@ impl Engine {
                     replied: false,
                 };
                 let max_bytes = wire::max_frame_bytes()?;
-                let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+                let validation = if command_bytes(&request.items, &self.nodes) > max_bytes {
                     Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
                 } else if self.state != State::Leader {
                     Err(Error::new(Code::NotLeader, "node not leader"))

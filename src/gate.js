@@ -60,6 +60,7 @@ class Gate extends EventEmitter {
     this.clockSyncInterval = clock.clockSyncInterval
     this.tickCount = 0n
     this.timems = 0
+    this._clockStart = null
     this.state = FOLLOWER
     this.leader = null
     this.term = 0n
@@ -131,7 +132,12 @@ class Gate extends EventEmitter {
 
   _emitClock(run) {
     if (!this.isOpen || run === null || this.run !== run || this.leader === null) { return }
-    if (this._clock.now(true) === null) { return }
+    try {
+      if (this._clock.now(true) === null) { return }
+    } catch (err) {
+      if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err); return }
+      throw err
+    }
     this._emitSafe('clock', run)
   }
 
@@ -173,13 +179,30 @@ class Gate extends EventEmitter {
     } else { finish() }
   }
 
+  _evictDroppable() {
+    const clusterIndex = this._queue.findIndex((entry) => entry.input.type === 'cluster_message')
+    if (clusterIndex !== -1) {
+      this._queue.splice(clusterIndex, 1)
+      return true
+    }
+    const tickIndex = this._queue.findIndex((entry) => entry.input.type === 'tick')
+    if (tickIndex !== -1) {
+      this._queue.splice(tickIndex, 1)
+      this._tickQueued = false
+      return true
+    }
+    return false
+  }
+
   _enqueue(input) {
     if (this._stopped) { return }
     if (this._queue.length >= this.maxInbox) {
       if (input.type === 'cluster_message') { return }
       if (input.type === 'tick') { this._tickQueued = false; return }
-      this._fatal(new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR))
-      return
+      if (!this._evictDroppable()) {
+        this._fatal(new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR))
+        return
+      }
     }
     this._queue.push({ input, resolve: noop, reject: noop })
     this._schedulePump()
@@ -227,7 +250,7 @@ class Gate extends EventEmitter {
     if (!this.isOpen) { throw this._shutdownError ?? nodeClosed() }
     if (this._drainWork !== null) { throw new Err.ErrorWithCode('node draining', Err.DRAINING) }
     if (!Buffer.isBuffer(data)) { throw illegal('data must be buffer') }
-    if (utilm.commandBytes([data], this.nodes.length) > wire.maxFrameBytes()) {
+    if (utilm.commandBytes([data], this.nodes) > wire.maxFrameBytes()) {
       throw illegal('command items are illegal')
     }
     const result = await this._clientApiCall('append', { items: [data] })
@@ -245,7 +268,7 @@ class Gate extends EventEmitter {
         throw illegal('data must be non-empty array of buffers')
       }
     }
-    if (utilm.commandBytes(items, this.nodes.length) > wire.maxFrameBytes()) {
+    if (utilm.commandBytes(items, this.nodes) > wire.maxFrameBytes()) {
       throw illegal('command items are illegal')
     }
     const result = await this._clientApiCall('append', { items })
@@ -253,11 +276,21 @@ class Gate extends EventEmitter {
   }
 
   now() {
-    return this._clock.now(this.isOpen)
+    try {
+      return this._clock.now(this.isOpen)
+    } catch (err) {
+      if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err) }
+      throw err
+    }
   }
 
   sample(data) {
-    return this._clock.sample(data, this.isOpen)
+    try {
+      return this._clock.sample(data, this.isOpen)
+    } catch (err) {
+      if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err) }
+      throw err
+    }
   }
 
   samples() {
@@ -446,11 +479,9 @@ class Gate extends EventEmitter {
       utilm.validateApplyRequest(message)
       const execute = message.type === 'execute'
       this._request('apply', message, execute ? this.applyTimeout : this.localTimeout,
-        wire.framePayload(payload, hash)).then((reply) => {
+        wire.framePayload(payload, hash)).then((replyFrame) => {
         if (this._stopped) { return }
-        this._enqueue(execute
-          ? { type: 'apply_result', frame: reply }
-          : { type: `${message.type}_result`, reply })
+        this._enqueue({ type: execute ? 'apply_result' : `${message.type}_result`, frame: replyFrame })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
       if (message.type === 'repair_install') {
@@ -472,15 +503,16 @@ class Gate extends EventEmitter {
     if (!results[0].digest.equals(results[1].digest)) {
       throw new Err.ErrorWithCode('installed DB1 images disagree', Err.LOCAL_DISAGREE)
     }
-    const installed = await this._request('apply', {
+    const installedFrame = await this._request('apply', {
       type: 'repair_ram_install', cid, run, seq, checkpointDigest,
     }, this.applyTimeout)
+    const installed = wire.decodeFrame(installedFrame)
     if (installed.type === 'err') { throw wire.errorFromWire(installed) }
     if (installed.run !== run || installed.seq !== seq ||
         !utilm.digestCheckpoint(run, seq, installed.moduleHash, installed.ramHash).equals(checkpointDigest)) {
       throw monsterIllegal('installed RAM differs from repair checkpoint')
     }
-    this._enqueue({ type: 'repair_install_result', reply: { cid, run, seq, ramHash: installed.ramHash } })
+    this._enqueue({ type: 'repair_install_result', frame: installedFrame })
   }
 
   async _runInput(input) {
@@ -513,6 +545,27 @@ class Gate extends EventEmitter {
     }
   }
 
+  _nextTimems() {
+    const nowNs = process.hrtime.bigint()
+    if (this._clockStart === null) {
+      if (this.tickCount !== 1n) { throw monsterIllegal('Gate monotonic clock start is missing') }
+      this._clockStart = nowNs
+    }
+    const elapsedNs = nowNs - this._clockStart
+    if (elapsedNs < 0n) { throw monsterIllegal('Gate monotonic clock regressed') }
+    const now = Number(elapsedNs / 1_000_000n)
+    if (!Number.isSafeInteger(this.timems) || this.timems < 0 ||
+        !Number.isSafeInteger(now) || now < this.timems) {
+      throw monsterIllegal('Gate monotonic clock regressed')
+    }
+    const maxStep = Math.max(10 * this._appendTimeout, 2 * this.localTimeout)
+    if (this.tickCount > 1n && !(now - this.timems <= maxStep)) {
+      throw monsterIllegal('Gate clock step exceeded bound')
+    }
+    this.timems = now
+    return now
+  }
+
   _schedulePump() {
     if (!this.isOpen || this._current !== null || this._pumpQueued) { return }
     this._pumpQueued = true
@@ -525,10 +578,18 @@ class Gate extends EventEmitter {
       this._current = work
       if (work.input.type === 'tick') { this._tickQueued = false }
       this.tickCount += 1n
-      this.timems = Math.max(this.timems, Date.now())
+      let timems
+      try {
+        timems = this._nextTimems()
+      } catch (err) {
+        work.reject(err)
+        this._current = null
+        this._fatal(err)
+        return
+      }
       const input = {
         cid: this._nextLocalCid(), tickCount: this.tickCount,
-        timems: this.timems, ...work.input,
+        timems, ...work.input,
       }
       this._runInput(input).then(() => {
         work.resolve()
@@ -554,7 +615,13 @@ class Gate extends EventEmitter {
       return
     }
     if (wirePeer.isGatePeer(payload)) {
-      const readyRun = this._clock.onReceive(payload)
+      let readyRun
+      try {
+        readyRun = this._clock.onReceive(payload)
+      } catch (err) {
+        if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err); return }
+        throw err
+      }
       if (readyRun !== null) { this._emitClock(readyRun) }
       return
     }
@@ -575,14 +642,14 @@ class Gate extends EventEmitter {
       if (!request) { return }
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
-      if (from === 'apply' && request.message.type === 'execute') {
-        // Execution ACK/ERR frame stays untouched so Procs independently verify Apply's checksum.
+      if (from === 'apply' && request.message.type === 'open' && message.type === 'ack') {
+        // Open ACK frame stays untouched so Procs independently verify Apply's WASM identity checksum.
         request.finish(null, utilm.asBuffer(frame))
         return
       }
-      if (from === 'apply' && request.message.type.startsWith('repair_')) {
-        // Repair ACK/ERR are replies for the ordered Proc input.
-        request.finish(null, message)
+      if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
+        // Execution and repair ACK/ERR frames stay untouched so Procs independently verify Apply's checksum.
+        request.finish(null, utilm.asBuffer(frame))
         return
       }
       const error = message.type === 'err' ? wire.errorFromWire(message.error ?? message) : null
@@ -607,16 +674,14 @@ class Gate extends EventEmitter {
       this._appendTimeout = settings[0].appendTimeout
       this.applyTimeout ??= 2 * this._appendTimeout
       await this._startupRequest('open')
-      const wasmId = await this._request('apply', { type: 'open' })
+      const wasmIdFrame = await this._request('apply', { type: 'open' })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
-      if (this._queue.length >= this.maxInbox) {
+      if (this._queue.length >= this.maxInbox && !this._evictDroppable()) {
         throw new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR)
       }
       this._open = true
       await new Promise((resolve, reject) => {
-        this._queue.unshift({ input: { type: 'start', wasmId: {
-          moduleHash: wasmId.moduleHash, ramHash: wasmId.ramHash,
-        } }, resolve, reject })
+        this._queue.unshift({ input: { type: 'start', frame: wasmIdFrame }, resolve, reject })
         this._schedulePump()
       })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }

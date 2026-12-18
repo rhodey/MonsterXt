@@ -24,7 +24,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -46,7 +46,7 @@ impl Default for GateOptions {
     fn default() -> Self {
         Self {
             tick_interval: Duration::from_millis(5),
-            local_timeout: Duration::from_millis(250),
+            local_timeout: Duration::from_millis(500),
             apply_timeout: None,
             max_samples: DEFAULT_MAX_SAMPLES,
             max_sample_bytes: DEFAULT_MAX_SAMPLE_BYTES,
@@ -152,6 +152,7 @@ pub struct Gate {
     warnings: Listeners<ErrorListener>,
     errors: Listeners<ErrorListener>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
+    max_waiters: usize,
 }
 impl Gate {
     pub fn new(
@@ -220,6 +221,7 @@ impl Gate {
             warnings: warnings.clone(),
             errors: errors.clone(),
             waiters: waiters.clone(),
+            max_waiters,
         };
         let runner = GateRunner {
             id,
@@ -249,6 +251,7 @@ impl Gate {
             next_client_id: 1,
             tick_count: 0,
             timems: 0,
+            clock_start: None,
             tick_queued: false,
             next_tick: None,
             open_waiters: Vec::new(),
@@ -288,11 +291,27 @@ impl Gate {
         self.view.borrow().status.run.clone()
     }
     pub fn now(&self) -> Result<Option<u64>> {
-        self.clock.borrow_mut().now(self.is_open())
+        match self.clock.borrow_mut().now(self.is_open()) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if error.code == Some(Code::MonsterIllegal) {
+                    let _ = self.commands.try_send(Command::Fatal(error.clone()));
+                }
+                Err(error)
+            }
+        }
     }
     pub fn sample(&self, data: Bytes) -> Result<Option<u64>> {
         let (timestamp, outbound, warning) =
-            self.clock.borrow_mut().sample(data, self.is_open())?;
+            match self.clock.borrow_mut().sample(data, self.is_open()) {
+                Ok(result) => result,
+                Err(error) => {
+                    if error.code == Some(Code::MonsterIllegal) {
+                        let _ = self.commands.try_send(Command::Fatal(error.clone()));
+                    }
+                    return Err(error);
+                }
+            };
         if let Some(warning) = warning {
             let _ = self.commands.try_send(Command::Warn(warning));
         }
@@ -398,7 +417,7 @@ impl Gate {
             Ok(limit) => limit,
             Err(error) => return Operation::failed(error),
         };
-        if protocol::command_bytes(&items, self.nodes.len()) > max_bytes {
+        if protocol::command_bytes(&items, &self.nodes) > max_bytes {
             return Operation::failed(Error::new(
                 Code::ArgumentIllegal,
                 "command items are illegal",
@@ -432,7 +451,16 @@ impl Gate {
             return false;
         }
         drop(view);
-        matches!(self.clock.borrow_mut().now(true), Ok(Some(_)))
+        match self.clock.borrow_mut().now(true) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                if error.code == Some(Code::MonsterIllegal) {
+                    let _ = self.commands.try_send(Command::Fatal(error));
+                }
+                false
+            }
+        }
     }
     pub fn await_event(
         &self,
@@ -458,6 +486,12 @@ impl Gate {
         let (tx, rx) = oneshot::channel();
         let mut waiters = self.waiters.borrow_mut();
         waiters.retain(|wait| !wait.reply.is_closed());
+        if waiters.len() >= self.max_waiters {
+            return Operation::failed(Error::new(
+                Code::SendError,
+                "Gate waiter capacity is exhausted",
+            ));
+        }
         waiters.push(EventWait {
             kind,
             condition: Box::new(matches),
@@ -591,6 +625,7 @@ pub struct GateRunner {
     next_client_id: u64,
     tick_count: i64,
     timems: u64,
+    clock_start: Option<Instant>,
     tick_queued: bool,
     next_tick: Option<Instant>,
     open_waiters: Vec<Reply<()>>,
@@ -870,7 +905,7 @@ impl GateRunner {
                             .map(|()| GateEvent::Close),
                     );
                 } else if kind == EventKind::Clock
-                    && let Some(run) = self.ready_clock_run()
+                    && let Some(run) = self.ready_clock_run()?
                 {
                     if let Some(wait) = self.resolve_waiter(wait, &GateEvent::Clock(run)) {
                         self.waiters.borrow_mut().push(wait);
@@ -905,12 +940,41 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn evict_droppable(&mut self) -> bool {
+        if let Some(index) = self
+            .queue
+            .iter()
+            .position(|entry| matches!(entry, Input::ClusterMessage { .. }))
+        {
+            self.queue.remove(index);
+            return true;
+        }
+        if let Some(index) = self
+            .queue
+            .iter()
+            .position(|entry| matches!(entry, Input::Tick))
+        {
+            self.queue.remove(index);
+            self.tick_queued = false;
+            return true;
+        }
+        false
+    }
     fn enqueue(&mut self, input: Input) -> Result<()> {
         if self.queue.len() >= self.max_inbox {
-            return Err(Error::new(
-                Code::SendError,
-                "Gate ordered input capacity is exhausted",
-            ));
+            if matches!(input, Input::ClusterMessage { .. }) {
+                return Ok(());
+            }
+            if matches!(input, Input::Tick) {
+                self.tick_queued = false;
+                return Ok(());
+            }
+            if !self.evict_droppable() {
+                return Err(Error::new(
+                    Code::SendError,
+                    "Gate ordered input capacity is exhausted",
+                ));
+            }
         }
         self.queue.push_back(input);
         Ok(())
@@ -983,7 +1047,7 @@ impl GateRunner {
         }
         Ok(())
     }
-    fn startup_reply(&mut self, from: &str, wasm_id: Option<WasmId>) -> Result<()> {
+    fn startup_reply(&mut self, from: &str, wasm_id: Option<WasmId>, frame: Bytes) -> Result<()> {
         self.phase_wait.remove(from);
         if !self.phase_wait.is_empty() {
             return Ok(());
@@ -991,10 +1055,10 @@ impl GateRunner {
         match self.stage {
             Stage::OpenProcs => self.startup(Stage::OpenApply, &["apply"]),
             Stage::OpenApply => {
-                let wasm_id = wasm_id.ok_or_else(|| {
+                wasm_id.ok_or_else(|| {
                     Error::new(Code::RpcIllegal, "Apply open WASM identity missing")
                 })?;
-                if self.queue.len() >= self.max_inbox {
+                if self.queue.len() >= self.max_inbox && !self.evict_droppable() {
                     return Err(Error::new(
                         Code::SendError,
                         "Gate ordered input capacity is exhausted",
@@ -1002,7 +1066,7 @@ impl GateRunner {
                 }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
-                self.queue.push_front(Input::Start { wasm_id });
+                self.queue.push_front(Input::Start { frame });
                 Ok(())
             }
             _ => Err(Error::new(
@@ -1141,6 +1205,48 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn next_timems(&mut self) -> Result<u64> {
+        self.next_timems_at(Instant::now())
+    }
+    fn next_timems_at(&mut self, now_instant: Instant) -> Result<u64> {
+        let clock_start = match self.clock_start {
+            Some(start) => start,
+            None => {
+                if self.tick_count != 1 {
+                    return Err(Error::new(
+                        Code::MonsterIllegal,
+                        "Gate monotonic clock start is missing",
+                    ));
+                }
+                self.clock_start = Some(now_instant);
+                now_instant
+            }
+        };
+        let elapsed = now_instant
+            .checked_duration_since(clock_start)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "Gate monotonic clock regressed"))?;
+        let now = u64::try_from(elapsed.as_millis())
+            .ok()
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
+        if now < self.timems {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Gate monotonic clock regressed",
+            ));
+        }
+        let append_ms = u64::try_from(self.append_timeout.as_millis()).unwrap_or(u64::MAX);
+        let local_ms = u64::try_from(self.options.local_timeout.as_millis()).unwrap_or(u64::MAX);
+        let max_step = append_ms.saturating_mul(10).max(local_ms.saturating_mul(2));
+        if self.tick_count > 1 && now - self.timems > max_step {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Gate clock step exceeded bound",
+            ));
+        }
+        self.timems = now;
+        Ok(now)
+    }
     fn pump(&mut self) -> Result<()> {
         if self.stopped() || !self.view.borrow().open || self.current.is_some() {
             return Ok(());
@@ -1155,19 +1261,11 @@ impl GateRunner {
             .tick_count
             .checked_add(1)
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "tick count exhausted"))?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let now = u64::try_from(now)
-            .ok()
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
-        self.timems = self.timems.max(now);
+        let timems = self.next_timems()?;
         let input = OrderedInput {
             cid: self.next_local_cid(),
             tick_count: self.tick_count,
-            timems: self.timems,
+            timems,
             input,
         };
         let frame = wire::encode_frame(&input)?;
@@ -1197,7 +1295,7 @@ impl GateRunner {
             Err(error) => return self.warning(error.context("cluster frame: ")),
         };
         if crate::peer::is_gate_peer(payload) {
-            let action = self.clock.borrow_mut().on_receive(payload);
+            let action = self.clock.borrow_mut().on_receive(payload)?;
             if let Some(error) = action.warning {
                 self.warning(error)?;
             }
@@ -1244,13 +1342,23 @@ impl GateRunner {
         };
         let purpose = pending.purpose.clone();
         if let Purpose::RepairApply(request) = &purpose {
-            let value: Value = wire::decode_payload(payload)?;
-            let encoded: Value = wire::decode_payload(&wire::encode_payload(request)?)?;
-            let result_type = format!("{}_result", local::kind(&encoded)?);
-            let input: RepairInput = local::decode_value(Value::Map(vec![
-                ("type".into(), result_type.into()),
-                ("reply".into(), value),
-            ]))?;
+            let input = match request {
+                RepairApplyRequest::RepairRamPin { .. } => {
+                    RepairInput::RepairRamPinResult { frame }
+                }
+                RepairApplyRequest::RepairRamRead { .. } => {
+                    RepairInput::RepairRamReadResult { frame }
+                }
+                RepairApplyRequest::RepairRamRelease { .. } => {
+                    RepairInput::RepairRamReleaseResult { frame }
+                }
+                RepairApplyRequest::RepairRamStage { .. } => {
+                    RepairInput::RepairRamStageResult { frame }
+                }
+                RepairApplyRequest::RepairRamInstall { .. } => {
+                    RepairInput::RepairInstallResult { frame }
+                }
+            };
             self.requests.remove(&key);
             return self.enqueue(Input::Repair(input));
         }
@@ -1294,7 +1402,7 @@ impl GateRunner {
             self.requests.remove(&key);
             return match purpose {
                 Purpose::InstallProc => self.install_proc_reply(&from, value),
-                Purpose::InstallRam => self.install_ram_reply(value),
+                Purpose::InstallRam => self.install_ram_reply(value, frame),
                 _ => unreachable!(),
             };
         }
@@ -1356,7 +1464,7 @@ impl GateRunner {
                     } else {
                         None
                     };
-                    self.startup_reply(&from, wasm_id)
+                    self.startup_reply(&from, wasm_id, frame)
                 }
                 Purpose::Input(tick) => {
                     if tick_count != Some(tick)
@@ -1443,7 +1551,7 @@ impl GateRunner {
         )
     }
 
-    fn install_ram_reply(&mut self, value: Value) -> Result<()> {
+    fn install_ram_reply(&mut self, value: Value, frame: Bytes) -> Result<()> {
         let work = self
             .installation
             .take()
@@ -1463,18 +1571,7 @@ impl GateRunner {
                 "installed RAM differs from repair checkpoint",
             ));
         }
-        self.enqueue(Input::Repair(local::decode_value(Value::Map(vec![
-            ("type".into(), "repair_install_result".into()),
-            (
-                "reply".into(),
-                Value::Map(vec![
-                    ("cid".into(), work.cid.into()),
-                    ("run".into(), work.run.into()),
-                    ("seq".into(), work.seq.into()),
-                    ("ramHash".into(), Value::Binary(wasm_id.ram_hash.to_vec())),
-                ]),
-            ),
-        ]))?))
+        self.enqueue(Input::Repair(RepairInput::RepairInstallResult { frame }))
     }
 
     fn input_reply(&mut self, from: &str, outputs: Vec<Bytes>) -> Result<()> {
@@ -1718,23 +1815,29 @@ impl GateRunner {
             Ok(false) => Some(wait),
         }
     }
-    fn ready_clock_run(&self) -> Option<String> {
+    fn ready_clock_run(&self) -> Result<Option<String>> {
         if self.stopped() || !self.view.borrow().open {
-            return None;
+            return Ok(None);
         }
         let run = {
             let view = self.view.borrow();
-            view.status.leader.as_ref()?;
-            view.status.run.clone()?
+            let Some(_) = view.status.leader.as_ref() else {
+                return Ok(None);
+            };
+            let Some(run) = view.status.run.clone() else {
+                return Ok(None);
+            };
+            run
         };
-        if matches!(self.clock.borrow_mut().now(true), Ok(Some(_))) {
-            Some(run)
-        } else {
-            None
+        match self.clock.borrow_mut().now(true) {
+            Ok(Some(_)) => Ok(Some(run)),
+            Ok(None) => Ok(None),
+            Err(error) if error.code == Some(Code::MonsterIllegal) => Err(error),
+            Err(_) => Ok(None),
         }
     }
     fn emit_clock(&mut self, run: String) -> Result<()> {
-        if self.ready_clock_run().as_deref() != Some(run.as_str()) {
+        if self.ready_clock_run()?.as_deref() != Some(run.as_str()) {
             return Ok(());
         }
         self.emit(GateEvent::Clock(run))
@@ -1779,5 +1882,85 @@ impl Drop for GateRunner {
     fn drop(&mut self) {
         // An aborted owner task must not leave its public handle looking alive.
         self.stop_with(closed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_timems_rejects_regression_and_oversized_step() {
+        let (_gate, mut runner) = Gate::new(
+            "a",
+            vec!["a".into(), "b".into(), "c".into()],
+            Box::new(|_, _| Ok(())),
+            Box::new(|_, _| Ok(())),
+            GateOptions {
+                local_timeout: Duration::from_millis(200),
+                ..GateOptions::default()
+            },
+        )
+        .unwrap();
+        runner.append_timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        runner.tick_count = 1;
+        assert_eq!(runner.next_timems_at(start).unwrap(), 0);
+        runner.tick_count = 2;
+        assert_eq!(
+            runner
+                .next_timems_at(start + Duration::from_millis(50))
+                .unwrap(),
+            50
+        );
+
+        // Upper-bit SEU in timems must fail immediately on the next input rather than sticking.
+        runner.timems |= 1u64 << 40;
+        runner.tick_count = 3;
+        let err = runner
+            .next_timems_at(start + Duration::from_millis(60))
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Corrupt clock_start ahead of now must fail via checked_duration_since.
+        runner.timems = 50;
+        runner.clock_start = Some(start + Duration::from_millis(100));
+        runner.tick_count = 4;
+        let err = runner.next_timems_at(start).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Oversized forward step (> max(10 * append_timeout, 2 * local_timeout) = 1000ms) fails.
+        runner.clock_start = Some(start);
+        runner.timems = 50;
+        runner.tick_count = 5;
+        let err = runner
+            .next_timems_at(start + Duration::from_millis(1051))
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn await_event_enforces_max_waiters_for_non_close_events() {
+        let (mut gate, _runner) = Gate::new(
+            "a",
+            vec!["a".into(), "b".into(), "c".into()],
+            Box::new(|_, _| Ok(())),
+            Box::new(|_, _| Ok(())),
+            GateOptions::default(),
+        )
+        .unwrap();
+        gate.max_waiters = 2;
+        gate.view.borrow_mut().open = true;
+        let first = gate.await_event(EventKind::Change, |_| Ok(false));
+        let _second = gate.await_event(EventKind::Commit, |_| Ok(false));
+        let err = gate
+            .await_event(EventKind::Cmd, |_| Ok(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::SendError));
+        assert_eq!(err.message, "Gate waiter capacity is exhausted");
+        drop(first);
+        let _replacement = gate.await_event(EventKind::Sync, |_| Ok(false));
+        assert_eq!(gate.waiters.borrow().len(), 2);
     }
 }

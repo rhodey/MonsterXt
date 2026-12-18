@@ -108,6 +108,7 @@ pub const Config = struct {
     child_bin: []const u8 = "",
     wasm_path: ?[]const u8 = null,
     data_dir: ?[]const u8 = null,
+    first_ever: bool = false,
     local_port: u16 = 34101,
     bridge_bind: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49101 },
     out_addr: sys.SockAddrV4 = .{ .ip = .{ 127, 0, 0, 1 }, .port = 49100 },
@@ -178,6 +179,8 @@ pub const SuperNode = struct {
     corrupt_out_crc_until_ms: u64 = 0,
     rogue_out_until_ms: u64 = 0,
     pending_disk_fault: DiskFault = .none,
+    pending_wipe_first_ever: bool = false,
+    next_spawn_first_ever: bool = false,
     next_rotate_check_ms: u64 = 0,
     log_file_tracked_fd: ?sys.fd_t = null,
     rotate_thread: ?std.Thread = null,
@@ -393,9 +396,27 @@ pub const SuperNode = struct {
             },
         }
 
+        var ft_env: ?std.process.Environ.Map = null;
+        defer if (ft_env) |*m| m.deinit();
+        var spawn_env = self.environ_map;
+        if (self.cfg.kind == .ft) {
+            if (self.next_spawn_first_ever and self.anyDbFileExists()) {
+                self.next_spawn_first_ever = false;
+            }
+            var m = try self.environ_map.clone(self.alloc);
+            errdefer m.deinit();
+            if (self.next_spawn_first_ever) {
+                try m.put("FT_FIRST_EVER", "1");
+            } else {
+                _ = m.swapRemove("FT_FIRST_EVER");
+            }
+            ft_env = m;
+            spawn_env = &ft_env.?;
+        }
+
         const child = try std.process.spawn(self.io, .{
             .argv = argv.items,
-            .environ_map = self.environ_map,
+            .environ_map = spawn_env,
             .stdin = .ignore,
             .stdout = .inherit,
             .stderr = .inherit,
@@ -1051,12 +1072,25 @@ pub const SuperNode = struct {
         _ = c.unlink(p);
     }
 
+    fn anyDbFileExists(self: *const SuperNode) bool {
+        const base = self.cfg.data_dir orelse return false;
+        var path_buf: [512]u8 = undefined;
+        const suffixes = [_][]const u8{ "1a", "1b", "1c", "2" };
+        for (suffixes) |sfx| {
+            const p = formatPathZ(&path_buf, base, sfx) orelse continue;
+            if (c.access(p, c.F_OK) == 0) return true;
+        }
+        return false;
+    }
+
     /// Execute any queued SQLite storage fault once the child Ft node is completely dead, reaped, and unlocked.
-    fn applyPendingDiskFault(self: *SuperNode) void {
+    pub fn applyPendingDiskFault(self: *SuperNode) void {
         const fault = self.pending_disk_fault;
         if (fault == .none) return;
         if (self.isNodeLockHeld()) return;
         self.pending_disk_fault = .none;
+        const wipe_first_ever = self.pending_wipe_first_ever;
+        self.pending_wipe_first_ever = false;
 
         const base = self.cfg.data_dir orelse return;
         var path_buf: [512]u8 = undefined;
@@ -1074,6 +1108,7 @@ pub const SuperNode = struct {
                 for (db_suffixes) |sfx| {
                     unlinkZ(&path_buf, base, sfx);
                 }
+                self.next_spawn_first_ever = wipe_first_ever;
                 std.debug.print("[super-ft-{s}] SQLITE DISK GONE: wiped all DB files at {s}*\n", .{ self.cfg.id, base });
             },
             .damage => {
@@ -1204,6 +1239,7 @@ pub const SuperNode = struct {
             wire.TAG_POLL_REQ => {
                 self.gate_open = true;
                 self.gate_closed_ticks = 0;
+                self.next_spawn_first_ever = false;
                 if (allow_reply) {
                     return self.handlePollReq(now);
                 }
@@ -1216,6 +1252,7 @@ pub const SuperNode = struct {
                 if (payload.len >= 1 and payload[0] != 0) {
                     self.gate_open = true;
                     self.gate_closed_ticks = 0;
+                    self.next_spawn_first_ever = false;
                 } else {
                     self.gate_open = false;
                     self.gate_open_ticks = 0;
@@ -1321,6 +1358,7 @@ pub const SuperNode = struct {
             duration_ms: ?u64 = null,
             restart_ms: ?u64 = null,
             pct: ?u8 = null,
+            first_ever: ?bool = null,
         };
         defer self.resetJsonArena();
         const msg = std.json.parseFromSliceLeaky(Envelope, self.jsonAlloc(), raw, .{
@@ -1375,6 +1413,7 @@ pub const SuperNode = struct {
         if (std.mem.eql(u8, msg.type, "kill_node")) {
             self.crash_streak = 0;
             self.pending_disk_fault = .none;
+            self.pending_wipe_first_ever = false;
             self.beginKillChild(msg.restart_ms, now);
             return;
         }
@@ -1416,12 +1455,14 @@ pub const SuperNode = struct {
         if (std.mem.eql(u8, msg.type, "wipe_sqlite")) {
             self.crash_streak = 0;
             self.pending_disk_fault = .wipe;
+            self.pending_wipe_first_ever = msg.first_ever orelse false;
             self.beginKillChild(msg.restart_ms orelse 3000, now);
             return;
         }
         if (std.mem.eql(u8, msg.type, "damage_sqlite")) {
             self.crash_streak = 0;
             self.pending_disk_fault = .damage;
+            self.pending_wipe_first_ever = false;
             self.beginKillChild(msg.restart_ms orelse 3000, now);
             return;
         }
@@ -2115,6 +2156,7 @@ fn usage() noreturn {
         \\  --child-bin PATH                Path to xt-node or ft-node binary (required)
         \\  --wasm PATH                     Path to step.wasm (for --kind xt)
         \\  --data-dir PATH                 SQLite directory (for --kind ft)
+        \\  --first-ever                    Set FT_FIRST_EVER=1 on initial Ft child spawn
         \\  --local-port PORT               Ignored legacy option (children use inherited Unix socketpair)
         \\  --bridge-bind IP:PORT           UDP bind for IMU / RF / Chaos commands
         \\  --out-addr IP:PORT              UDP target for pushed Xt/Ft node messages
@@ -2163,6 +2205,8 @@ pub fn main(init: std.process.Init) !void {
             cfg.wasm_path = next(args, &i);
         } else if (std.mem.eql(u8, a, "--data-dir")) {
             cfg.data_dir = next(args, &i);
+        } else if (std.mem.eql(u8, a, "--first-ever")) {
+            cfg.first_ever = true;
         } else if (std.mem.eql(u8, a, "--local-port")) {
             cfg.local_port = try std.fmt.parseInt(u16, next(args, &i), 10);
         } else if (std.mem.eql(u8, a, "--bridge-bind")) {
@@ -2227,6 +2271,7 @@ pub fn main(init: std.process.Init) !void {
         .io = init.io,
         .environ_map = init.environ_map,
         .cfg = cfg,
+        .next_spawn_first_ever = (cfg.kind == .ft and cfg.first_ever),
         .bridge_udp_fd = bridge_udp,
         .peer_listen_fd = peer_listen,
         .peers = peers,

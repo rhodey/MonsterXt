@@ -7,7 +7,9 @@ a cluster of 3 nodes needs 2 to agree and nodes that disagree are repaired onlin
 
 MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
-called with `seq == 1 && idx == 0` at the right times. Watch live!
+called with `seq == 1 && idx == 0` at the right times. [Xt Modeling](MODEL.md)
+and [Ft Modeling](https://github.com/rhodey/MonsterFt/blob/main/MODEL.md) report
+error rates of 1 in 100 Billion server-years 🚨!!
 
 <a href="https://www.youtube.com/@americansmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
@@ -115,10 +117,10 @@ disagree and then queues repair.
 ```js
 // library defaults
 const opts = {
-  keepTarget: 10_000,
-  keepTrigger: 12_000,
-  repairPages: 32,
-  repairTimeout: 3_000,
+  keepTarget: 1_000,
+  keepTrigger: 1_500,
+  repairPages: 256,
+  repairTimeout: 10_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, opts
@@ -127,7 +129,7 @@ const proc = new MonsterProc(
 
 At `keepTrigger` applied log entries, retention prunes back to `keepTarget`.
 `repairPages` limits Raft log pages per RPC and sets the RAM RPC size in units
-of 4,096 bytes. The defaults equate to 128 KiB of RAM per repair RPC and a 3-second
+of 4,096 bytes. The defaults equate to 1 MiB of RAM per repair RPC and a 10-second
 repair deadline. Size retention so the target can catch up after repair.
 
 ### Examples
@@ -154,10 +156,10 @@ onboard: they're running the flight control loop on Xt.
 
 | Batch size | Latency (p95 ms) | Throughput (CMD/s) |
 | ---: | ---: | ---: |
-| 1 | 0.296 | 4,438 |
-| 256 | 0.659 | 432,449 |
-| 512 | 0.987 | 549,453 |
-| 1024 | 1.681 | 626,338 |
+| 1 | 0.296 | 4,482 |
+| 256 | 0.636 | 453,597 |
+| 512 | 0.966 | 565,658 |
+| 1024 | 1.628 | 650,402 |
 
 ### Collaborations
 
@@ -168,7 +170,7 @@ Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.9.0`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.9.1`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype. See
 [PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 

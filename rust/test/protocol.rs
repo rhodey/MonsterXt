@@ -259,3 +259,74 @@ fn attached_follower_campaigns_on_same_run_after_election_timeout_and_forward_wa
         Some(leader.as_str())
     );
 }
+
+#[test]
+fn apply_sync_rejects_agree_or_disagree_contradicting_local_digest() {
+    for (name, agree, disagree, flip_digest, message) in [
+        (
+            "agree contradicts local digest",
+            vec!["a".into(), "b".into()],
+            vec![],
+            true,
+            "SYNC agree contradicts local digest",
+        ),
+        (
+            "disagree contradicts local digest",
+            vec!["b".into(), "c".into()],
+            vec!["a".into()],
+            false,
+            "SYNC disagree contradicts local digest",
+        ),
+    ] {
+        let mut p = Protocol::new(&["a", "b", "c"], Options::default());
+        p.leader();
+        let proposal = p.append("one");
+        let commit = p.commit(&proposal);
+        let (e, _) = p.execute(&commit);
+        let local_digest = p.procs[0]
+            .store
+            .load()
+            .unwrap()
+            .applied_local_digest
+            .unwrap();
+        let sync_digest = if flip_digest {
+            [99; 16].into()
+        } else {
+            local_digest
+        };
+        let sync = monsterxt::protocol::Entry::Sync {
+            cmd_seq: e.seq,
+            quorum: true,
+            digest: sync_digest,
+            agree,
+            disagree,
+        };
+        let term = p.status.as_ref().unwrap().term;
+        let run = p.status.as_ref().unwrap().run.clone();
+        let out = p.peer(
+            "b",
+            run,
+            Rpc::Append {
+                cid: 99,
+                term: term + 1,
+                seq_p: e.seq,
+                term_p: term,
+                commit_seq: e.seq + 1,
+                repair_required: false,
+                run_active: true,
+                data: Some(vec![monsterxt::log::LogEntry {
+                    term: term + 1,
+                    entry: wire::encode_payload(&sync).unwrap(),
+                }]),
+                repl_cancelled: None,
+            },
+        );
+        assert!(out.is_empty(), "{name}");
+        for proc in &p.procs {
+            assert!(proc.is_stopped(), "{name}");
+            let error = proc.fatal_error().expect("contradictory SYNC must fail");
+            assert_eq!(error.code, Some(Code::MonsterCorrupt), "{name}");
+            assert_eq!(error.message, message, "{name}");
+        }
+    }
+}

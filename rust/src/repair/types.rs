@@ -21,8 +21,8 @@ pub struct RepairOptions {
 impl Default for RepairOptions {
     fn default() -> Self {
         Self {
-            pages: 32,
-            timeout: 3_000,
+            pages: 256,
+            timeout: 10_000,
         }
     }
 }
@@ -149,6 +149,12 @@ impl RepairApplyRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairIdentity {
     #[serde(
+        rename = "moduleHash",
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub module_hash: Hash,
+    #[serde(
         rename = "ramHash",
         serialize_with = "serde_bytes::serialize",
         deserialize_with = "crate::binary::hash"
@@ -158,37 +164,99 @@ pub struct RepairIdentity {
     pub run: String,
     pub seq: i64,
 }
+#[derive(Clone, Debug)]
+pub enum DecodedRepairInput {
+    RepairInstallResult { reply: RepairIdentity },
+    RepairRamPinResult { reply: crate::local::LocalReply },
+    RepairRamReadResult { reply: crate::local::LocalReply },
+    RepairRamReleaseResult { reply: crate::local::LocalReply },
+    RepairRamStageResult { reply: crate::local::LocalReply },
+}
+
+fn decode_repair_ram_frame(frame: &[u8]) -> Result<crate::local::LocalReply> {
+    let payload = crate::wire::verify_frame(frame)?;
+    let decoded: crate::local::LocalReply =
+        crate::wire::decode_payload(payload).map_err(|e| e.with_code(Code::RpcIllegal))?;
+    if decoded.cid() < 1 {
+        return Err(Error::new(Code::RpcIllegal, "repair reply cid is illegal"));
+    }
+    Ok(decoded)
+}
+
+fn decode_repair_install_frame(frame: &[u8]) -> Result<RepairIdentity> {
+    let payload = crate::wire::verify_frame(frame)?;
+    let decoded: crate::local::LocalReply =
+        crate::wire::decode_payload(payload).map_err(|e| e.with_code(Code::RpcIllegal))?;
+    match decoded {
+        crate::local::LocalReply::Ack {
+            cid,
+            run: Some(run),
+            seq: Some(seq),
+            module_hash: Some(module_hash),
+            ram_hash: Some(ram_hash),
+            ..
+        } if cid >= 1 && is_run(&run) && seq >= 0 => Ok(RepairIdentity {
+            module_hash,
+            ram_hash,
+            cid,
+            run,
+            seq,
+        }),
+        _ => Err(Error::new(
+            Code::RpcIllegal,
+            "repair install completion is illegal",
+        )),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairInput {
-    RepairInstallResult { reply: RepairIdentity },
-    RepairRamPinResult { reply: crate::Value },
-    RepairRamReadResult { reply: crate::Value },
-    RepairRamReleaseResult { reply: crate::Value },
-    RepairRamStageResult { reply: crate::Value },
+    RepairInstallResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+    RepairRamPinResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+    RepairRamReadResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+    RepairRamReleaseResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+    RepairRamStageResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
 }
 impl RepairInput {
-    pub fn validate(&self) -> Result<()> {
+    pub fn decode(&self) -> Result<DecodedRepairInput> {
         match self {
-            Self::RepairInstallResult { reply } => {
-                if reply.cid < 1 || !is_run(&reply.run) || reply.seq < 0 {
-                    return Err(Error::new(
-                        Code::RpcIllegal,
-                        "repair install completion is illegal",
-                    ));
-                }
+            Self::RepairInstallResult { frame } => Ok(DecodedRepairInput::RepairInstallResult {
+                reply: decode_repair_install_frame(frame)?,
+            }),
+            Self::RepairRamPinResult { frame } => Ok(DecodedRepairInput::RepairRamPinResult {
+                reply: decode_repair_ram_frame(frame)?,
+            }),
+            Self::RepairRamReadResult { frame } => Ok(DecodedRepairInput::RepairRamReadResult {
+                reply: decode_repair_ram_frame(frame)?,
+            }),
+            Self::RepairRamReleaseResult { frame } => {
+                Ok(DecodedRepairInput::RepairRamReleaseResult {
+                    reply: decode_repair_ram_frame(frame)?,
+                })
             }
-            Self::RepairRamPinResult { reply }
-            | Self::RepairRamReadResult { reply }
-            | Self::RepairRamReleaseResult { reply }
-            | Self::RepairRamStageResult { reply } => {
-                let decoded: crate::local::LocalReply = crate::local::decode_value(reply.clone())?;
-                if decoded.cid() < 1 {
-                    return Err(Error::new(Code::RpcIllegal, "repair reply cid is illegal"));
-                }
-            }
+            Self::RepairRamStageResult { frame } => Ok(DecodedRepairInput::RepairRamStageResult {
+                reply: decode_repair_ram_frame(frame)?,
+            }),
         }
-        Ok(())
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.decode().map(|_| ())
     }
 }
 

@@ -123,10 +123,12 @@ fn proc_options() -> monsterxt::proc::Options {
     opts.protocol.election_timeout = 450;
     opts.protocol.append_timeout = 600;
     opts.protocol.keep = Some(Retention {
-        target: 2_000,
-        trigger: 2_500,
+        target: 1_000,
+        trigger: 1_250,
     });
-    opts.protocol.repair.pages = 16;
+    opts.protocol.rpc_max = 128;
+    opts.protocol.rpc_max_bytes = 32 * 1024;
+    opts.protocol.repair.pages = 8;
     opts.protocol.repair.timeout = 5_000;
     opts.local_timeout = Duration::from_millis(800);
     opts

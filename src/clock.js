@@ -21,6 +21,7 @@ const HARD_STEP_NS = 50_000_000n
 
 const illegal = (message) => new Err.ErrorWithCode(message, Err.ARGUMENT_ILLEGAL)
 const rpcIllegal = (message) => new Err.ErrorWithCode(message, Err.RPC_ILLEGAL)
+const monsterIllegal = (message) => new Err.ErrorWithCode(message, Err.MONSTER_ILLEGAL)
 const clamp = (value, min, max) => (value < min ? min : value > max ? max : value)
 
 function normalizeClockOptions(opts = {}) {
@@ -73,6 +74,7 @@ class RunClock {
     this.leader = null
     this._runOrigin = null
     this._lastNow = 0n
+    this._lastMono = null
     this._synced = false
     this._baseMono = 0n
     this._baseRun = 0n
@@ -106,6 +108,7 @@ class RunClock {
     this.leader = null
     this._runOrigin = null
     this._lastNow = 0n
+    this._lastMono = null
     this._synced = false
     this._baseMono = 0n
     this._baseRun = 0n
@@ -139,8 +142,10 @@ class RunClock {
       this.role = LEADER
       this.run = status.run
       this.leader = this.id
-      this._runOrigin = this._mono() - carry
+      const mono = this._mono()
+      this._runOrigin = mono - carry
       this._lastNow = carry
+      this._lastMono = mono
       return { readyRun: wasReady ? null : status.run, shouldProbe: false }
     }
     if (status.state === FOLLOWER && status.leader !== null) {
@@ -155,9 +160,11 @@ class RunClock {
         }
         this.role = FOLLOWER
         this.leader = status.leader
-        this._baseMono = this._mono()
+        const mono = this._mono()
+        this._baseMono = mono
         this._baseRun = carry
         this._lastNow = carry
+        this._lastMono = mono
         this._ratePpb = this._skewPpb
         this._synced = true
         this._window = []
@@ -185,9 +192,11 @@ class RunClock {
       }
       this.role = FOLLOWER
       this.leader = null
-      this._baseMono = this._mono()
+      const mono = this._mono()
+      this._baseMono = mono
       this._baseRun = carry
       this._lastNow = carry
+      this._lastMono = mono
       this._ratePpb = this._skewPpb
       this._synced = true
       this._window = []
@@ -210,20 +219,47 @@ class RunClock {
     return value < 0n ? 0n : value
   }
 
+  _evalChecked(mono) {
+    if (this._lastMono === null) {
+      throw monsterIllegal('RunClock monotonic anchor is missing')
+    }
+    if (mono < this._lastMono) {
+      throw monsterIllegal('RunClock monotonic clock regressed')
+    }
+    const dt = mono - this._lastMono
+    if (this.role === LEADER) {
+      if (this._runOrigin === null) {
+        throw monsterIllegal('RunClock origin is missing')
+      }
+      const computed = mono - this._runOrigin
+      if (computed < 0n || computed < this._lastNow || computed - this._lastNow !== dt) {
+        throw monsterIllegal('RunClock monotonic state corrupted')
+      }
+      return computed
+    }
+    if (this.role === FOLLOWER && this._synced) {
+      if (mono < this._baseMono || this._ratePpb < -MAX_SLEW_PPB || this._ratePpb > MAX_SLEW_PPB) {
+        throw monsterIllegal('RunClock follower servo state corrupted')
+      }
+      const computed = this._evalFollower(mono)
+      const maxAdvance = (dt * (SCALE + MAX_SLEW_PPB)) / SCALE + 1n
+      if (computed < this._lastNow || computed - this._lastNow > maxAdvance) {
+        throw monsterIllegal('RunClock monotonic state corrupted')
+      }
+      return computed
+    }
+    throw monsterIllegal('RunClock is not synchronized')
+  }
+
   now(isOpen = true) {
     this._requireEnabled()
     if (!isOpen || this.run === null) { return null }
-    if (this.role === LEADER) {
-      const elapsed = this._mono() - this._runOrigin
-      const value = elapsed > this._lastNow ? elapsed : this._lastNow
+    if (this.role === LEADER || (this.role === FOLLOWER && this._synced)) {
+      const mono = this._mono()
+      const value = this._evalChecked(mono)
       this._lastNow = value
+      this._lastMono = mono
       return value
-    }
-    if (this.role === FOLLOWER && this._synced) {
-      const value = this._evalFollower(this._mono())
-      const clamped = value > this._lastNow ? value : this._lastNow
-      this._lastNow = clamped
-      return clamped
     }
     return null
   }
@@ -313,14 +349,15 @@ class RunClock {
       this._baseMono = t4
       this._baseRun = target
       this._lastNow = target
+      this._lastMono = t4
       this._ratePpb = this._skewPpb
       this._synced = true
       return this.run
     }
 
-    const current = this._evalFollower(t4)
-    const anchorRun = current > this._lastNow ? current : this._lastNow
+    const anchorRun = this._evalChecked(t4)
     this._baseMono = t4
+    this._lastMono = t4
     const phaseErr = target - anchorRun
 
     if (phaseErr > HARD_STEP_NS) {

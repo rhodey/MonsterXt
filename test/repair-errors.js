@@ -159,3 +159,40 @@ test('repair hardening: applyControl guards, pumpLeader guards, and RepairTarget
   } finally { f.close() }
   t.end()
 })
+
+test('RepairTarget.onInstalled rejects mismatched moduleHash or checkpointDigest', t => {
+  const f = engines()
+  try {
+    f.input('a', engine => engine.voteSelf())
+    f.flush()
+    f.submit('a', [1])
+    f.until(() => [...f.nodes.values()].every(node => node.engine.appliedSeq === 2n))
+    const targetNode = f.restart('c')
+    const run = f.nodes.get('a').engine.run
+    const target = targetNode.engine.repairTarget
+    target.start('a', { run })
+    target.active.phase = 'install'
+    target.active.cid = 42n
+    target.active.seq = 3n
+    target.active.checkpointDigest = Buffer.alloc(16, 1)
+    t.throws(
+      () => target.onInstalled({
+        cid: 42n, run, seq: 3n,
+        moduleHash: Buffer.alloc(16, 9),
+        ramHash: Buffer.alloc(16, 2),
+      }),
+      err => err.code === Err.MONSTER_ILLEGAL,
+      'rejects mismatched moduleHash',
+    )
+    t.throws(
+      () => target.onInstalled({
+        cid: 42n, run, seq: 3n,
+        moduleHash: targetNode.engine.wasmId.moduleHash,
+        ramHash: Buffer.alloc(16, 2),
+      }),
+      err => err.code === Err.MONSTER_ILLEGAL,
+      'rejects mismatched checkpointDigest',
+    )
+  } finally { f.close() }
+  t.end()
+})
