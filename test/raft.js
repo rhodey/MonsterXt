@@ -368,3 +368,23 @@ test('voteRequest sentinel pairing, voteReply deadline, append term guard, and n
   } finally { f.close() }
   t.end()
 })
+
+test('cross-run voteRequest does not bump active leader term', t => {
+  const f = engines()
+  try {
+    f.input('a', engine => engine.voteSelf())
+    f.flush()
+    const leader = f.leader()
+    const termBefore = leader.engine.term
+    f.queue.length = 0
+    f.input(leader.proc.id, engine => engine.receive('c', {
+      from: 'c', type: 'vote_request', cid: 99n, run: null, term: termBefore + 50n, termP: -1n, seqP: -1n,
+    }))
+    t.equal(leader.engine.state, 'leader', 'active leader does not step down on unattached vote_request')
+    t.equal(leader.engine.term, termBefore, 'active leader term is unchanged')
+    const reply = f.queue.find(item => item.from === leader.proc.id && item.message.type === 'vote')
+    t.equal(reply?.message.voteGranted, false)
+    t.equal(reply?.message.term, termBefore)
+  } finally { f.close() }
+  t.end()
+})

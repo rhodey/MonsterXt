@@ -56,7 +56,7 @@ for (const type of ['repair_ram_pin', 'repair_ram_read', 'repair_ram_release', '
 }
 
 function normalizeRepairOptions(opts = {}) {
-  const { repairPages = 128, repairTimeout = 10_000 } = opts
+  const { repairPages = 256, repairTimeout = 10_000 } = opts
   if (
     !Number.isSafeInteger(repairPages) ||
     repairPages < 1 ||

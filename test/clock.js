@@ -498,3 +498,34 @@ test('RunClock enforces maxSampleBytes alongside maxSamples', t => {
   t.deepEqual(drained.map(([, , data]) => data.length), [4, 5], 'only samples fitting within maxSampleBytes remain')
   t.end()
 })
+
+test('RunClock fails stop with MONSTER_ILLEGAL on upper-bit SEU in leader or follower state', t => {
+  const h = makeClockHarness()
+  h.adopt('a', { state: 'leader', leader: 'a', run: RUN1, term: 1n, seq: 0n, commitSeq: 0n, followers: [] })
+  h.advance(5_000_000n)
+  t.equal(h.clocks.a.now(true), 5_000_000n)
+
+  // Upper-bit SEU in leader _lastNow fails stop instead of latching.
+  h.clocks.a._lastNow |= 1n << 40n
+  h.advance(1_000_000n)
+  t.throws(() => h.clocks.a.now(true), err => err.code === Err.MONSTER_ILLEGAL, 'leader lastNow SEU fails stop')
+
+  // Upper-bit SEU in leader _runOrigin fails stop.
+  h.clocks.a._lastNow = 5_000_000n
+  h.clocks.a._runOrigin -= 1n << 40n
+  t.throws(() => h.clocks.a.now(true), err => err.code === Err.MONSTER_ILLEGAL, 'leader runOrigin SEU fails stop')
+
+  // Sync follower cleanly, then inject upper-bit SEU in follower _lastNow and _baseRun.
+  h.clocks.a.reset()
+  h.adopt('a', { state: 'leader', leader: 'a', run: RUN1, term: 1n, seq: 0n, commitSeq: 0n, followers: [] })
+  h.adopt('b', { state: 'follower', leader: 'a', run: RUN1, term: 1n, seq: 0n, commitSeq: 0n, followers: [] })
+  h.deliverOne(50_000n, 50_000n)
+  const savedLast = h.clocks.b._lastNow
+  h.clocks.b._lastNow |= 1n << 40n
+  h.advance(1_000_000n)
+  t.throws(() => h.clocks.b.now(true), err => err.code === Err.MONSTER_ILLEGAL, 'follower lastNow SEU fails stop')
+  h.clocks.b._lastNow = savedLast
+  h.clocks.b._baseRun += 1n << 40n
+  t.throws(() => h.clocks.b.now(true), err => err.code === Err.MONSTER_ILLEGAL, 'follower baseRun SEU fails stop')
+  t.end()
+})

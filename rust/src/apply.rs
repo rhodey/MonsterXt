@@ -36,6 +36,10 @@ pub trait Guest {
     fn memory_hash(&self) -> Result<Hash> {
         Ok(wire::hash(&self.snapshot()?))
     }
+    /// Direct slice of guest linear memory for cooperative chunked hashing during repair.
+    fn memory_bytes(&self) -> Option<&[u8]> {
+        None
+    }
     fn swap(&mut self, image: &[u8]) -> Result<()>;
 }
 
@@ -77,6 +81,9 @@ impl Guest for WasmGuest {
     }
     fn memory_hash(&self) -> Result<Hash> {
         Ok(self.reactor()?.memory_hash())
+    }
+    fn memory_bytes(&self) -> Option<&[u8]> {
+        self.reactor.as_ref().map(Reactor::memory_bytes)
     }
     fn swap(&mut self, image: &[u8]) -> Result<()> {
         self.reactor
@@ -315,9 +322,38 @@ impl<G: Guest> Apply<G> {
             }
             outcomes.push(Outcome::Fulfilled(value));
         }
-        let ram_hash = guest
-            .memory_hash()
-            .map_err(|error| error.with_code(Code::ApplyError).context("(apply) "))?;
+        const HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+        let ram_hash = if self.snapshot.borrow().is_some() {
+            tokio::task::yield_now().await;
+            if self.stop.is_stopped() {
+                return Err(Error::new(Code::NodeNotOpen, "Apply is stopped"));
+            }
+            let guest = self
+                .guest
+                .as_ref()
+                .ok_or_else(|| illegal("Apply is closed"))?;
+            if let Some(mem) = guest.memory_bytes() {
+                let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+                for (i, chunk) in mem.chunks(HASH_CHUNK_BYTES).enumerate() {
+                    if i > 0 {
+                        tokio::task::yield_now().await;
+                        if self.stop.is_stopped() {
+                            return Err(Error::new(Code::NodeNotOpen, "Apply is stopped"));
+                        }
+                    }
+                    hasher.update(chunk);
+                }
+                hasher.digest128().to_be_bytes()
+            } else {
+                guest
+                    .memory_hash()
+                    .map_err(|error| error.with_code(Code::ApplyError).context("(apply) "))?
+            }
+        } else {
+            guest
+                .memory_hash()
+                .map_err(|error| error.with_code(Code::ApplyError).context("(apply) "))?
+        };
         let receipt = Receipt {
             seq: request.seq,
             entry_hash: request.entry_hash,
@@ -632,7 +668,7 @@ impl<G: Guest> Apply<G> {
                         tokio::pin!(execution);
                         loop {
                             tokio::select! {
-                                result=&mut execution=>break result,
+                                biased;
                                 incoming=received.recv(),if !channel_closed=>{
                                     let Some(incoming)=incoming else {channel_closed=true;stop.stop();continue;};
                                     if incoming.from!="gate" {
@@ -662,6 +698,7 @@ impl<G: Guest> Apply<G> {
                                     };
                                     if let Err(error)=result {control_fatal(&stop,&diagnostics,&mut control_failure,error);}
                                 },
+                                result=&mut execution=>break result,
                             }
                         }
                     };
@@ -954,6 +991,10 @@ impl Reactor {
     /// Hash the entire current linear memory directly, without copying it.
     pub fn memory_hash(&self) -> [u8; 16] {
         xxh3_128(self.memory.data(&self.store)).to_be_bytes()
+    }
+
+    pub fn memory_bytes(&self) -> &[u8] {
+        self.memory.data(&self.store)
     }
 
     pub fn memory_size(&self) -> usize {

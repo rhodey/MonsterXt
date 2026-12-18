@@ -132,7 +132,12 @@ class Gate extends EventEmitter {
 
   _emitClock(run) {
     if (!this.isOpen || run === null || this.run !== run || this.leader === null) { return }
-    if (this._clock.now(true) === null) { return }
+    try {
+      if (this._clock.now(true) === null) { return }
+    } catch (err) {
+      if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err); return }
+      throw err
+    }
     this._emitSafe('clock', run)
   }
 
@@ -271,11 +276,21 @@ class Gate extends EventEmitter {
   }
 
   now() {
-    return this._clock.now(this.isOpen)
+    try {
+      return this._clock.now(this.isOpen)
+    } catch (err) {
+      if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err) }
+      throw err
+    }
   }
 
   sample(data) {
-    return this._clock.sample(data, this.isOpen)
+    try {
+      return this._clock.sample(data, this.isOpen)
+    } catch (err) {
+      if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err) }
+      throw err
+    }
   }
 
   samples() {
@@ -600,7 +615,13 @@ class Gate extends EventEmitter {
       return
     }
     if (wirePeer.isGatePeer(payload)) {
-      const readyRun = this._clock.onReceive(payload)
+      let readyRun
+      try {
+        readyRun = this._clock.onReceive(payload)
+      } catch (err) {
+        if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err); return }
+        throw err
+      }
       if (readyRun !== null) { this._emitClock(readyRun) }
       return
     }

@@ -291,11 +291,27 @@ impl Gate {
         self.view.borrow().status.run.clone()
     }
     pub fn now(&self) -> Result<Option<u64>> {
-        self.clock.borrow_mut().now(self.is_open())
+        match self.clock.borrow_mut().now(self.is_open()) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if error.code == Some(Code::MonsterIllegal) {
+                    let _ = self.commands.try_send(Command::Fatal(error.clone()));
+                }
+                Err(error)
+            }
+        }
     }
     pub fn sample(&self, data: Bytes) -> Result<Option<u64>> {
         let (timestamp, outbound, warning) =
-            self.clock.borrow_mut().sample(data, self.is_open())?;
+            match self.clock.borrow_mut().sample(data, self.is_open()) {
+                Ok(result) => result,
+                Err(error) => {
+                    if error.code == Some(Code::MonsterIllegal) {
+                        let _ = self.commands.try_send(Command::Fatal(error.clone()));
+                    }
+                    return Err(error);
+                }
+            };
         if let Some(warning) = warning {
             let _ = self.commands.try_send(Command::Warn(warning));
         }
@@ -435,7 +451,16 @@ impl Gate {
             return false;
         }
         drop(view);
-        matches!(self.clock.borrow_mut().now(true), Ok(Some(_)))
+        match self.clock.borrow_mut().now(true) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                if error.code == Some(Code::MonsterIllegal) {
+                    let _ = self.commands.try_send(Command::Fatal(error));
+                }
+                false
+            }
+        }
     }
     pub fn await_event(
         &self,
@@ -880,7 +905,7 @@ impl GateRunner {
                             .map(|()| GateEvent::Close),
                     );
                 } else if kind == EventKind::Clock
-                    && let Some(run) = self.ready_clock_run()
+                    && let Some(run) = self.ready_clock_run()?
                 {
                     if let Some(wait) = self.resolve_waiter(wait, &GateEvent::Clock(run)) {
                         self.waiters.borrow_mut().push(wait);
@@ -1270,7 +1295,7 @@ impl GateRunner {
             Err(error) => return self.warning(error.context("cluster frame: ")),
         };
         if crate::peer::is_gate_peer(payload) {
-            let action = self.clock.borrow_mut().on_receive(payload);
+            let action = self.clock.borrow_mut().on_receive(payload)?;
             if let Some(error) = action.warning {
                 self.warning(error)?;
             }
@@ -1790,23 +1815,29 @@ impl GateRunner {
             Ok(false) => Some(wait),
         }
     }
-    fn ready_clock_run(&self) -> Option<String> {
+    fn ready_clock_run(&self) -> Result<Option<String>> {
         if self.stopped() || !self.view.borrow().open {
-            return None;
+            return Ok(None);
         }
         let run = {
             let view = self.view.borrow();
-            view.status.leader.as_ref()?;
-            view.status.run.clone()?
+            let Some(_) = view.status.leader.as_ref() else {
+                return Ok(None);
+            };
+            let Some(run) = view.status.run.clone() else {
+                return Ok(None);
+            };
+            run
         };
-        if matches!(self.clock.borrow_mut().now(true), Ok(Some(_))) {
-            Some(run)
-        } else {
-            None
+        match self.clock.borrow_mut().now(true) {
+            Ok(Some(_)) => Ok(Some(run)),
+            Ok(None) => Ok(None),
+            Err(error) if error.code == Some(Code::MonsterIllegal) => Err(error),
+            Err(_) => Ok(None),
         }
     }
     fn emit_clock(&mut self, run: String) -> Result<()> {
-        if self.ready_clock_run().as_deref() != Some(run.as_str()) {
+        if self.ready_clock_run()?.as_deref() != Some(run.as_str()) {
             return Ok(());
         }
         self.emit(GateEvent::Clock(run))

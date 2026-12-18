@@ -21,7 +21,7 @@ pub struct RepairOptions {
 impl Default for RepairOptions {
     fn default() -> Self {
         Self {
-            pages: 128,
+            pages: 256,
             timeout: 10_000,
         }
     }
@@ -149,6 +149,12 @@ impl RepairApplyRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairIdentity {
     #[serde(
+        rename = "moduleHash",
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub module_hash: Hash,
+    #[serde(
         rename = "ramHash",
         serialize_with = "serde_bytes::serialize",
         deserialize_with = "crate::binary::hash"
@@ -186,10 +192,11 @@ fn decode_repair_install_frame(frame: &[u8]) -> Result<RepairIdentity> {
             cid,
             run: Some(run),
             seq: Some(seq),
-            module_hash: Some(_),
+            module_hash: Some(module_hash),
             ram_hash: Some(ram_hash),
             ..
         } if cid >= 1 && is_run(&run) && seq >= 0 => Ok(RepairIdentity {
+            module_hash,
             ram_hash,
             cid,
             run,

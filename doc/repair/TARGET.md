@@ -70,7 +70,7 @@ no findings
 
 ## `onInstalled`
 
-Confirms installation with the donor before resuming ordinary processing.
+Verifies the installed `moduleHash` and checkpoint digest, then confirms installation with the donor before resuming ordinary processing.
 
 ### findings
 

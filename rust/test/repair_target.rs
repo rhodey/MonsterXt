@@ -204,3 +204,32 @@ fn duplicate_repair_instruction_after_confirmation_only_repeats_confirmation() {
     ));
     assert!(named(&repeated, "repair_request").is_none());
 }
+
+#[test]
+fn on_installed_rejects_mismatched_module_or_checkpoint_digest() {
+    for (bad_module, bad_ram) in [([99u8; 16], RAM), (MODULE, [99u8; 16])] {
+        let (mut p, req) = target();
+        let first = inventory(&mut p, &req, 0);
+        let stage = pages(&mut p, &first);
+        let install = staged(&mut p, &stage);
+        let msg = named(&install, "repair_install").unwrap();
+        let frame = monsterxt::wire::encode_frame(&Value::Map(vec![
+            ("type".into(), "ack".into()),
+            (
+                "cid".into(),
+                field(&msg, "cid").unwrap().as_u64().unwrap().into(),
+            ),
+            ("run".into(), run_id("a").into()),
+            ("seq".into(), 3.into()),
+            ("moduleHash".into(), Value::Binary(bad_module.to_vec())),
+            ("ramHash".into(), Value::Binary(bad_ram.to_vec())),
+        ]))
+        .unwrap();
+        let out = p.input(Input::Repair(RepairInput::RepairInstallResult { frame }));
+        assert!(out.is_empty());
+        assert!(p.procs.iter().all(|proc| {
+            proc.is_stopped()
+                && proc.fatal_error().and_then(|e| e.code) == Some(Code::MonsterIllegal)
+        }));
+    }
+}

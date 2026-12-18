@@ -36,8 +36,8 @@ pub struct Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            target: 500,
-            trigger: 1_000,
+            target: 1_000,
+            trigger: 1_500,
         }
     }
 }

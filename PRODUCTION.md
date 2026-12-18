@@ -4,21 +4,21 @@
 
 ### How to Optimize: 64 MiB WASM RAM
 
-Each node stores two in-memory state types: **DB1** (two in-memory SQLite copies, one per `Proc`, holding Raft logs and protocol metadata) and **WASM RAM** (one copy in `Apply`, holding deterministic guest linear memory). The library defaults are already tuned for a **3-node cluster** running 64 MiB WASM RAM (`16,384` 4 KiB pages) over private LAN networking (1 Gbps, < 1 ms RTT) at **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s). See [MODEL.md](MODEL.md) for 3-node and 5-node reliability numbers plus tuned 4 MiB and 256 MiB tiers:
+Each node stores two in-memory state types: **DB1** (two in-memory SQLite copies, one per `Proc`, holding Raft logs and protocol metadata) and **WASM RAM** (one copy in `Apply`, holding deterministic guest linear memory). The library defaults are tuned for a **5-node or 3-node cluster** running 64 MiB WASM RAM (`16,384` 4 KiB pages) over private LAN networking (1–10 Gbps, < 1 ms RTT) at **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s). See [MODEL.md](MODEL.md) for 5-node and 3-node reliability numbers plus tuned 256 MiB server and 4 MiB wired-Ethernet Pi tiers:
 
 ```rust
 // Rust configuration (monsterxt::{proc, engine, gate, repair, supervisor})
-// All values below match the library defaults for a 3-node 64 MiB WASM RAM baseline.
+// All values below match the library defaults for a 64 MiB WASM RAM baseline.
 let mut proc_opts = monsterxt::proc::Options::default();
-proc_opts.protocol.election_timeout = 200; // 500 for higher-RTT links; rpc_timeout = 0.3x (60 ms), retryms = 0.1x (20 ms)
+proc_opts.protocol.election_timeout = 200; // 250-500 for larger images / higher-RTT links; rpc_timeout = 0.3x (60 ms), retryms = 0.1x (20 ms)
 proc_opts.protocol.append_timeout = 500;   // tolerate brief stalls/failovers without spurious client timeouts
 proc_opts.protocol.keep = Some(monsterxt::engine::Retention {
-    target: 500,                           // 2.5 s catch-up at 200 entries/s (25 s at 10 Hz); ~9.2 MiB avg (~12.2 MiB max)/DB1 (~49 MiB donor 4x peak)
-    trigger: 1_000,                        // prune 500 entries every ~2.5 s at peak rate (0.40% of batches — outside p99)
+    target: 1_000,                         // 5.0 s catch-up at 200 entries/s (50 s at 10 Hz); ~15.3 MiB avg (~18.3 MiB max)/DB1 (~73 MiB donor 4x peak)
+    trigger: 1_500,                        // prune 500 entries every ~2.5 s at peak rate (0.40% of batches — outside p99)
 });
 proc_opts.protocol.repair = monsterxt::repair::types::RepairOptions {
-    pages: 128,                            // 512 KiB/chunk -> 128 RAM chunks; ~6.8 ms per RPC on 1 Gbps LAN
-    timeout: 10_000,                       // 10 s: full DB1 + 64 MiB RAM rebuild (~1.3 s typical on 1 Gbps LAN)
+    pages: 256,                            // 1 MiB/chunk -> 64 RAM chunks; ~13 ms per RPC on 1 Gbps LAN (~5 ms on 10 Gbps)
+    timeout: 10_000,                       // 10 s: full DB1 + 64 MiB RAM rebuild (~1.45-1.75 s on 1 Gbps LAN, ~0.9 s on 10 Gbps)
 };
 
 let gate_opts = monsterxt::gate::GateOptions {
@@ -34,11 +34,11 @@ let supervisor_opts = monsterxt::supervisor::SupervisorOptions {
 };
 ```
 
-Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
-- **Repair chunk & RPC budget:** `repair.pages = 128` transfers `512 KiB` per DB1 batch and WASM RAM chunk (`128` RAM chunks, `~13` DB1 chunks), well below the `64 MiB` `XT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single chunk transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `60 ms`), or repair RPCs will time out and retry whole chunks. On slower 100 Mbps / WiFi links (e.g., Raspberry Pi Zero 2 W), lower `repair.pages` to `64` (`256 KiB`, `~28 ms`/chunk).
+Sizing notes for a 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
+- **Repair chunk & RPC budget:** `repair.pages = 256` transfers `1 MiB` per DB1 batch and WASM RAM chunk (`64` RAM chunks, `~16` DB1 chunks avg / `19` max at trigger), well below the `64 MiB` `XT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single chunk transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `60 ms`), or repair RPCs will time out and retry whole chunks. On wired 100 Mbps Ethernet edge links (e.g., Raspberry Pi Zero 2 W), lower `repair.pages` to `64` (`256 KiB`, `~28 ms`/chunk).
 - **RAM growth during repair:** Donors pin a frozen copy of WASM linear memory in `Apply` (`2×` WASM RAM = `128 MiB`) and synchronously serialize an immutable DB1 snapshot in each `Proc` (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`) until repair finishes or `repair.timeout` expires. Targets stage the incoming WASM image (`2×` WASM RAM) before swapping it in.
-- **Why `keep.target = 500, keep.trigger = 1,000` stays compact and fast:** Because MonsterXt is RAM-only, any restarted node starts with an empty `:memory:` DB1 and always recovers via online repair — never via Raft log catch-up. `keep.target` only needs to cover brief network/TCP blips on already-running followers. Keeping `keep.target = 500` absorbs standard LAN TCP reconnects and 3-step RTO backoff (`2.5 s` at `200` entries/s; `25 s` at `10 Hz`), keeps synchronous `DB1::pin()` pauses fast and well under `rpc_timeout` (no intermediate backup handle), and keeps full repair down to `~1.31 s` if a longer partition ever triggers `Code::RepairNoRepl`.
-- **Total memory budget:** Each node holds `2×` DB1 (`procA`, `procB`) + `1×` live WASM RAM (`apply`) + `Gate`'s sample buffer (`16 MiB` default). At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs + ~25% SQLite overhead), `keep = 500 / 1,000` (avg `750` entries, max `1,000`) is ≈ `9.2 MiB` avg (`≈ 12.2 MiB` max) per DB1 (`≈ 18.3 MiB` avg / `≈ 24.4 MiB` max across both Procs; `≈ 49 MiB` donor `4×` repair peak), putting steady-state memory at `≈ 98 MiB` and **donor repair peak at ≈ 193 MiB** (`128 MiB` peak WASM RAM + `≈ 49 MiB` donor `4×` DB1 + `16 MiB` sample buffer) — comfortably inside a **256–512 MiB** per-node RAM budget.
+- **Sizing `keep.target` / `keep.trigger` for online repair catch-up:** Because `prune()` continues running while a donor copies WASM RAM (`DonorPhase::Copy`), choose `keep.target >= entry_rate × T_repair` with headroom so the newly repaired target can catch up from `repair_begin` without hitting `Code::ReplForgot` → `REPAIR_NO_REPL`. At `200` entries/s (`100` batches/s), `keep = 1_000 / 1_500` gives a **`5.0 s`** catch-up window (`~3.5×` typical repair time on 1 Gbps LAN; `50 s` at `10 Hz`) while pruning `500` entries every `~2.5 s` (`0.40%` of batches — outside `p99`). For higher batch rates or longer repair budgets, scale `keep.target` proportionally (e.g., `2_000 / 2_500` covers the full `10 s` `repair.timeout` at `200` entries/s).
+- **Total memory budget:** Each node holds `2×` DB1 (`procA`, `procB`) + `1×` live WASM RAM (`apply`) + `Gate`'s sample buffer (`16 MiB` default). At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs + ~25% SQLite overhead), `keep = 1_000 / 1_500` (avg `1,250` entries, max `1,500`) is ≈ `15.3 MiB` avg (`≈ 18.3 MiB` max) per DB1 (`≈ 30.5 MiB` avg / `≈ 36.6 MiB` max across both Procs; `≈ 73 MiB` donor `4×` repair peak), putting steady-state memory at `≈ 111 MiB` and **donor repair peak at ≈ 217 MiB** (`128 MiB` peak WASM RAM + `≈ 73 MiB` donor `4×` DB1 + `16 MiB` sample buffer) — comfortably inside a **256–512 MiB** per-node RAM budget.
 
 ---
 
@@ -50,9 +50,9 @@ Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches
 | --- | --- | --- |
 | `election_timeout` | `200` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` and `retryms = max(2, 0.1 × election_timeout)`. |
 | `append_timeout` | `500` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
-| `keep.target` | `500` | Entries kept after pruning. `None` to disable retention. |
-| `keep.trigger` | `1,000` | Prune threshold; must be strictly greater than `target` when enabled. |
-| `repair.pages` | `128` | Pages per DB1 donation batch and WASM RAM transfer chunk. |
+| `keep.target` | `1,000` | Entries kept after pruning. `None` to disable retention. Size `>= entry_rate × T_repair`. |
+| `keep.trigger` | `1,500` | Prune threshold; must be strictly greater than `target` when enabled. |
+| `repair.pages` | `256` | Pages per DB1 donation batch and WASM RAM transfer chunk (`1 MiB` default). |
 | `repair.timeout` | `10,000` ms | Total wall-clock budget per repair attempt. |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
 | `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |

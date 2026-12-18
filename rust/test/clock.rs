@@ -97,9 +97,9 @@ impl ClockHarness {
         self.advance(outbound_delay_ns);
         let payload = wire::verify_frame(&req.frame).unwrap();
         let req_action = if req.to == "a" {
-            self.leader.on_receive(payload)
+            self.leader.on_receive(payload).unwrap()
         } else {
-            self.follower.on_receive(payload)
+            self.follower.on_receive(payload).unwrap()
         };
         if let Some(err) = req_action.warning {
             if req.to == "a" {
@@ -112,9 +112,9 @@ impl ClockHarness {
             self.advance(return_delay_ns);
             let res_payload = wire::verify_frame(&res.frame).unwrap();
             let res_action = if res.to == "a" {
-                self.leader.on_receive(res_payload)
+                self.leader.on_receive(res_payload).unwrap()
             } else {
-                self.follower.on_receive(res_payload)
+                self.follower.on_receive(res_payload).unwrap()
             };
             if let Some(err) = res_action.warning {
                 if res.to == "a" {
@@ -374,13 +374,14 @@ fn run_clock_min_rtt_filter_and_strict_monotonic_slew() {
         .unwrap()
     {
         let req_payload = wire::verify_frame(&outbound.frame).unwrap();
-        let res = h.leader.on_receive(req_payload).outbound.unwrap();
+        let res = h.leader.on_receive(req_payload).unwrap().outbound.unwrap();
         h.follower
             .on_status(&status(State::Follower, None, None))
             .unwrap();
         let late = h
             .follower
-            .on_receive(wire::verify_frame(&res.frame).unwrap());
+            .on_receive(wire::verify_frame(&res.frame).unwrap())
+            .unwrap();
         assert_eq!(late.ready_run, None);
         assert_eq!(h.follower.now(true).unwrap(), None);
     }
@@ -448,7 +449,10 @@ fn run_clock_sample_queue_drops_oldest_warns_and_sorts() {
 
     // Deliver follower's earlier-stamped sample after leader's two samples.
     let f1_frame = outbound_f1.unwrap().frame;
-    let action = h.leader.on_receive(wire::verify_frame(&f1_frame).unwrap());
+    let action = h
+        .leader
+        .on_receive(wire::verify_frame(&f1_frame).unwrap())
+        .unwrap();
     assert!(action.warning.is_none());
 
     // 4th sample drops oldest arrival ('l1') and warns.

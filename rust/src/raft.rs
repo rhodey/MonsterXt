@@ -140,20 +140,19 @@ impl Engine {
         seq_p: i64,
     ) -> Result<()> {
         let mut granted = false;
-        if term >= self.term {
+        let run_ok = if self.repair_needed {
+            run.is_none()
+        } else {
+            run == self.run
+        };
+        if term >= self.term && run_ok {
             self.advance_term(ctx, term, None, self.state == State::Leader)?;
-            let run_ok = if self.repair_needed {
-                run.is_none()
-            } else {
-                run == self.run
-            };
             let log_ok = self.repair_needed
                 || (term >= term_p
                     && (term_p > ctx.store.log.term
                         || (term_p == ctx.store.log.term && seq_p >= ctx.store.log.seq)));
             granted = self.fatal_error.is_none()
                 && self.voted_for.as_ref().is_none_or(|v| v == &from)
-                && run_ok
                 && log_ok;
             if granted {
                 if self.state != State::Follower {

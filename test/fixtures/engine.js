@@ -126,7 +126,11 @@ function engines(options = {}, ids = ['a', 'b', 'c']) {
           node.staged = null
           node.engine.reloadInstalled(msg.run, msg.seq)
           input(node, () =>
-            node.engine.repairTarget.onInstalled({ cid: msg.cid, run: msg.run, seq: msg.seq, ramHash: util.hash(node.memory) })
+            node.engine.repairTarget.onInstalled({
+              cid: msg.cid, run: msg.run, seq: msg.seq,
+              moduleHash: node.engine.wasmId.moduleHash,
+              ramHash: util.hash(node.memory),
+            })
           )
         }
       } else if (item.to === 'apply') apply(node, item.message)

@@ -743,3 +743,124 @@ fn fresh_pin_stage_retry_digest_check_and_warn_panic_error_propagation() {
         ));
     });
 }
+
+#[test]
+fn chunked_memory_hash_during_active_repair_matches_direct_hash_and_serves_reads() {
+    struct BigGuest(Vec<u8>);
+    impl Guest for BigGuest {
+        fn init(&mut self) -> monsterxt::Result<()> {
+            Ok(())
+        }
+        async fn step(&mut self, input: &[u8], _seq: u64, _idx: u32) -> monsterxt::Result<Bytes> {
+            if let Some(first) = input.first() {
+                self.0[0] = self.0[0].wrapping_add(*first);
+            }
+            Ok(Bytes::copy_from_slice(&self.0[..4]))
+        }
+        fn snapshot(&self) -> monsterxt::Result<Bytes> {
+            Ok(Bytes::copy_from_slice(&self.0))
+        }
+        fn memory_size(&self) -> monsterxt::Result<usize> {
+            Ok(self.0.len())
+        }
+        fn memory_hash(&self) -> monsterxt::Result<[u8; 16]> {
+            Ok(monsterxt::wire::hash(&self.0))
+        }
+        fn memory_bytes(&self) -> Option<&[u8]> {
+            Some(&self.0)
+        }
+        fn swap(&mut self, image: &[u8]) -> monsterxt::Result<()> {
+            self.0.copy_from_slice(image);
+            Ok(())
+        }
+    }
+
+    run(async {
+        use monsterxt::{local::SendFrame, wire};
+        let mem = vec![0x5au8; 9 * 1024 * 1024]; // > 2 x 4 MiB chunks
+        let mut expected = mem.clone();
+        expected[0] = expected[0].wrapping_add(7);
+        let expected_hash = wire::hash(&expected);
+
+        let mut apply = Apply::new("A", [7; 16], BigGuest(mem)).unwrap();
+        apply.hello([1; 16]).unwrap();
+        apply.open().unwrap();
+        apply
+            .repair(Repair::RepairRamPin {
+                cid: 10,
+                run: RUN.into(),
+                seq: 0,
+            })
+            .unwrap();
+
+        let (reply_tx, mut reply_rx) = mpsc::channel(4);
+        let send: SendFrame = Box::new(move |_, frame| {
+            reply_tx.try_send(frame).unwrap();
+            Ok(())
+        });
+        let (tx, rx) = mpsc::channel(4);
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let task = tokio::task::spawn_local(apply.run(rx, send));
+                tx.send(Received {
+                    from: "gate".into(),
+                    frame: wire::encode_frame(&monsterxt::Value::Map(vec![
+                        ("to".into(), "apply".into()),
+                        (
+                            "message".into(),
+                            wire::decode_payload::<monsterxt::Value>(
+                                &wire::encode_payload(&monsterxt::rpc::ApplyRequest::Execute {
+                                    execute: execute(1, 1, vec![Bytes::from_static(&[7])]),
+                                })
+                                .unwrap(),
+                            )
+                            .unwrap(),
+                        ),
+                    ]))
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+                tx.send(Received {
+                    from: "gate".into(),
+                    frame: wire::encode_frame(&Repair::RepairRamRead {
+                        cid: 11,
+                        run: RUN.into(),
+                        seq: 0,
+                        offset: 0,
+                        length: 16,
+                    })
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+
+                let first: LocalReply =
+                    wire::decode_frame(&reply_rx.recv().await.unwrap()).unwrap();
+                let second: LocalReply =
+                    wire::decode_frame(&reply_rx.recv().await.unwrap()).unwrap();
+                // Because Apply yields during chunked memory_hash with biased select!, RepairRamRead (cid 11) completes before Execute (cid 1)!
+                assert_eq!(first.cid(), 11);
+                assert_eq!(second.cid(), CID);
+                let LocalReply::Ack {
+                    ram_hash: Some(hash),
+                    ..
+                } = second
+                else {
+                    panic!("expected execute completion ack");
+                };
+                assert_eq!(hash, expected_hash);
+
+                tx.send(Received {
+                    from: "gate".into(),
+                    frame: wire::encode_frame(&StartupRequest::Close { cid: 12 }).unwrap(),
+                })
+                .await
+                .unwrap();
+                reply_rx.recv().await.unwrap();
+                task.await.unwrap().unwrap();
+            })
+            .await;
+    });
+}

@@ -118,7 +118,7 @@ no findings
 
 ## `voteRequest`
 
-Grants or rejects a candidate’s election request, enforcing same-run matching (`run === null` when `repairNeeded`) and Raft log freshness (`termP`, `seqP`).
+Grants or rejects a candidate’s election request, enforcing same-run matching (`run === null` when `repairNeeded`) before advancing terms, and Raft log freshness (`termP`, `seqP`).
 
 ### findings
 

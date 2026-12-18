@@ -54,6 +54,7 @@ no findings
 
 Returns strictly monotonic nanoseconds elapsed since the start of the active
 run, or `null` when closed, outside a run, or before follower initial sync.
+Rejects monotonic regressions and corrupted clock-anchor jumps (`MONSTER_ILLEGAL`).
 
 ### findings
 

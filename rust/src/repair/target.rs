@@ -449,6 +449,25 @@ impl Engine {
         ctx: &mut Context<'_>,
         reply: RepairIdentity,
     ) -> Result<()> {
+        let expected_digest = self
+            .installing(reply.cid, &reply.run, reply.seq, ctx.executor.timems())?
+            .inventory
+            .as_ref()
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "missing installation inventory"))?
+            .checkpoint_digest;
+        if reply.module_hash != self.module_hash
+            || crate::protocol::digest_checkpoint(
+                &reply.run,
+                reply.seq,
+                &reply.module_hash,
+                &reply.ram_hash,
+            )? != expected_digest
+        {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "installed RAM differs from repair checkpoint",
+            ));
+        }
         let target = self.installing(reply.cid, &reply.run, reply.seq, ctx.executor.timems())?;
         target.phase = TargetPhase::Confirm;
         let id = target.id;
