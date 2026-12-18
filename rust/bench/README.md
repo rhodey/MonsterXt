@@ -29,7 +29,7 @@ pass and automatically retries any trial that elects a different leader. See
 
 ## Results
 
-December 17, 2026. MonsterXt 0.9.1, Rust 1.94.0, Amazon Linux 2023. All three
+December 18, 2026. MonsterXt 0.9.1, Rust 1.94.0, Amazon Linux 2023. All three
 members ran on one AWS `c8g.4xlarge` (16 Graviton4 vCPUs, 32 GiB), using
 loopback TCP between members, shmem-ipc within each member, and `mimalloc` in
 the benchmark binaries. All trials submitted commands to pinned leader member `1`.
@@ -40,23 +40,21 @@ outside the timed interval.
 
 ### Batch Latency
 
-One outstanding batch for 30 seconds. Under the library retention defaults
-(`keep.target = 500`, `keep.trigger = 600`), SQLite prunes 100 log entries
-every 50 batches (2% of batches), which shows up directly in the `p99` column.
+One outstanding batch for 30 seconds.
 
 | Batch size | p50 (ms) | p95 (ms) | p99 (ms) |
 | ---: | ---: | ---: | ---: |
-| 1 | 0.286 | 0.298 | 0.331 |
-| 16 | 0.312 | 0.324 | 0.373 |
-| 32 | 0.336 | 0.348 | 0.422 |
-| 64 | 0.371 | 0.385 | 0.481 |
-| 128 | 0.453 | 0.468 | 0.658 |
-| 256 | 0.616 | 0.632 | 1.026 |
-| 512 | 0.930 | 0.949 | 1.447 |
-| 1024 | 1.583 | 1.614 | 2.764 |
-| 2048 | 2.888 | 2.945 | 4.814 |
-| 4096 | 5.519 | 5.631 | 9.311 |
-| 8192 | 10.999 | 11.311 | 19.323 |
+| 1 | 0.286 | 0.296 | 0.305 |
+| 16 | 0.312 | 0.322 | 0.328 |
+| 32 | 0.333 | 0.343 | 0.349 |
+| 64 | 0.370 | 0.381 | 0.388 |
+| 128 | 0.451 | 0.463 | 0.471 |
+| 256 | 0.622 | 0.636 | 0.659 |
+| 512 | 0.951 | 0.966 | 0.979 |
+| 1024 | 1.601 | 1.628 | 1.675 |
+| 2048 | 2.894 | 2.929 | 3.220 |
+| 4096 | 5.490 | 5.571 | 6.979 |
+| 8192 | 10.982 | 11.122 | 11.518 |
 
 ### Batch Throughput
 
@@ -64,14 +62,14 @@ every 50 batches (2% of batches), which shows up directly in the `p99` column.
 
 | Batch size | CMD/s |
 | ---: | ---: |
-| 1 | 4,461 |
-| 16 | 65,467 |
-| 32 | 120,903 |
-| 64 | 209,540 |
-| 128 | 326,969 |
-| 256 | 455,839 |
-| 512 | 570,625 |
-| 1024 | 647,787 |
-| 2048 | 669,246 |
-| 4096 | 686,032 |
-| 8192 | 713,866 |
+| 1 | 4,482 |
+| 16 | 65,688 |
+| 32 | 122,257 |
+| 64 | 210,430 |
+| 128 | 328,912 |
+| 256 | 453,597 |
+| 512 | 565,658 |
+| 1024 | 650,402 |
+| 2048 | 688,926 |
+| 4096 | 702,570 |
+| 8192 | 719,595 |
