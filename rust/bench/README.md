@@ -40,7 +40,9 @@ outside the timed interval.
 
 ### Batch Latency
 
-One outstanding batch for 30 seconds.
+One outstanding batch for 30 seconds. Under the library retention defaults
+(`keep.target = 500`, `keep.trigger = 600`), SQLite prunes 100 log entries
+every 50 batches (2% of batches), which shows up directly in the `p99` column.
 
 | Batch size | p50 (ms) | p95 (ms) | p99 (ms) |
 | ---: | ---: | ---: | ---: |

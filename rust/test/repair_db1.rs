@@ -44,10 +44,10 @@ fn private_snapshot_survives_live_append_pruning_and_closure() -> Result<()> {
     let mut store = donor()?;
     let seq = store.log.seq;
     let mut reader = RepairDb1::new();
-    let info = reader.pin(&store, &run(), seq)?;
+    let info = reader.pin(&mut store, &run(), seq)?;
     assert_eq!(info.page_size, 4096);
     assert!(info.page_count > 3);
-    assert_eq!(reader.pin(&store, &run(), seq)?, info);
+    assert_eq!(reader.pin(&mut store, &run(), seq)?, info);
     store.log.append(
         &monsterxt::log::LogEntry {
             term: 1,
@@ -90,9 +90,10 @@ fn private_snapshot_survives_live_append_pruning_and_closure() -> Result<()> {
 }
 #[test]
 fn stream_allows_only_next_group_or_exact_last_retry() -> Result<()> {
-    let store = donor()?;
+    let mut store = donor()?;
+    let seq = store.log.seq;
     let mut reader = RepairDb1::new();
-    let info = reader.pin(&store, &run(), store.log.seq)?;
+    let info = reader.pin(&mut store, &run(), seq)?;
     assert_eq!(reader.read(2, 1).unwrap_err().code, Some(Code::RpcIllegal));
     reader.read(1, 2)?;
     assert_eq!(reader.read(1, 1).unwrap_err().code, Some(Code::RpcIllegal));
@@ -103,5 +104,60 @@ fn stream_allows_only_next_group_or_exact_last_retry() -> Result<()> {
             Some(Code::RpcIllegal)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn installed_store_donor_pin_survives_live_append_prune_and_closure() -> Result<()> {
+    let mut initial = donor()?;
+    let seq1 = initial.log.seq;
+    let mut first = RepairDb1::new();
+    let info1 = first.pin(&mut initial, &run(), seq1)?;
+    let mut image1 = Vec::new();
+    let mut page = 1;
+    while page <= info1.page_count {
+        let count = 4.min(info1.page_count - page + 1);
+        for bytes in first.read(page, count)?.pages {
+            image1.extend(bytes);
+        }
+        page += count;
+    }
+
+    // Loading via install() produces a memdb whose serialize() returns Data::Shared.
+    let mut repaired = ProtocolStore::new(8)?;
+    repaired.open()?;
+    repaired.install(&image1, &run(), seq1, &info1.digest)?;
+
+    let mut second = RepairDb1::new();
+    let info2 = second.pin(&mut repaired, &run(), seq1)?;
+    assert_eq!(info2, info1);
+
+    repaired.log.append(
+        &monsterxt::log::LogEntry {
+            term: 1,
+            entry: vec![7; 128],
+        },
+        None,
+    )?;
+    repaired
+        .db()?
+        .execute("DELETE FROM raft_log WHERE seq<=?", [seq1])?;
+    repaired.log.read_head()?;
+    repaired.close()?;
+
+    let mut image2 = Vec::new();
+    let mut page = 1;
+    while page <= info2.page_count {
+        let count = 2.min(info2.page_count - page + 1);
+        for bytes in second.read(page, count)?.pages {
+            image2.extend(bytes);
+        }
+        page += count;
+    }
+    assert_eq!(wire::Digest::from(wire::hash(&image2)), info2.digest);
+    let mut third = ProtocolStore::new(8)?;
+    third.open()?;
+    third.install(&image2, &run(), seq1, &info2.digest)?;
+    assert_eq!(third.log.seq, seq1);
     Ok(())
 }

@@ -481,7 +481,7 @@ impl Proc {
         self.engine
             .as_mut()
             .unwrap()
-            .after_commit(&self.store, &mut self.repair1)?;
+            .after_commit(&mut self.store, &mut self.repair1)?;
         if let Some(error) = fatal_error {
             if repair_code.is_none() {
                 self.send_best_effort(LocalReply::Err {

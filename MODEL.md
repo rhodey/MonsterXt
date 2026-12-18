@@ -84,18 +84,18 @@ We evaluate two hardware profiles (rates per physical server-year), matching Mon
 - **DRAM-Only Baseline:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year (1 in 100 server-years).
 - **Full-Hardware Profile:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year + $\lambda_{\text{CPU-SDC}} = 1.0 \times 10^{-3}$ / server-year (1 in 1,000 server-years, mercurial-core field rate) + $\lambda_{\text{disk}} = 0$ (RAM-only) $\implies \lambda_{\text{Full}} = 1.1 \times 10^{-2}$ / server-year.
 
-### 3.2 CPU Hashing Cost, Peak RAM (`6× DB1`), and Repair Latency $T_{\text{repair}}$
+### 3.2 CPU Hashing Cost, Peak RAM (`4× DB1`), and Repair Latency $T_{\text{repair}}$
 Every command batch computes `XXH3-128` over the full WASM linear memory (`~15 GiB/s` on modern server CPUs, `~1.2 GiB/s` on Raspberry Pi Zero 2 W). During online repair:
-- **Donor peak RAM:** `Apply` pins a frozen WASM copy (`2×` WASM RAM) and each `Proc` captures a synchronous in-memory SQLite backup plus serialized image (`3×` DB1 per `Proc` = **`6×` DB1** across `procA` + `procB`; [doc/repair/DB1.md](doc/repair/DB1.md)).
+- **Donor peak RAM:** `Apply` pins a frozen WASM copy (`2×` WASM RAM) and each `Proc` directly serializes its `:memory:` DB1 into an immutable flat snapshot without retaining an intermediate backup SQLite handle (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`; [doc/repair/DB1.md](doc/repair/DB1.md)).
 - **Sequential chunk transfer:** `Target` transfers `DB1` then WASM RAM one chunk of `repair.pages × 4 KiB` per round-trip (RAM chunks also round-trip `Gate ↔ Apply` for `stage_ram`), so `repair.pages` must stay large enough to keep total chunk RTTs small while staying well below `rpc_timeout = 0.3 × election_timeout` (`60 ms` default).
 
 | WASM RAM Tier & Config | Per-Batch Hash Time (Max Hz @ 50% 1c) | `1× DB1` (`keep = 500`) | Steady / Donor Peak RAM | Single Chunk RTT / `DB1::pin` | Est. $T_{\text{repair}}$ |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **64 MiB — Library Defaults** *(1 Gbps LAN, `pages = 128`, `timeout = 10 s`, 100 batches/s @ 10 KiB/entry)* | `4.2 ms` (`~120 Hz` server) | `~6.1 MiB` | `~92 MiB` / **`~181 MiB`** | `6.8 ms` / `37 ms` *(vs. 60 ms `rpc_timeout`)* | **`1.27 s`** |
-| **4 MiB — Pi Zero 2 W / Edge** *(100 Mbps / 2 ms WiFi, `pages = 64`, `timeout = 10 s`, 100 Hz @ 250 B/entry)* | `3.3 ms` (`~150 Hz` Pi) | `~0.15 MiB` | `~8.3 MiB` / **`~13 MiB`** | `27.9 ms` / `26 ms` *(vs. 60 ms `rpc_timeout`)* | **`0.77 s`** |
-| **256 MiB — Large Server** *(1 Gbps LAN, `pages = 256`, `timeout = 15 s`, 30 batches/s @ 10 KiB/entry)* | `16.7 ms` (`~30 Hz` server) | `~6.1 MiB` | `~284 MiB` / **`~565 MiB`** | `12.1 ms` / `65 ms` *(raise `election_timeout` to 250 ms)* | **`3.54 s`** |
+| **64 MiB — Library Defaults** *(1 Gbps LAN, `pages = 128`, `timeout = 10 s`, 100 batches/s @ 10 KiB/entry)* | `4.2 ms` (`~120 Hz` server) | `~6.1 MiB` | `~92 MiB` / **`~168 MiB`** | `6.8 ms` / `< 25 ms` *(vs. 60 ms `rpc_timeout`)* | **`1.27 s`** |
+| **4 MiB — Pi Zero 2 W / Edge** *(100 Mbps / 2 ms WiFi, `pages = 64`, `timeout = 10 s`, 100 Hz @ 250 B/entry)* | `3.3 ms` (`~150 Hz` Pi) | `~0.15 MiB` | `~8.3 MiB` / **`~13 MiB`** | `27.9 ms` / `< 25 ms` *(vs. 60 ms `rpc_timeout`)* | **`0.77 s`** |
+| **256 MiB — Large Server** *(1 Gbps LAN, `pages = 256`, `timeout = 15 s`, 30 batches/s @ 10 KiB/entry)* | `16.7 ms` (`~30 Hz` server) | `~6.1 MiB` | `~284 MiB` / **`~552 MiB`** | `12.1 ms` / `~50 ms` *(near 60 ms `rpc_timeout`)* | **`3.54 s`** |
 
-*Why `keep = 500 / 600` is the 3-node sweet spot:* Because restarted nodes always start with empty `:memory:` `DB1` and recover via online repair anyway, `keep.target = 500` gives `2.5 s` of active network-blip catch-up at full `200` entries/s (`25 s` at `10 Hz` — comfortably covering TCP reconnect + 3-step RTO backoff `1.4 s`), keeps `DB1::pin()` pauses (`37 ms`) safely under `rpc_timeout` (`60 ms`), keeps donor `6× DB1` peak to just `~37 MiB`, and minimizes cold unhashed `DB1` dwell on 3-node clusters.
+*Why `keep = 500 / 600` is the 3-node sweet spot:* Because restarted nodes always start with empty `:memory:` `DB1` and recover via online repair anyway, `keep.target = 500` gives `2.5 s` of active network-blip catch-up at full `200` entries/s (`25 s` at `10 Hz` — comfortably covering TCP reconnect + 3-step RTO backoff `1.4 s`), keeps direct-serialize `DB1::pin()` pauses safely under `rpc_timeout`, keeps donor `4× DB1` peak to just `~24 MiB`, and minimizes cold unhashed `DB1` dwell on 3-node clusters.
 
 ### 3.3 Exact Two-Class CTMC Unrecoverable Quorum Loss (`REPAIR_NO_QUORUM` / Run Reset) Across 64 MiB, 4 MiB, and 256 MiB
 Solved with an exact two-class model separating **WASM RAM** (verified on every command batch or pump tick) and **cold retained `DB1`** (pruned/rotated in $T_{\text{prune}} = \text{keep.target} / \text{entry\_rate}$, with a 50% leader-donation impact factor on $N = 3$ since only the leader runs `RepairDb1::pin()`, and an exact 3-state $(w, d, r)$ CTMC on $N = 5$ with serial single-donor repair $1 / T_{\text{repair}}$):
@@ -176,7 +176,7 @@ Unlike disk-backed MonsterFt — where wiping all local files on an existing clu
 ## 7. Documented `doc/` Notes Relevant to Operations
 
 These existing notes in [doc/](doc/) remain relevant operational constraints:
-- **Donor `6× DB1` memory peak during repair** ([doc/repair/DB1.md](doc/repair/DB1.md)) → keep `keep.target` compact (`500` default) and size host RAM for `6× DB1 + 2× WASM RAM + 16 MiB` sample buffer.
+- **Donor `4× DB1` memory peak during repair** ([doc/repair/DB1.md](doc/repair/DB1.md)) → keep `keep.target` compact (`500` default) and size host RAM for `4× DB1 + 2× WASM RAM + 16 MiB` sample buffer.
 - **WASM linear memory only, fixed size, no rollback on trap** ([doc/APPLY.md](doc/APPLY.md)) → store all mutable state in exported linear memory, avoid post-init `memory.grow`, and encode business errors as return bytes.
 - **`RunClock` & `sample()` bypass dual-Proc DMR** ([doc/CLOCK.md](doc/CLOCK.md)) → checksum safety-critical sensor payloads before `sample()` and validate/filter timestamps inside WASM `step()`.
 - **Duplicate `fwd_cmd` executes twice** ([doc/MONSTER.md](doc/MONSTER.md)) → handled by application-level idempotency in §2.

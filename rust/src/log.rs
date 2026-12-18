@@ -127,6 +127,12 @@ impl SqliteLog {
             .ok_or_else(|| Error::new(Code::LogNotOpen, "log not open"))
     }
 
+    pub fn db_mut(&mut self) -> Result<&mut Connection> {
+        self.connection
+            .as_mut()
+            .ok_or_else(|| Error::new(Code::LogNotOpen, "log not open"))
+    }
+
     pub fn open(&mut self, initialize: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
         if self.is_open() {
             return Ok(());
@@ -191,10 +197,7 @@ impl SqliteLog {
         Ok(())
     }
     pub fn image(&mut self) -> Result<Vec<u8>> {
-        let db = self
-            .connection
-            .as_mut()
-            .ok_or_else(|| Error::new(Code::LogNotOpen, "log not open"))?;
+        let db = self.db_mut()?;
         Ok(db.serialize(rusqlite::MAIN_DB)?.to_vec())
     }
 

@@ -80,7 +80,7 @@ impl Engine {
             message: OutputMessage::Apply(ApplyRequest::Repair(request)),
         });
     }
-    pub fn after_commit(&mut self, store: &ProtocolStore, db1: &mut RepairDb1) -> Result<()> {
+    pub fn after_commit(&mut self, store: &mut ProtocolStore, db1: &mut RepairDb1) -> Result<()> {
         if let Some((run, seq)) = self.repair.capture.take() {
             db1.pin(store, &run, seq)?;
         }
