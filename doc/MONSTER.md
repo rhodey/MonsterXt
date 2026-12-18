@@ -5,9 +5,7 @@ omitted; nested callbacks are covered by their enclosing function.
 
 ## `commandBytes`
 
-Computes a deterministic upper bound on a command batch's worst-case wire frame
-size across all cluster members (accounting for `FRAME_CHK_BYTES`, the longest
-member ID in `nodes`, `matchIndex`, and MessagePack/Protobuf framing overhead).
+Computes a deterministic upper bound on a command batch's worst-case wire frame size.
 
 ### findings
 
