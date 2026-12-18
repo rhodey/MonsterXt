@@ -116,7 +116,7 @@ disagree and then queues repair.
 // library defaults
 const opts = {
   keepTarget: 500,
-  keepTrigger: 600,
+  keepTrigger: 1_000,
   repairPages: 128,
   repairTimeout: 10_000,
 }

@@ -8,28 +8,28 @@
 ## 1. Executive Verdict
 
 > **3-Node Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1 s` Internal Pump, 2-Physical-Core CPU Pinning):**
-> On active control loops (100 batches/s), a **3-node** MonsterXt cluster **meets and exceeds the $10^{-11}$ / server-year target** out of the box for **both Silent Data Corruption (Safety)** (`< 1e-15`, > 1 in 1 quadrillion) and **Unrecoverable Quorum Loss / Run Reset (Availability)** (`7.53e-12` / 1 in 133B DRAM-only; `9.11e-12` / 1 in 110B Full Hardware) — and on a 4 MiB Raspberry Pi Zero 2 W flight loop reaches **1 in 170B** Full Hardware. During extended idle periods with the recommended **`1 s` internal pump**, 3-node holds **`7.46e-11` (1 in 13.4B Full HW)** on 64 MiB and **`2.51e-11` (1 in 39.8B Full HW)** on 4 MiB Pi, while stepping up to a **5-node** cluster pushes both active and idle availability to **1 in 384 quadrillion – 1 in 44 quintillion**.
+> On active control loops (100 batches/s), a **3-node** MonsterXt cluster **meets and exceeds the $10^{-11}$ / server-year target** out of the box for **both Silent Data Corruption (Safety)** (`< 1e-15`, > 1 in 1 quadrillion) and **Unrecoverable Quorum Loss / Run Reset (Availability)** (`7.88e-12` / 1 in 127B DRAM-only; `9.54e-12` / 1 in 105B Full Hardware) — and on a 4 MiB Raspberry Pi Zero 2 W flight loop reaches **1 in 165B** Full Hardware. During extended idle periods with the recommended **`1 s` internal pump**, 3-node holds **`1.45e-10` (1 in 6.9B Full HW)** on 64 MiB and **`4.64e-11` (1 in 21.6B Full HW)** on 4 MiB Pi, while stepping up to a **5-node** cluster pushes both active and idle availability to **1 in 94.5 quadrillion – 1 in 39.6 quintillion**.
 >
 > **Without 2-physical-core CPU pinning** (i.e., if `procA` and `procB` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a server to roughly $\sim 10^{-5}\text{–}10^{-6}$ / server-year under Full Hardware regardless of cluster size. Pinning `procA` and `procB` onto **2 distinct physical cores** closes that correlated core-defect boundary across the entire protocol stack (and fits cleanly on 4-core edge hardware such as the Raspberry Pi Zero 2 W as well as cloud servers).
 
 ### Headline Quantitative Summary (64 MiB WASM RAM, Library Defaults, Rust Runtime, Hardened User Contract, 2-Core Pinning)
 
-Library defaults (`keep = 500 / 600`, `repair.pages = 128` = 512 KiB/chunk, `repair.timeout = 10_000` ms, `election_timeout = 200` ms, `append_timeout = 500` ms; 1 Gbps LAN, $T_{\text{repair}} \approx 1.27\text{ s}$) with the **Hardened User Contract** (including the recommended **`1 s` internal pump** when no application traffic is flowing):
+Library defaults (`keep = 500 / 1_000`, `repair.pages = 128` = 512 KiB/chunk, `repair.timeout = 10_000` ms, `election_timeout = 200` ms, `append_timeout = 500` ms; 1 Gbps LAN, $T_{\text{repair}} \approx 1.31\text{ s}$) with the **Hardened User Contract** (including the recommended **`1 s` internal pump** when no application traffic is flowing):
 
 | Metric (64 MiB WASM RAM, defaults) | **3-Node Cluster (Primary)** | 5-Node Cluster | Reference Target |
 | :--- | :--- | :--- | :--- |
 | **Silent Data Corruption (SDC — Safety)** *(Full HW)* | **`< 1e-15`** *(> 1 in 1 quadrillion srv-yr)* | `< 1e-15` *(> 1 in 1 quadrillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Run Reset — Active Control Loop** *(100 batches/s, DRAM-only)* | **`7.53e-12`** *(1 in 133B srv-yr — 1.3× better)* | `1.70e-20` *(1 in 58.7 quintillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Run Reset — Active Control Loop** *(100 batches/s, Full HW)* | **`9.11e-12`** *(1 in 110B srv-yr — 1.1× better)* | `2.27e-20` *(1 in 44.1 quintillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Run Reset — Idle + `1 s` Pump** *(DRAM-only)* | **`6.16e-11`** *(1 in 16.2B srv-yr)* | `1.96e-18` *(1 in 510 quadrillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Run Reset — Idle + `1 s` Pump** *(Full HW)* | **`7.46e-11`** *(1 in 13.4B srv-yr)* | `2.61e-18` *(1 in 384 quadrillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
+| **Run Reset — Active Control Loop** *(100 batches/s, DRAM-only)* | **`7.88e-12`** *(1 in 127B srv-yr — 1.3× better)* | `1.90e-20` *(1 in 52.7 quintillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
+| **Run Reset — Active Control Loop** *(100 batches/s, Full HW)* | **`9.54e-12`** *(1 in 105B srv-yr — 1.05× better)* | `2.52e-20` *(1 in 39.6 quintillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
+| **Run Reset — Idle + `1 s` Pump** *(DRAM-only)* | **`1.19e-10`** *(1 in 8.4B srv-yr)* | `7.95e-18` *(1 in 126 quadrillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
+| **Run Reset — Idle + `1 s` Pump** *(Full HW)* | **`1.45e-10`** *(1 in 6.9B srv-yr)* | `1.06e-17` *(1 in 94.5 quadrillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
 
 *(See §3.3 for tuned **4 MiB** Raspberry Pi Zero 2 W and **256 MiB** server configurations, and §3.4 for pump sensitivity across `1 s`, `2 s`, `10 s`, `60 s`, and no pump.)*
 
 **Structural takeaway on 3-node vs. 5-node:**
 - **Safety (SDC):** Both **3-node** and **5-node** clusters exceed $10^{-11}$ / server-year by $> 4$ orders of magnitude under independent hardware faults + 2-physical-core pinning (`XT_CHK_FRAME = 8` bytes yields a single-fault false-negative escape rate of $\sim 1.1\times 10^{-2} \times 2^{-64} \approx 6.0\times 10^{-22}$ / server-year; `XT_CHK_CMD = 16` bytes is 128-bit).
 - **Availability / Run Reset (`REPAIR_NO_QUORUM` → fresh `run`):**
-  - A **3-node cluster ($f = 1$)** scales as $2\lambda^2 T_{\text{vuln}}$. Because MonsterXt has zero disk rot, hashes 100% of WASM RAM on every batch, keeps compact in-memory `DB1` (`keep = 500 / 600`), and finishes full online repairs in **`~0.8–1.3 s`**, 3-node availability is **~10,000× stronger than disk-backed MonsterFt** — beating 1 in 100B on active 4 MiB and 64 MiB loops, and failing cleanly into a fresh `run` rather than silently corrupting. During idle stretches, 3-node is bounded by cold retained `DB1` rotation under the `1 s` pump (`1 in 13.4B` on 64 MiB, `1 in 39.8B` on 4 MiB Pi).
+  - A **3-node cluster ($f = 1$)** scales as $2\lambda^2 T_{\text{vuln}}$. Because MonsterXt has zero disk rot, hashes 100% of WASM RAM on every batch, keeps compact in-memory `DB1` (`keep = 500 / 1_000`), and finishes full online repairs in **`~0.8–1.3 s`**, 3-node availability is **~10,000× stronger than disk-backed MonsterFt** — beating 1 in 100B on active 4 MiB and 64 MiB loops, and failing cleanly into a fresh `run` rather than silently corrupting. During idle stretches, 3-node is bounded by cold retained `DB1` rotation under the `1 s` pump (`1 in 6.9B` on 64 MiB, `1 in 21.6B` on 4 MiB Pi).
   - A **5-node cluster ($f = 2$)** scales as $12\lambda^3 T_{\text{vuln}}^2$ (accounting for MonsterXt's serial single-donor repair), pushing both active and idle availability 7–9 orders of magnitude past $10^{-11}$ / server-year.
 
 ---
@@ -89,42 +89,42 @@ Every command batch computes `XXH3-128` over the full WASM linear memory (`~15 G
 - **Donor peak RAM:** `Apply` pins a frozen WASM copy (`2×` WASM RAM) and each `Proc` directly serializes its `:memory:` DB1 into an immutable flat snapshot without retaining an intermediate backup SQLite handle (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`; [doc/repair/DB1.md](doc/repair/DB1.md)).
 - **Sequential chunk transfer:** `Target` transfers `DB1` then WASM RAM one chunk of `repair.pages × 4 KiB` per round-trip (RAM chunks also round-trip `Gate ↔ Apply` for `stage_ram`), so `repair.pages` must stay large enough to keep total chunk RTTs small while staying well below `rpc_timeout = 0.3 × election_timeout` (`60 ms` default).
 
-| WASM RAM Tier & Config | Per-Batch Hash Time (Max Hz @ 50% 1c) | `1× DB1` (`keep = 500`) | Steady / Donor Peak RAM | Single Chunk RTT / `DB1::pin` | Est. $T_{\text{repair}}$ |
+| WASM RAM Tier & Config | Per-Batch Hash Time (Max Hz @ 50% 1c) | `1× DB1` (`keep = 500 / 1_000` avg) | Steady / Donor Peak RAM | Single Chunk RTT / `DB1::pin` | Est. $T_{\text{repair}}$ |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **64 MiB — Library Defaults** *(1 Gbps LAN, `pages = 128`, `timeout = 10 s`, 100 batches/s @ 10 KiB/entry)* | `4.2 ms` (`~120 Hz` server) | `~6.1 MiB` | `~92 MiB` / **`~168 MiB`** | `6.8 ms` / `< 25 ms` *(vs. 60 ms `rpc_timeout`)* | **`1.27 s`** |
-| **4 MiB — Pi Zero 2 W / Edge** *(100 Mbps / 2 ms WiFi, `pages = 64`, `timeout = 10 s`, 100 Hz @ 250 B/entry)* | `3.3 ms` (`~150 Hz` Pi) | `~0.15 MiB` | `~8.3 MiB` / **`~13 MiB`** | `27.9 ms` / `< 25 ms` *(vs. 60 ms `rpc_timeout`)* | **`0.77 s`** |
-| **256 MiB — Large Server** *(1 Gbps LAN, `pages = 256`, `timeout = 15 s`, 30 batches/s @ 10 KiB/entry)* | `16.7 ms` (`~30 Hz` server) | `~6.1 MiB` | `~284 MiB` / **`~552 MiB`** | `12.1 ms` / `~50 ms` *(near 60 ms `rpc_timeout`)* | **`3.54 s`** |
+| **64 MiB — Library Defaults** *(1 Gbps LAN, `pages = 128`, `timeout = 10 s`, 100 batches/s @ 10 KiB/entry)* | `4.2 ms` (`~120 Hz` server) | `~9.2 MiB` | `~98 MiB` / **`~193 MiB`** | `6.8 ms` / `~36 ms` *(vs. 60 ms `rpc_timeout`)* | **`1.31 s`** |
+| **4 MiB — Pi Zero 2 W / Edge** *(100 Mbps / 2 ms WiFi, `pages = 64`, `timeout = 10 s`, 100 Hz @ 250 B/entry)* | `3.3 ms` (`~150 Hz` Pi) | `~0.23 MiB` | `~8.5 MiB` / **`~13.2 MiB`** | `27.9 ms` / `~26 ms` *(vs. 60 ms `rpc_timeout`)* | **`0.78 s`** |
+| **256 MiB — Large Server** *(1 Gbps LAN, `pages = 256`, `timeout = 15 s`, 30 batches/s @ 10 KiB/entry)* | `16.7 ms` (`~30 Hz` server) | `~9.2 MiB` | `~290 MiB` / **`~577 MiB`** | `12.1 ms` / `~64 ms` *(raise `election_timeout` to `250 ms`)* | **`3.57 s`** |
 
-*Why `keep = 500 / 600` is the 3-node sweet spot:* Because restarted nodes always start with empty `:memory:` `DB1` and recover via online repair anyway, `keep.target = 500` gives `2.5 s` of active network-blip catch-up at full `200` entries/s (`25 s` at `10 Hz` — comfortably covering TCP reconnect + 3-step RTO backoff `1.4 s`), keeps direct-serialize `DB1::pin()` pauses safely under `rpc_timeout`, keeps donor `4× DB1` peak to just `~24 MiB`, and minimizes cold unhashed `DB1` dwell on 3-node clusters.
+*Why `keep = 500 / 1_000` is the 3-node sweet spot:* Because restarted nodes always start with empty `:memory:` `DB1` and recover via online repair anyway, `keep.target = 500` gives `2.5 s` of active network-blip catch-up at full `200` entries/s (`25 s` at `10 Hz` — comfortably covering TCP reconnect + 3-step RTO backoff `1.4 s`), keeps direct-serialize `DB1::pin()` pauses safely under `rpc_timeout` (`~36 ms`), and keeps full repair at `1.31 s`. Setting `keep.trigger = 1_000` prunes `500` entries every `500` user CMDs (`0.40%` of batches at 2 entries/batch), pushing SQLite retention pruning cleanly outside `p99` batch latency while keeping donor `4× DB1` peak at `~37 MiB` avg (`~49 MiB` max at trigger).
 
 ### 3.3 Exact Two-Class CTMC Unrecoverable Quorum Loss (`REPAIR_NO_QUORUM` / Run Reset) Across 64 MiB, 4 MiB, and 256 MiB
-Solved with an exact two-class model separating **WASM RAM** (verified on every command batch or pump tick) and **cold retained `DB1`** (pruned/rotated in $T_{\text{prune}} = \text{keep.target} / \text{entry\_rate}$, with a 50% leader-donation impact factor on $N = 3$ since only the leader runs `RepairDb1::pin()`, and an exact 3-state $(w, d, r)$ CTMC on $N = 5$ with serial single-donor repair $1 / T_{\text{repair}}$):
+Solved with an exact two-class model separating **WASM RAM** (verified on every command batch or pump tick) and **cold retained `DB1`** (rotated in $T_{\text{rotate}} = N_{\text{avg}} / \text{entry\_rate}$ with $N_{\text{avg}} = 750$ entries under `keep = 500 / 1_000`, with a 50% leader-donation impact factor on $N = 3$ since only the leader runs `RepairDb1::pin()`, and an exact 3-state $(w, d, r)$ CTMC on $N = 5$ with serial single-donor repair $1 / T_{\text{repair}}$):
 
 | Scenario (Rust Runtime, Hardened Contract, 2-Core Pinning) | Est. $T_{\text{repair}}$ | **DRAM-Only: $N=3$** | **Full HW: $N=3$** | DRAM-Only: $N=5$ | Full HW: $N=5$ |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **64 MiB / Defaults — Active** *(100 batches/s, `keep = 500`, `pages = 128`)* | `1.27 s` | **`7.53e-12`** *(1 in 133B)* | **`9.11e-12`** *(1 in 110B)* | `1.70e-20` *(1 in 58.7Qi)* | `2.27e-20` *(1 in 44.1Qi)* |
-| **64 MiB / Defaults — Idle + `1 s` Pump** *(recommended contract)* | `1.27 s` | **`6.16e-11`** *(1 in 16.2B)* | **`7.46e-11`** *(1 in 13.4B)* | `1.96e-18` *(1 in 510Q)* | `2.61e-18` *(1 in 384Q)* |
-| **4 MiB / Pi Zero 2 W — Active 100 Hz** *(`pages = 64`, 100 Mbps)* | `0.77 s` | **`4.86e-12`** *(1 in 206B)* | **`5.88e-12`** *(1 in 170B)* | `7.07e-21` *(1 in 141Qi)* | `9.42e-21` *(1 in 106Qi)* |
-| **4 MiB / Pi Zero 2 W — Active 10 Hz** *(`pages = 64`, 100 Mbps)* | `0.77 s` | **`6.31e-12`** *(1 in 158B)* | **`7.63e-12`** *(1 in 131B)* | `1.24e-20` *(1 in 80.9Qi)* | `1.64e-20` *(1 in 60.8Qi)* |
-| **4 MiB / Pi Zero 2 W — Idle + `1 s` Pump** | `0.77 s` | **`2.08e-11`** *(1 in 48.1B)* | **`2.51e-11`** *(1 in 39.8B)* | `1.91e-19` *(1 in 5.2Qi)* | `2.54e-19` *(1 in 3.9Qi)* |
-| **256 MiB / Server — Active 30 Hz** *(`pages = 256`, `timeout = 15 s`)* | `3.54 s` | **`2.21e-11`** *(1 in 45.2B)* | **`2.68e-11`** *(1 in 37.3B)* | `1.46e-19` *(1 in 6.8Qi)* | `1.95e-19` *(1 in 5.1Qi)* |
-| **256 MiB / Server — Idle + `1 s` Pump** | `3.54 s` | **`4.13e-11`** *(1 in 24.2B)* | **`5.00e-11`** *(1 in 20.0B)* | `5.80e-19` *(1 in 1.7Qi)* | `7.72e-19` *(1 in 1.3Qi)* |
+| **64 MiB / Defaults — Active** *(100 batches/s, `keep = 500 / 1_000`, `pages = 128`)* | `1.31 s` | **`7.88e-12`** *(1 in 127B)* | **`9.54e-12`** *(1 in 105B)* | `1.90e-20` *(1 in 52.7Qi)* | `2.52e-20` *(1 in 39.6Qi)* |
+| **64 MiB / Defaults — Idle + `1 s` Pump** *(recommended contract)* | `1.31 s` | **`1.19e-10`** *(1 in 8.4B)* | **`1.45e-10`** *(1 in 6.9B)* | `7.95e-18` *(1 in 126Q)* | `1.06e-17` *(1 in 94.5Q)* |
+| **4 MiB / Pi Zero 2 W — Active 100 Hz** *(`pages = 64`, 100 Mbps)* | `0.78 s` | **`5.01e-12`** *(1 in 200B)* | **`6.06e-12`** *(1 in 165B)* | `7.55e-21` *(1 in 133Qi)* | `1.00e-20` *(1 in 99.6Qi)* |
+| **4 MiB / Pi Zero 2 W — Active 10 Hz** *(`pages = 64`, 100 Mbps)* | `0.78 s` | **`8.04e-12`** *(1 in 124B)* | **`9.73e-12`** *(1 in 103B)* | `2.23e-20` *(1 in 44.9Qi)* | `2.97e-20` *(1 in 33.7Qi)* |
+| **4 MiB / Pi Zero 2 W — Idle + `1 s` Pump** | `0.78 s` | **`3.83e-11`** *(1 in 26.1B)* | **`4.64e-11`** *(1 in 21.6B)* | `7.49e-19` *(1 in 1.3Qi)* | `9.96e-19` *(1 in 1.0Qi)* |
+| **256 MiB / Server — Active 30 Hz** *(`pages = 256`, `timeout = 15 s`)* | `3.57 s` | **`2.25e-11`** *(1 in 44.4B)* | **`2.73e-11`** *(1 in 36.7B)* | `1.52e-19` *(1 in 6.6Qi)* | `2.03e-19` *(1 in 4.9Qi)* |
+| **256 MiB / Server — Idle + `1 s` Pump** | `3.57 s` | **`6.15e-11`** *(1 in 16.3B)* | **`7.44e-11`** *(1 in 13.4B)* | `1.54e-18` *(1 in 651Q)* | `2.04e-18` *(1 in 489Q)* |
 
 *(Legend: `B` = billion $10^9$, `T` = trillion $10^{12}$, `Q` = quadrillion $10^{15}$, `Qi` = quintillion $10^{18}$.)*
 
-### 3.4 Idle Pump Sensitivity (Hardened User Contract — 64 MiB Defaults, `keep = 500 / 600`, $T_{\text{repair}} = 1.27\text{ s}$)
+### 3.4 Idle Pump Sensitivity (Hardened User Contract — 64 MiB Defaults, `keep = 500 / 1_000`, $T_{\text{repair}} = 1.31\text{ s}$)
 
-Because each pump tick appends 2 log entries (`CMD` + `SYNC`), an idle pump simultaneously verifies 100% of WASM RAM every $T_{\text{pump}}$ **and** rotates the retained `500`-entry `DB1` log every $T_{\text{rotate}} = 250 \cdot T_{\text{pump}}$:
+Because each pump tick appends 2 log entries (`CMD` + `SYNC`), an idle pump simultaneously verifies 100% of WASM RAM every $T_{\text{pump}}$ **and** rotates the `750`-entry average retained `DB1` log every $T_{\text{rotate}} = 375 \cdot T_{\text{pump}}$:
 
-| Internal Pump Policy (64 MiB Defaults, `keep = 500`) | WASM Dwell / DB1 Rotate | Hash CPU (1c) | **DRAM-Only: $N=3$** | **Full HW: $N=3$** | DRAM-Only: $N=5$ | Full HW: $N=5$ |
+| Internal Pump Policy (64 MiB Defaults, `keep = 500 / 1_000`) | WASM Dwell / DB1 Rotate | Hash CPU (1c) | **DRAM-Only: $N=3$** | **Full HW: $N=3$** | DRAM-Only: $N=5$ | Full HW: $N=5$ |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`1 s` Pump** *(recommended Hardened Contract)* | `0.5 s` / `250 s` | `0.42%` | **`6.16e-11`** *(1 in 16.2B)* | **`7.46e-11`** *(1 in 13.4B)* | `1.96e-18` *(1 in 510Q)* | `2.61e-18` *(1 in 384Q)* |
-| **`2 s` Pump** | `1.0 s` / `500 s` | `0.21%` | **`1.16e-10`** *(1 in 8.6B)* | **`1.41e-10`** *(1 in 7.1B)* | `7.34e-18` *(1 in 136Q)* | `9.77e-18` *(1 in 102Q)* |
-| **`10 s` Pump** | `5.0 s` / `41.7 min` | `0.04%` | `5.53e-10` *(1 in 1.8B)* | `6.70e-10` *(1 in 1.5B)* | `1.74e-16` *(1 in 5.7Q)* | `2.32e-16` *(1 in 4.3Q)* |
-| **`60 s` Pump** *(lightweight 5-node option)* | `30 s` / `4.17 hr` | `0.01%` | `3.29e-09` *(1 in 304M)* | `3.98e-09` *(1 in 252M)* | `6.20e-15` *(1 in 161T)* | `8.26e-15` *(1 in 121T)* |
-| **No Pump** *(24 hr completely quiescent)* | `12 hr` / `∞` | `0%` | `2.08e-07` *(1 in 4.8M)* | `2.52e-07` *(1 in 4.0M)* | `7.68e-12` *(1 in 130B)* | `1.02e-11` *(1 in 97.8B)* |
+| **`1 s` Pump** *(recommended Hardened Contract)* | `0.5 s` / `375 s` | `0.42%` | **`1.19e-10`** *(1 in 8.4B)* | **`1.45e-10`** *(1 in 6.9B)* | `7.95e-18` *(1 in 126Q)* | `1.06e-17` *(1 in 94.5Q)* |
+| **`2 s` Pump** | `1.0 s` / `750 s` | `0.21%` | **`2.32e-10`** *(1 in 4.3B)* | **`2.81e-10`** *(1 in 3.6B)* | `3.09e-17` *(1 in 32.4Q)* | `4.11e-17` *(1 in 24.3Q)* |
+| **`10 s` Pump** | `5.0 s` / `62.5 min` | `0.04%` | `1.13e-09` *(1 in 882M)* | `1.37e-09` *(1 in 729M)* | `7.53e-16` *(1 in 1.3Q)* | `1.00e-15` *(1 in 998T)* |
+| **`60 s` Pump** *(lightweight 5-node option)* | `30 s` / `6.25 hr` | `0.01%` | `6.77e-09` *(1 in 148M)* | `8.19e-09` *(1 in 122M)* | `2.70e-14` *(1 in 37.1T)* | `3.59e-14` *(1 in 27.9T)* |
+| **No Pump** *(24 hr completely quiescent)* | `12 hr` / `∞` | `0%` | `2.04e-07` *(1 in 4.9M)* | `2.47e-07` *(1 in 4.1M)* | `7.88e-12` *(1 in 127B)* | `1.05e-11` *(1 in 95.3B)* |
 
-- **Takeaway:** On a 3-node cluster, running a **`1 s` internal pump** keeps even a worst-case 64 MiB cluster with full batched `DB1` logs at **1 in 13.4B Full HW** while idle (and **1 in 39.8B** on 4 MiB Pi), versus **1 in 4.0M** with no pump — a **3,350×** improvement for `0.4%` CPU. On a 5-node cluster, even a `60 s` pump stays at **1 in 121 trillion**.
+- **Takeaway:** On a 3-node cluster, running a **`1 s` internal pump** keeps even a worst-case 64 MiB cluster with full batched `DB1` logs at **1 in 6.9B Full HW** while idle (and **1 in 21.6B** on 4 MiB Pi), versus **1 in 4.1M** with no pump — a **~1,700×** improvement for `0.4%` CPU. On a 5-node cluster, even a `60 s` pump stays at **1 in 27.9 trillion**.
 
 ---
 

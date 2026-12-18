@@ -82,7 +82,7 @@ const digestCmd = (run, seq, moduleHash, ramHash, outcomes) =>
 const digestCheckpoint = (run, seq, moduleHash, ramHash) =>
   cmdHash(wire.encodePayload([run, seq.toString(), moduleHash, ramHash]))
 function normalizeKeepOptions(opts = {}) {
-  const { keepTarget = 500, keepTrigger = 600 } = opts
+  const { keepTarget = 500, keepTrigger = 1_000 } = opts
   if (keepTarget === 0) return null
   if (
     !Number.isSafeInteger(keepTarget) ||

@@ -37,7 +37,7 @@ impl Default for Retention {
     fn default() -> Self {
         Self {
             target: 500,
-            trigger: 600,
+            trigger: 1_000,
         }
     }
 }

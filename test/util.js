@@ -106,7 +106,7 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   t.throws(() => utilr.normalizeRepairOptions({ repairPages: 0xffff_ffff }),
     (err) => err.code === Err.ARGUMENT_ILLEGAL)
   t.same(utilr.normalizeRepairOptions(), { repairPages: 128, repairTimeout: 10_000 })
-  t.same(utilm.normalizeKeepOptions(), { target: 500n, trigger: 600n })
+  t.same(utilm.normalizeKeepOptions(), { target: 500n, trigger: 1_000n })
 
   // append rejects MAX_INT seqP and undefined options fall back to defaults.
   const max = 9_223_372_036_854_775_807n

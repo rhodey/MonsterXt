@@ -19,7 +19,7 @@ export interface ProcOptions {
   iterStepSize?: number
   /** Retained entries after pruning; defaults to 500. Zero disables retention and ignores keepTrigger. */
   keepTarget?: number
-  /** Prune at this entry count; defaults to 600. Must exceed an enabled keepTarget, which must be >= 2. */
+  /** Prune at this entry count; defaults to 1,000. Must exceed an enabled keepTarget, which must be >= 2. */
   keepTrigger?: number
   /** Pages per DB1 transfer group and 4096-byte RAM transfer units; defaults to 128. */
   repairPages?: number

@@ -13,8 +13,8 @@ let mut proc_opts = monsterxt::proc::Options::default();
 proc_opts.protocol.election_timeout = 200; // 500 for higher-RTT links; rpc_timeout = 0.3x (60 ms), retryms = 0.1x (20 ms)
 proc_opts.protocol.append_timeout = 500;   // tolerate brief stalls/failovers without spurious client timeouts
 proc_opts.protocol.keep = Some(monsterxt::engine::Retention {
-    target: 500,                           // 2.5 s catch-up at 200 entries/s (25 s at 10 Hz); ~6.1 MiB/DB1 (~24 MiB donor 4x peak)
-    trigger: 600,                          // prune 100 entries every ~0.5 s at peak rate
+    target: 500,                           // 2.5 s catch-up at 200 entries/s (25 s at 10 Hz); ~9.2 MiB avg (~12.2 MiB max)/DB1 (~49 MiB donor 4x peak)
+    trigger: 1_000,                        // prune 500 entries every ~2.5 s at peak rate (0.40% of batches — outside p99)
 });
 proc_opts.protocol.repair = monsterxt::repair::types::RepairOptions {
     pages: 128,                            // 512 KiB/chunk -> 128 RAM chunks; ~6.8 ms per RPC on 1 Gbps LAN
@@ -37,8 +37,8 @@ let supervisor_opts = monsterxt::supervisor::SupervisorOptions {
 Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
 - **Repair chunk & RPC budget:** `repair.pages = 128` transfers `512 KiB` per DB1 batch and WASM RAM chunk (`128` RAM chunks, `~13` DB1 chunks), well below the `64 MiB` `XT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single chunk transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `60 ms`), or repair RPCs will time out and retry whole chunks. On slower 100 Mbps / WiFi links (e.g., Raspberry Pi Zero 2 W), lower `repair.pages` to `64` (`256 KiB`, `~28 ms`/chunk).
 - **RAM growth during repair:** Donors pin a frozen copy of WASM linear memory in `Apply` (`2×` WASM RAM = `128 MiB`) and synchronously serialize an immutable DB1 snapshot in each `Proc` (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`, see [doc/repair/DB1.md](doc/repair/DB1.md)) until repair finishes or `repair.timeout` expires. Targets stage the incoming WASM image (`2×` WASM RAM) before swapping it in.
-- **Why `keep.target = 500` stays compact:** Because MonsterXt is RAM-only, any restarted node starts with an empty `:memory:` DB1 and always recovers via online repair — never via Raft log catch-up. `keep.target` only needs to cover brief network/TCP blips on already-running followers. Keeping `keep.target = 500` absorbs standard LAN TCP reconnects and 3-step RTO backoff (`2.5 s` at `200` entries/s; `25 s` at `10 Hz`), keeps synchronous `DB1::pin()` pauses fast and well under `rpc_timeout` (no intermediate backup handle), minimizes cold unhashed `DB1` dwell on 3-node clusters, and keeps full repair down to `~1.27 s` if a longer partition ever triggers `Code::RepairNoRepl`.
-- **Total memory budget:** Each node holds `2×` DB1 (`procA`, `procB`) + `1×` live WASM RAM (`apply`) + `Gate`'s sample buffer (`16 MiB` default). At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs + ~25% SQLite overhead), `keep.target = 500` is ≈ `6.1 MiB` per DB1 (`≈ 12.2 MiB` steady state across both Procs; `≈ 24 MiB` donor `4×` repair peak), putting steady-state memory at `≈ 92 MiB` and **donor repair peak at ≈ 168 MiB** (`128 MiB` peak WASM RAM + `≈ 24 MiB` donor `4×` DB1 + `16 MiB` sample buffer) — comfortably inside a **256–512 MiB** per-node RAM budget.
+- **Why `keep.target = 500, keep.trigger = 1,000` stays compact and fast:** Because MonsterXt is RAM-only, any restarted node starts with an empty `:memory:` DB1 and always recovers via online repair — never via Raft log catch-up. `keep.target` only needs to cover brief network/TCP blips on already-running followers. Keeping `keep.target = 500` absorbs standard LAN TCP reconnects and 3-step RTO backoff (`2.5 s` at `200` entries/s; `25 s` at `10 Hz`), keeps synchronous `DB1::pin()` pauses fast and well under `rpc_timeout` (no intermediate backup handle), and keeps full repair down to `~1.31 s` if a longer partition ever triggers `Code::RepairNoRepl`. Raising `keep.trigger = 1,000` prunes `500` entries every `500` user CMDs (`0.40%` of batches at 2 entries/batch, pushing prune pauses cleanly outside `p99` latency).
+- **Total memory budget:** Each node holds `2×` DB1 (`procA`, `procB`) + `1×` live WASM RAM (`apply`) + `Gate`'s sample buffer (`16 MiB` default). At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs + ~25% SQLite overhead), `keep = 500 / 1,000` (avg `750` entries, max `1,000`) is ≈ `9.2 MiB` avg (`≈ 12.2 MiB` max) per DB1 (`≈ 18.3 MiB` avg / `≈ 24.4 MiB` max across both Procs; `≈ 49 MiB` donor `4×` repair peak), putting steady-state memory at `≈ 98 MiB` and **donor repair peak at ≈ 193 MiB** (`128 MiB` peak WASM RAM + `≈ 49 MiB` donor `4×` DB1 + `16 MiB` sample buffer) — comfortably inside a **256–512 MiB** per-node RAM budget.
 
 ---
 
@@ -51,7 +51,7 @@ Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches
 | `election_timeout` | `200` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` (`60` ms) and `retryms = max(2, 0.1 × election_timeout)` (`20` ms). Raise when network RTT is high or scheduling pauses cause spurious elections. |
 | `append_timeout` | `500` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
 | `keep.target` | `500` | Entries kept after pruning (`>= 2`, or `0` in `Some(Retention { target: 0, .. })` / `None` to disable retention and ignore `trigger`). |
-| `keep.trigger` | `600` | Prune threshold; must be strictly greater than `target` when enabled. |
+| `keep.trigger` | `1_000` | Prune threshold; must be strictly greater than `target` when enabled. |
 | `repair.pages` | `128` | 4 KiB pages per DB1 donation batch and WASM RAM transfer chunk (`512 KiB`; must be `> 0`). |
 | `repair.timeout` | `10,000` ms | Total wall-clock budget per repair attempt; retries do not extend it (must be `> 0`). |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |

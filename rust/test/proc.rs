@@ -345,7 +345,7 @@ fn default_options_match_64_mib_baseline() {
     assert_eq!(proc_opts.protocol.append_timeout, 500);
     let keep = proc_opts.protocol.keep.expect("default retention enabled");
     assert_eq!(keep.target, 500);
-    assert_eq!(keep.trigger, 600);
+    assert_eq!(keep.trigger, 1_000);
     assert_eq!(proc_opts.protocol.repair.pages, 128);
     assert_eq!(proc_opts.protocol.repair.timeout, 10_000);
     assert_eq!(
