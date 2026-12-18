@@ -1,18 +1,13 @@
 # MonsterXt Reliability & Fault-Tolerance Analysis
 
-**Target:** Reduce baseline server hardware/ECC error rates from **$10^{-2}$ / server-year** (1 in 100 server-years) toward **$10^{-11}$ / server-year** (1 in 100 billion server-years) — a **$10^{9}\times$** reduction — with defaults optimized for **3-node** real-time / LAN / embedded clusters (and 5-node numbers reported alongside).  
-**Scope:** Both the **JavaScript reference** ([src/](src/)) and **Rust production crate** ([rust/src/](rust/src/)) as of branch `0.9.1-model`, cross-checked against [doc/](doc/).
-
----
-
-## 1. Executive Verdict
-
 > **3-Node Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1 s` Internal Pump, 2-Physical-Core CPU Pinning):**
 > On active control loops (100 batches/s), a **3-node** MonsterXt cluster **meets and exceeds the $10^{-11}$ / server-year target** out of the box for **both Silent Data Corruption (Safety)** (`< 1e-15`, > 1 in 1 quadrillion) and **Unrecoverable Quorum Loss / Run Reset (Availability)** (`7.88e-12` / 1 in 127B DRAM-only; `9.54e-12` / 1 in 105B Full Hardware) — and on a 4 MiB Raspberry Pi Zero 2 W flight loop reaches **1 in 165B** Full Hardware. During extended idle periods with the recommended **`1 s` internal pump**, 3-node holds **`1.45e-10` (1 in 6.9B Full HW)** on 64 MiB and **`4.64e-11` (1 in 21.6B Full HW)** on 4 MiB Pi, while stepping up to a **5-node** cluster pushes both active and idle availability to **1 in 94.5 quadrillion – 1 in 39.6 quintillion**.
 >
-> **Without 2-physical-core CPU pinning** (i.e., if `procA` and `procB` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a server to roughly $\sim 10^{-5}\text{–}10^{-6}$ / server-year under Full Hardware regardless of cluster size. Pinning `procA` and `procB` onto **2 distinct physical cores** closes that correlated core-defect boundary across the entire protocol stack (and fits cleanly on 4-core edge hardware such as the Raspberry Pi Zero 2 W as well as cloud servers).
+> **Without 2-physical-core CPU pinning** (i.e., if `procA` and `procB` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a server to roughly $\sim 10^{-5}\text{–}10^{-6}$ / server-year under Full Hardware regardless of cluster size.
 
-### Headline Quantitative Summary (64 MiB WASM RAM, Library Defaults, Rust Runtime, Hardened User Contract, 2-Core Pinning)
+---
+
+## 1. Headline Quantitative Summary (64 MiB WASM RAM, Library Defaults, Rust Runtime, Hardened User Contract, 2-Core Pinning)
 
 Library defaults (`keep = 500 / 1_000`, `repair.pages = 128` = 512 KiB/chunk, `repair.timeout = 10_000` ms, `election_timeout = 200` ms, `append_timeout = 500` ms; 1 Gbps LAN, $T_{\text{repair}} \approx 1.31\text{ s}$) with the **Hardened User Contract** (including the recommended **`1 s` internal pump** when no application traffic is flowing):
 
@@ -36,30 +31,29 @@ Library defaults (`keep = 500 / 1_000`, `repair.pages = 128` = 512 KiB/chunk, `r
 
 ## 2. Hardened User Contract & Fault Boundaries
 
-Achieving these reliability numbers assumes high-assurance callers enforce five simple application-level protections that the library intentionally leaves to the application:
+Achieving these reliability numbers assumes high-assurance callers enforce simple application-level protections that the library intentionally leaves to the application:
 
 1. **Authenticated Command Inputs & Sensor Samples:** Every command payload carries an application-level checksum (e.g., CRC32C / XXH3 / BLAKE3). Your WASM `step()` verifies it and rejects corrupted inputs (returning an encoded error code) before mutating linear memory.
    - *Closes:* `Gate` ingress payload corruption (`Client → Gate → wire.encodeFrame`) — otherwise a Size-1 SDC cut-set where both Procs and all cluster nodes unanimously commit corrupted input bytes.
    - *Sensor pipeline (`sample()` / `samples()` / `now()`):* `GatePeer` messages run directly in `Gate` outside `procA`/`procB` DMR (protected on the wire by `XT_CHK_FRAME`, not dual-Proc; [doc/CLOCK.md](doc/CLOCK.md)). Checksum sensor payloads at the source before calling `sample()`, and apply timestamp outlier/sanity bounds inside WASM `step()` after `append()`.
-2. **Authenticated Command Outputs Bound to `(run, cmdSeq, requestId)`:** `step()` embeds `(requestId, run, cmdSeq, payload, checksum)` in its output buffer; callers of `append()` / `appendBatch()` verify both the checksum and that `(requestId, run, cmdSeq)` match the call.
-   - *Closes:* `Gate` egress payload corruption and `clientId` misrouting (`Gate → Client`) where no library verifier exists past `Gate`.
-3. **Application-Level Idempotency / Request Deduplication in WASM Memory:** Because duplicate `fwd_cmd` frames can execute twice at distinct `cmdSeq`s across the cluster ([doc/MONSTER.md](doc/MONSTER.md)), an input checksum alone does not prevent double-execution; deduplicate by `requestId` (e.g., a small ring buffer of recent IDs in WASM memory) when commands are not naturally idempotent.
-4. **Internal Cluster Integrity Pump (Recommended: `1 s` pump when idle):**
+2. **Authenticated Command Outputs:** `step()` embeds an application-level checksum (e.g., CRC32C / XXH3 / BLAKE3) in its output buffer; callers of `append()` / `appendBatch()` verify it before trusting the result.
+   - *Closes:* `Gate` egress payload corruption (`Gate → Client`) where no library verifier exists past `Gate`.
+3. **Internal Cluster Integrity Pump (Recommended: `1 s` pump when idle):**
    - MonsterXt hashes 100% of WASM linear memory on every command batch (`Apply::execute_inner`) and has **no separate background scrubber**.
    - While a control loop or workload is active (e.g., 10–100+ Hz), every batch automatically verifies all WASM RAM and continuously rotates `DB1` across the quorum.
    - During quiet/idle intervals, run an internal **pump**: **any node in the cluster** — the leader locally, or any follower forwarding through `gate.append(...)` — appends a lightweight no-op command on a timer whenever no real commands have executed for **`1 s`** (`~0.42%` of 1 core on 64 MiB server, `~0.33%` of 1 core on 4 MiB Pi). Because any member can contribute to the pump, it needs no external RF/base-station link and survives leader failover automatically.
    - See §3.4 for the full sensitivity comparison across `1 s`, `2 s`, `10 s`, `60 s`, and no pump.
-5. **Deterministic WASM Reactor Hygiene:**
-   - Keep all mutable state inside **exported linear memory** (snapshots/swaps cover linear memory only, not mutable WASM globals or tables; [doc/APPLY.md](doc/APPLY.md)).
-   - Size linear memory statically at compile/init time (post-init `memory.grow` is unsupported across repair swap; [doc/APPLY.md](doc/APPLY.md)).
-   - Use import-free reactors and return encoded error bytes for business errors rather than trapping (traps have no rollback and restart the member; [doc/APPLY.md](doc/APPLY.md)).
+4. **Deterministic WASM Reactor Hygiene:**
+   - Keep all mutable state inside **exported linear memory** (snapshots/swaps cover linear memory only, not mutable WASM globals or tables).
+   - Size linear memory statically at compile/init time (post-init `memory.grow` is unsupported across repair swap).
+   - Use import-free reactors and return encoded error bytes for business errors rather than trapping (traps have no rollback and restart the member).
    - Keep `quorum` configuration identical across all nodes.
 
 ### End-to-End Checksum & Fault-Boundary Map
 
 ```mermaid
 flowchart LR
-    Client["Client / Sensors / Internal Pump\n(Input & Output CRC +\nrun/cmdSeq/reqId)"]
+    Client["Client / Sensors / Internal Pump\n(Input & Output CRC)"]
     Gate["Gate (Single Process)\nOrders inputs, verifies ProcA vs ProcB\n(XT_CHK_FRAME = 8 B XXH3),\nforwards raw Apply frames unmodified,\nGatePeer RunClock & sample buffer"]
     PA["ProcA (Core 0, :memory: DB1a)\nEmits Payload"]
     PB["ProcB (Core 1, :memory: DB1b)\nEmits XXH3[0..7]"]
@@ -72,7 +66,7 @@ flowchart LR
     Gate -- "framePayload(A, B)" --> Peers
     Gate -- "framePayload(A, B)" --> Apply
     Apply -- "Raw verified frame\n(Procs verify XXH3 + outcomes\nvs digest_cmd via ramHash)" --> Gate
-    Gate -- "Verified by consumer\noutput CRC + run/cmdSeq" --> Client
+    Gate -- "Verified by consumer\noutput CRC" --> Client
 ```
 
 ---
@@ -81,12 +75,12 @@ flowchart LR
 
 ### 3.1 Fault Profiles & Parameters
 We evaluate two hardware profiles (rates per physical server-year), matching MonsterFt's baseline rates with disk rot set to zero:
-- **DRAM-Only Baseline:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year (1 in 100 server-years).
+- **DRAM-Only Baseline:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year (1 in 100 server-years, matching [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)).
 - **Full-Hardware Profile:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year + $\lambda_{\text{CPU-SDC}} = 1.0 \times 10^{-3}$ / server-year (1 in 1,000 server-years, mercurial-core field rate) + $\lambda_{\text{disk}} = 0$ (RAM-only) $\implies \lambda_{\text{Full}} = 1.1 \times 10^{-2}$ / server-year.
 
 ### 3.2 CPU Hashing Cost, Peak RAM (`4× DB1`), and Repair Latency $T_{\text{repair}}$
 Every command batch computes `XXH3-128` over the full WASM linear memory (`~15 GiB/s` on modern server CPUs, `~1.2 GiB/s` on Raspberry Pi Zero 2 W). During online repair:
-- **Donor peak RAM:** `Apply` pins a frozen WASM copy (`2×` WASM RAM) and each `Proc` directly serializes its `:memory:` DB1 into an immutable flat snapshot without retaining an intermediate backup SQLite handle (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`; [doc/repair/DB1.md](doc/repair/DB1.md)).
+- **Donor peak RAM:** `Apply` pins a frozen WASM copy (`2×` WASM RAM) and each `Proc` directly serializes its `:memory:` DB1 into an immutable flat snapshot without retaining an intermediate backup SQLite handle (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`).
 - **Sequential chunk transfer:** `Target` transfers `DB1` then WASM RAM one chunk of `repair.pages × 4 KiB` per round-trip (RAM chunks also round-trip `Gate ↔ Apply` for `stage_ram`), so `repair.pages` must stay large enough to keep total chunk RTTs small while staying well below `rpc_timeout = 0.3 × election_timeout` (`60 ms` default).
 
 | WASM RAM Tier & Config | Per-Batch Hash Time (Max Hz @ 50% 1c) | `1× DB1` (`keep = 500 / 1_000` avg) | Steady / Donor Peak RAM | Single Chunk RTT / `DB1::pin` | Est. $T_{\text{repair}}$ |
@@ -130,32 +124,44 @@ Because each pump tick appends 2 log entries (`CMD` + `SYNC`), an idle pump simu
 
 ## 4. Run Isolation & Online Repair Safety (`run` Nonce + `repair_begin`)
 
-Unlike disk-backed MonsterFt — where wiping all local files on an existing cluster member creates a blank-disk amnesia boundary — MonsterXt nodes restart with empty `:memory:` `DB1`s **by design** and remain immune to 5+ node Raft split-brain:
+MonsterXt nodes restart with empty `:memory:` `DB1`s **by design** and remain immune to 5+ node Raft split-brain:
 
-1. **Same-Run Vote Isolation (`run === null`):** A freshly restarted node boots with `run = null, term = 0, seq = -1`. Per [doc/RAFT.md](doc/RAFT.md), `voteRequest` enforces strict same-run matching: a node with `run = null` cannot grant votes to any candidate belonging to an active run `R`, and no member of run `R` will grant votes to an unattached (`run = null`) candidate.
+1. **Same-Run Vote Isolation (`run === null`):** A freshly restarted node boots with `run = null, term = 0, seq = -1`. `voteRequest` enforces strict same-run matching: a node with `run = null` cannot grant votes to any candidate belonging to an active run `R`, and no member of run `R` will grant votes to an unattached (`run = null`) candidate.
 2. **`repair_begin` Quorum Barrier on Rejoin:** The only way a restarted node `D` joins an active run `R` is via `RepairTarget`. Before leader `A` donates `DB1` + WASM RAM in term `T`, `A` commits a brand-new `repair_begin` entry at `(T, S)` on a quorum $M \subseteq \text{Nodes} \setminus \{D\}$ strictly *after* `D` dropped out of `R`. Any higher-term candidate `E` that previously received `D`'s vote in term $T' > T$ cannot contain `(T, S)`, so every node in quorum $M$ rejects `E`'s `vote_request` via Raft's log-completeness check. Two leaders can never be elected in $T'$ on run `R`.
 3. **Clean Fresh Run on Quorum Loss:** If a majority of nodes simultaneously lose RAM (e.g., power loss or unrecoverable quorum loss), they elect a leader with `run = null` and mint a fresh 64-bit random `run` nonce at `seq = 0` with a fresh WASM instance. Entries and outputs from different runs are never mixed.
 
 ---
 
-## 5. Planned & Deferred Items Carried Forward
+## 5. 2-Physical-Core CPU Pinning (Linux)
 
-### 5.1 Planned: 2-Physical-Core CPU Pinning for `procA` / `procB`
-- **Why it is required for Full-Hardware $10^{-11}$:** Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA` and `procB` can be scheduled onto the same defective physical core, every deterministic protocol path loses 2-Proc DMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes).
-- **Design requirements (2 distinct physical cores):**
-  - Pin `procA` and `procB` to **2 distinct physical cores** (distinct `(package_id, core_id)` via Linux `/sys/devices/system/cpu/cpu*/topology/`, never SMT/Hyper-Threading siblings of the same core).
-  - Guarantees at most 1 `Proc` runs on any defective core — preserving 100% runtime fail-stop detection at `Gate` (`procA` payload vs. `procB` `XT_CHK_FRAME`).
-  - Also ensures any single defective core overlaps at most 1 `Proc` with `Gate` or `Apply`, keeping `Apply`/`Proc`/`Gate` cross-checks independent.
-  - **Hardware fit:** Requires only 2 physical cores for `Proc`s (leaving 2 cores free for `Gate` + `Apply` + OS on a 4-core Raspberry Pi Zero 2 W). Linux production deployments enforce hard core affinity (`sched_setaffinity`, via a library API or supervising launcher); macOS/non-Linux dev environments gracefully omit pinning.
+### Why It Is Required for Full-Hardware $10^{-11}$
+- Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA` and `procB` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 2-Proc DMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes).
+- Pinning `procA` and `procB` onto **2 distinct physical cores** (2 physical cores only — never 1 shared core, and never SMT/Hyper-Threading siblings sharing a physical core) guarantees:
+  - At most **1** `Proc` runs on any defective core — preserving **100%** runtime fail-stop detection at `Gate` (`procA` payload vs. `procB` `XT_CHK_FRAME`).
+  - Any single defective core also overlaps at most 1 `Proc` with `Gate` or `Apply`, keeping `Apply`/`Proc`/`Gate` cross-checks independent.
 
-### 5.2 Deferred: Per-Chunk Repair Hash Verification & `repair_cancel` Reliability
-- **Locations:** [src/repair/repair-engine.js](src/repair/repair-engine.js), [src/repair/repair-target.js](src/repair/repair-target.js), [rust/src/repair/engine.rs](rust/src/repair/engine.rs), [rust/src/repair/target.rs](rust/src/repair/target.rs).
-- **Impact (Availability / Efficiency only — not Safety):**
-  - Repair chunk transfers do not verify per-chunk hashes in flight, so a transient donor read glitch aborts the full repair at final whole-image digest verification instead of retrying one chunk. (Whole-DB1 and whole-RAM `checkpointDigest` verification still catches any corruption before swap/install.)
-  - `repair_cancel` is fire-and-forget; if dropped on the wire, the leader can return `REPAIR_BUSY` until `repair.timeout` expires (`10 s` default).
-
-### 5.3 Deferred (Optional): Raft `PreVote`
-- Standard Raft `PreVote` (Ongaro §9.6) remains a nice-to-have standalone hardening against partitioned nodes incrementing cluster terms upon reconnect, though not required to meet $10^{-11}$ / server-year.
+### Operator Configuration (Outside the Library)
+- Because MonsterXt runs `Gate`, `procA`/`procB`, and `Apply` as separate OS processes launched by the operator or supervisor, Linux scheduler controls handle CPU affinity cleanly outside the library (avoiding platform-specific topology code and container cgroup conflicts, while fitting cleanly on 4-core edge boards such as the Raspberry Pi Zero 2 W as well as cloud servers; macOS and non-Linux dev setups simply skip pinning).
+- **1. Pick 2 distinct physical cores (`(SOCKET, CORE)` pairs):**
+  ```sh
+  lscpu -e=CPU,SOCKET,CORE,ONLINE
+  # Or inspect sysfs directly:
+  grep -H . /sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}
+  ```
+  - On non-SMT ARM64 hosts (e.g., AWS Graviton / `c8g`, Raspberry Pi Zero 2 W), each logical CPU is a distinct physical core (e.g., `0`, `1`).
+  - On x86_64 hosts with SMT/Hyper-Threading enabled, two logical CPUs share one `(SOCKET, CORE)` — pick one CPU from each of 2 **different** physical `CORE`s (never sibling threads of the same core).
+- **2. Pin each `Proc` process at launch (or via `sched_setaffinity`):**
+  - Wrap `procA` and `procB` with `taskset -c <cpu>` in your `Supervisor` `ChildSpec` or service launcher:
+    ```sh
+    taskset -c 0 /path/to/procA ...
+    taskset -c 1 /path/to/procB ...
+    ```
+  - Alternatively, call `sched_setaffinity(0, ...)` (e.g., via `libc` or the `core_affinity` crate) early in `procA` / `procB` `main()`, or combine container/cgroup `cpuset.cpus` (or systemd `CPUAffinity=`) with per-child `taskset`.
+- **3. Verify live affinity:**
+  ```sh
+  taskset -pc <proc_pid>
+  ps -eo pid,psr,comm
+  ```
 
 ---
 
@@ -170,15 +176,3 @@ Unlike disk-backed MonsterFt — where wiping all local files on an existing clu
 | **Wire Decoding** | `msgpackr` lacks `MAX_DEPTH` & pre-allocates `array32` ([doc/WIRE.md](doc/WIRE.md)) | `rmp_serde` enforces `MAX_DEPTH = 128`, caps pre-alloc, incremental encode bound | **Rust** |
 | **Fatal Error Ordering** | Clean (`close` → best-effort `ERR` → `on_error`) | Full parity (`close` → best-effort `ERR` → `on_error`) | Tie |
 | **Repair Deadlines & Clock** | Monotonic `Gate` clock (`hrtime.bigint()`) | Monotonic `tokio::time::Instant` everywhere + checked integer math | **Rust** |
-
----
-
-## 7. Documented `doc/` Notes Relevant to Operations
-
-These existing notes in [doc/](doc/) remain relevant operational constraints:
-- **Donor `4× DB1` memory peak during repair** ([doc/repair/DB1.md](doc/repair/DB1.md)) → keep `keep.target` compact (`500` default) and size host RAM for `4× DB1 + 2× WASM RAM + 16 MiB` sample buffer.
-- **WASM linear memory only, fixed size, no rollback on trap** ([doc/APPLY.md](doc/APPLY.md)) → store all mutable state in exported linear memory, avoid post-init `memory.grow`, and encode business errors as return bytes.
-- **`RunClock` & `sample()` bypass dual-Proc DMR** ([doc/CLOCK.md](doc/CLOCK.md)) → checksum safety-critical sensor payloads before `sample()` and validate/filter timestamps inside WASM `step()`.
-- **Duplicate `fwd_cmd` executes twice** ([doc/MONSTER.md](doc/MONSTER.md)) → handled by application-level idempotency in §2.
-- **No durability across full-quorum loss** ([doc/RAFT.md](doc/RAFT.md)) → intentional RAM-only contract; a new `run` starts cleanly at `seq = 1, idx = 0`.
-- **Target doesn't vote in repair & unbounded `repairRetired` sets** ([doc/repair/ENGINE.md](doc/repair/ENGINE.md)) → 3-node repair requires both healthy peers to agree; `repairRetired` grows slightly per repair nonce over long uptimes.

@@ -36,8 +36,8 @@ let supervisor_opts = monsterxt::supervisor::SupervisorOptions {
 
 Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
 - **Repair chunk & RPC budget:** `repair.pages = 128` transfers `512 KiB` per DB1 batch and WASM RAM chunk (`128` RAM chunks, `~13` DB1 chunks), well below the `64 MiB` `XT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single chunk transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `60 ms`), or repair RPCs will time out and retry whole chunks. On slower 100 Mbps / WiFi links (e.g., Raspberry Pi Zero 2 W), lower `repair.pages` to `64` (`256 KiB`, `~28 ms`/chunk).
-- **RAM growth during repair:** Donors pin a frozen copy of WASM linear memory in `Apply` (`2×` WASM RAM = `128 MiB`) and synchronously serialize an immutable DB1 snapshot in each `Proc` (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`, see [doc/repair/DB1.md](doc/repair/DB1.md)) until repair finishes or `repair.timeout` expires. Targets stage the incoming WASM image (`2×` WASM RAM) before swapping it in.
-- **Why `keep.target = 500, keep.trigger = 1,000` stays compact and fast:** Because MonsterXt is RAM-only, any restarted node starts with an empty `:memory:` DB1 and always recovers via online repair — never via Raft log catch-up. `keep.target` only needs to cover brief network/TCP blips on already-running followers. Keeping `keep.target = 500` absorbs standard LAN TCP reconnects and 3-step RTO backoff (`2.5 s` at `200` entries/s; `25 s` at `10 Hz`), keeps synchronous `DB1::pin()` pauses fast and well under `rpc_timeout` (no intermediate backup handle), and keeps full repair down to `~1.31 s` if a longer partition ever triggers `Code::RepairNoRepl`. Raising `keep.trigger = 1,000` prunes `500` entries every `500` user CMDs (`0.40%` of batches at 2 entries/batch, pushing prune pauses cleanly outside `p99` latency).
+- **RAM growth during repair:** Donors pin a frozen copy of WASM linear memory in `Apply` (`2×` WASM RAM = `128 MiB`) and synchronously serialize an immutable DB1 snapshot in each `Proc` (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`) until repair finishes or `repair.timeout` expires. Targets stage the incoming WASM image (`2×` WASM RAM) before swapping it in.
+- **Why `keep.target = 500, keep.trigger = 1,000` stays compact and fast:** Because MonsterXt is RAM-only, any restarted node starts with an empty `:memory:` DB1 and always recovers via online repair — never via Raft log catch-up. `keep.target` only needs to cover brief network/TCP blips on already-running followers. Keeping `keep.target = 500` absorbs standard LAN TCP reconnects and 3-step RTO backoff (`2.5 s` at `200` entries/s; `25 s` at `10 Hz`), keeps synchronous `DB1::pin()` pauses fast and well under `rpc_timeout` (no intermediate backup handle), and keeps full repair down to `~1.31 s` if a longer partition ever triggers `Code::RepairNoRepl`.
 - **Total memory budget:** Each node holds `2×` DB1 (`procA`, `procB`) + `1×` live WASM RAM (`apply`) + `Gate`'s sample buffer (`16 MiB` default). At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs + ~25% SQLite overhead), `keep = 500 / 1,000` (avg `750` entries, max `1,000`) is ≈ `9.2 MiB` avg (`≈ 12.2 MiB` max) per DB1 (`≈ 18.3 MiB` avg / `≈ 24.4 MiB` max across both Procs; `≈ 49 MiB` donor `4×` repair peak), putting steady-state memory at `≈ 98 MiB` and **donor repair peak at ≈ 193 MiB** (`128 MiB` peak WASM RAM + `≈ 49 MiB` donor `4×` DB1 + `16 MiB` sample buffer) — comfortably inside a **256–512 MiB** per-node RAM budget.
 
 ---
@@ -51,7 +51,7 @@ Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches
 | `election_timeout` | `200` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` (`60` ms) and `retryms = max(2, 0.1 × election_timeout)` (`20` ms). Raise when network RTT is high or scheduling pauses cause spurious elections. |
 | `append_timeout` | `500` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
 | `keep.target` | `500` | Entries kept after pruning (`>= 2`, or `0` in `Some(Retention { target: 0, .. })` / `None` to disable retention and ignore `trigger`). |
-| `keep.trigger` | `1_000` | Prune threshold; must be strictly greater than `target` when enabled. |
+| `keep.trigger` | `1,000` | Prune threshold; must be strictly greater than `target` when enabled. |
 | `repair.pages` | `128` | 4 KiB pages per DB1 donation batch and WASM RAM transfer chunk (`512 KiB`; must be `> 0`). |
 | `repair.timeout` | `10,000` ms | Total wall-clock budget per repair attempt; retries do not extend it (must be `> 0`). |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
@@ -69,7 +69,7 @@ Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `tick_interval` | `5` ms | Protocol clock cadence. |
+| `tick_interval` | `5` ms | Protocol clock cadence. Drives timers. Not throughput. |
 | `local_timeout` | `500` ms | Handshake/local RPC deadline to workers (`procA`/`B`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
 | `max_samples` | `1,024` | Maximum buffered leader clock samples (set `max_samples = 0` and `clock_sync_interval = 0` to disable clock sampling). |
@@ -109,7 +109,7 @@ Sizing notes for a 3-node 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches
 
 ## 2. Environment Variables
 
-Environment variables cover defaults kept out of the main option structs — most deployments don't need to change these. All `XT_*` integer variables must be positive (`>= 1`), except `XT_CHK_FRAME` / `XT_CHK_CMD` (`1..=16`) and `XT_IPC_POLL_US` (`>= 0`).
+Environment variables cover defaults kept out of the main option structs.
 
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
@@ -144,7 +144,7 @@ Environment variables cover defaults kept out of the main option structs — mos
 
 ## 4. Final Notes
 
-- **Application checksums & idempotency:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your WASM `step()` verify the input checksum and add a checksum (bound to `run`, `cmdSeq`, and request identity) to return values too. This library protects commands once appended, but what happens before `Gate` and on return values handed back to your caller is outside our control. Deduplicate by `requestId` in WASM state if duplicate `fwd_cmd` execution must be idempotent.
+- **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your WASM `step()` verify the input checksum and add a checksum to return values too. This library protects commands once appended, but what happens before `Gate`, and on return values handed back to your caller, is outside our control.
 - **Idle integrity pump:** MonsterXt hashes 100% of WASM linear memory on every command batch and has no separate background scrubber. For workloads that can sit idle with zero commands, run an internal **pump** — any node in the cluster (the leader locally, or any follower via `gate.append(...)`) appends a lightweight no-op command on a schedule whenever no real traffic has executed (recommended: **`1 s`** pump for 3-node clusters, costing `~0.4%` of 1 core on 64 MiB; **`1–60 s`** for 5-node clusters) so latent WASM RAM bit-flips are caught and cold `DB1` logs continue rotating. See [MODEL.md](MODEL.md) for the exact pump sensitivity numbers.
-- **2-physical-core CPU pinning (Linux):** To isolate `procA` and `procB` against deterministic single-core CPU ("mercurial core") defects across all Raft, `XXH3`, and `DB1` paths, pin `procA` and `procB` to **2 distinct physical cores** (never SMT/Hyper-Threading siblings of the same core). This fits cleanly on both cloud servers and 4-core edge boards such as the Raspberry Pi Zero 2 W. See [MODEL.md](MODEL.md) for details.
+- **2-physical-core CPU pinning (Linux):** To isolate `procA` and `procB` against deterministic single-core CPU ("mercurial core") defects pin each `Proc` process to a distinct physical core (never SMT/Hyper-Threading siblings of the same core). This fits cleanly on both cloud servers and 4-core edge boards such as the Raspberry Pi Zero 2 W. See [MODEL.md](MODEL.md) for details.
 - **Allocator (`mimalloc`):** On Linux the `monsterxt` library stays allocator-agnostic. We've found that production binaries benefit with `mimalloc`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.
