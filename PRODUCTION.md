@@ -136,7 +136,7 @@ Environment variables cover defaults kept out of the main option structs.
 | `Gate` | `GateEvent::Sync { ... }` | Result of command quorum verification: `cmd_seq`, `sync_seq`, `quorum`, `agree`, `disagree`, and `values` (`Some(Vec<Bytes>)` when quorum agrees with this node; `None` otherwise). |
 | `Gate` | `GateEvent::Clock(String)` | Run-relative synchronized clock became ready for the given run ID. |
 | `Gate` | `on_warn`, `on_error`, `GateEvent::Close` | Non-fatal transport/protocol warnings, fatal node errors (`Error::code`), and `Gate` shutdown. |
-| `Proc` / `Apply` | `on_warn`, `on_error`, `on_close` | Per-worker warnings and errors (see [rust/example2/](/rust/example2)). |
+| `Proc` / `Apply` | `on_warn`, `on_error`, `on_close` | Per-worker warnings and errors (see [rust/example2/](rust/example2/)). |
 | `TcpCluster` | `on_warn`, `on_error` | Connection/framing drops (`io::Error` via `on_warn`) and socket/listener failures (`io::Error` via `on_error`). |
 | `Supervisor` | `on_open`, `on_error`, `on_close` | New supervised `&Gate` ready, supervision/repair failure, and permanent stop. |
 
