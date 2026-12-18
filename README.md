@@ -7,8 +7,9 @@ a cluster of 3 nodes needs 2 to agree and nodes that disagree are repaired onlin
 
 MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
-called with `seq == 1 && idx == 0` at the right times. [MonsterFt Modeling](https://github.com/rhodey/MonsterFt/blob/main/MODEL.md) and [MonsterXt Modeling](MODEL.md)
-report error rates of 1 in 100 Billion server-years 🚨!! Watch live!
+called with `seq == 1 && idx == 0` at the right times. [Ft Modeling](https://github.com/rhodey/MonsterFt/blob/main/MODEL.md)
+and [Xt Modeling](MODEL.md) report error rates of 1 in 100 Billion server-years
+🚨!! Watch live!
 
 <a href="https://www.youtube.com/@americansmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
