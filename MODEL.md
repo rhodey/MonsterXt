@@ -4,7 +4,7 @@
 > MonsterXt separates **Integrity (Safety)** and **State Durability (Run Continuity)** from **Operational Availability** (analogous to AWS S3's 11-nines durability vs. 4–5-nines uptime):
 > - **Integrity (No Silent Data Corruption):** **`< 5e-15` / cluster-year** (`> 14 nines`, `> 1 in 200T` cluster-years; `< 1e-15` / server-year) for both **5-node** and **3-node** clusters.
 > - **State Durability (Run Continuity — No Unrecoverable Quorum Loss):**
->   - **5-Node ECC Cluster (Primary):** Exceeds **`1 in 100 Billion` ($10^{-11}$) cluster-years** by wide margins across every workload — **`3.11e-19` (`1 in 3.2Qi` clus-yr)** active on 1 Gbps LAN, **`6.97e-19` (`1 in 1.4Qi`)** idle with `1 s` pump, and **`1.55e-13`–`2.48e-12` (`1 in 6.4T`–`404B` clus-yr)** even under persistent single-core CPU defects requiring a **6–24 hr** hardware replacement.
+>   - **5-Node ECC Cluster (Primary):** Exceeds **`1 in 100 Billion` ($10^{-11}$) cluster-years** by wide margins across every workload — **`3.11e-19` (`1 in 3.2Qi` clus-yr)** active on 1 Gbps LAN, **`6.97e-19` (`1 in 1.4Qi`)** idle with `1 s` pump, and **`3.10e-13`–`4.95e-12` (`1 in 3.2T`–`202B` clus-yr)** even under persistent single-core CPU defects requiring a **6–24 hr** serial hardware replacement.
 >   - **3-Node ECC Cluster:** Reaches **`4.48e-11` (`1 in 22.3B` clus-yr; `1 in 67B` srv-yr)** active on 1 Gbps LAN and **`2.69e-11` (`1 in 37.2B` clus-yr; `1 in 112B` srv-yr)** on 10 Gbps LAN against transient hardware faults (`1 in 15.0B` idle with `1 s` pump). Under persistent single-core CPU defects requiring a **6–24 hr** swap, the 2 surviving hosts stay online at `1 in 22M`–`5.5M` clus-yr (clean fresh `run` on a second fault, never silent corruption).
 > - **Operational Availability (Uptime):** Follower faults and restarts are masked online with no write pause, and leader faults recover via a brief leader election (`~100 ms` default, tunable to `~50 ms` on dedicated low-jitter LANs) without resetting the run; end-to-end uptime is governed by network redundancy and operations (typically 4–5 nines) rather than the State Durability floor.
 
@@ -22,9 +22,9 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 | **State Durability — Active 100 Hz, 1 Gbps LAN** *(transient HW)* | **`3.11e-19`** *(1 in 3.2Qi clus-yr)* | **`4.48e-11`** *(1 in 22.3B clus-yr; `1.49e-11`/srv-yr)* | `1.0e-11` *(1 in 100B)* |
 | **State Durability — Active 100 Hz, 10 Gbps LAN** *(transient HW)* | **`1.16e-19`** *(1 in 8.6Qi clus-yr)* | **`2.69e-11`** *(1 in 37.2B clus-yr; `8.95e-12`/srv-yr)* | `1.0e-11` *(1 in 100B)* |
 | **State Durability — Idle + `1 s` Pump** *(1 Gbps LAN, transient HW)* | **`6.97e-19`** *(1 in 1.4Qi clus-yr)* | **`6.67e-11`** *(1 in 15.0B clus-yr)* | `1.0e-11` *(1 in 100B)* |
-| **State Durability — Persistent CPU Core (`6 hr` swap)** | **`1.55e-13`** *(1 in 6.4T clus-yr — 64× better)* | `4.52e-08` *(1 in 22.1M clus-yr)* | `1.0e-11` *(1 in 100B)* |
-| **State Durability — Persistent CPU Core (`12 hr` swap)** | **`6.20e-13`** *(1 in 1.6T clus-yr — 16× better)* | `9.04e-08` *(1 in 11.1M clus-yr)* | `1.0e-11` *(1 in 100B)* |
-| **State Durability — Persistent CPU Core (`24 hr` swap)** | **`2.48e-12`** *(1 in 404B clus-yr — 4× better)* | `1.81e-07` *(1 in 5.5M clus-yr)* | `1.0e-11` *(1 in 100B)* |
+| **State Durability — Persistent CPU Core (`6 hr` serial swap)** | **`3.10e-13`** *(1 in 3.2T clus-yr — 32× better)* | `4.52e-08` *(1 in 22.1M clus-yr)* | `1.0e-11` *(1 in 100B)* |
+| **State Durability — Persistent CPU Core (`12 hr` serial swap)** | **`1.24e-12`** *(1 in 807B clus-yr — 8× better)* | `9.04e-08` *(1 in 11.1M clus-yr)* | `1.0e-11` *(1 in 100B)* |
+| **State Durability — Persistent CPU Core (`24 hr` serial swap)** | **`4.95e-12`** *(1 in 202B clus-yr — 2× better)* | `1.81e-07` *(1 in 5.5M clus-yr)* | `1.0e-11` *(1 in 100B)* |
 | **Operational Availability** *(Leader elections, network/ops)* | Ops-bound *(typically 4–5 nines)* | Ops-bound *(typically 3–4 nines)* | Separate from durability |
 
 *(See §3.3 for **8 MiB** and **256 MiB** ECC tiers, and §3.4 for idle pump sensitivity across `1 s`, `2 s`, `10 s`, `60 s`, and no pump.)*
@@ -32,7 +32,7 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 **Why State Durability ≠ Operational Availability (and how 5-node vs. 3-node compare):**
 - **Integrity (Safety — SDC):** Both **5-node** and **3-node** clusters exceed $10^{-11}$ / cluster-year by $> 3$ orders of magnitude under the independent-component fault model (excluding common-mode kernel, uncore, and shared-`.text` faults) with 3-physical-core pinning (`XT_CHK_FRAME = 8` B collision $\sim 6.0\times 10^{-22}$ / srv-yr, `XT_CHK_CMD = 16` B collision $< 10^{-38}$, `≥ 64`-bit app checksum on Gate ingress/egress $\sim 10^{-26}$, and independent simultaneous multi-node identical corruption $< 10^{-20}$).
 - **State Durability (Run Continuity — `REPAIR_NO_QUORUM` → fresh `run`):**
-  - A **5-node cluster ($f = 2$)** scales as $60\lambda^3 T_{\text{repair}}^2$ per cluster-year during serial single-donor repair and $30\lambda^3 T_{\text{dwell}}^2$ (or $40\lambda^3 (T_{\text{pump}}/2)^2$ under synchronized periodic pump ticks) during parallel latent dwell. Because 4 healthy nodes remain after any single failure, 5-node absorbs both transient soft errors and `6–24 hr` persistent hardware replacements while staying **4× to 100M× better than $10^{-11}$ / cluster-year**.
+  - A **5-node cluster ($f = 2$)** scales as $60\lambda^3 T_{\text{repair}}^2$ per cluster-year during serial single-donor repair and $30\lambda^3 T_{\text{dwell}}^2$ (or $40\lambda^3 (T_{\text{pump}}/2)^2$ under synchronized periodic pump ticks) during parallel latent dwell. Because 4 healthy nodes remain after any single failure, 5-node absorbs both transient soft errors and `6–24 hr` persistent hardware replacements while staying **2× to 100M× better than $10^{-11}$ / cluster-year**.
   - A **3-node cluster ($f = 1$)** scales as $6\lambda^2 T_{\text{vuln}}$ per cluster-year. Because MonsterXt has zero disk rot, hashes 100% of WASM RAM on every batch, keeps compact in-memory `DB1` (`~9.54 MiB`), and finishes full online repairs in `~0.87–1.65 s`, 3-node transient-fault durability is **~10,000× stronger than disk-backed MonsterFt** — landing in the **tens of billions of cluster-years** (`1 in 22.3B`–`37.2B` active, `1 in 15.0B` steady idle). When a persistent single-core CPU defect takes 1 node offline, the 2 surviving hosts keep the cluster online, and State Durability during the swap window is governed by host replacement `MTTR_HW` (`1 in 22M`–`5.5M` clus-yr at `6–24 hr`).
 - **Operational Availability:** Follower faults and restarts incur no write pause; brief write pauses during leader elections (`~100 ms` under defaults; tunable to `~50 ms` on dedicated low-jitter LANs via `election_timeout = 50`, `append_timeout = 150`, and `tick_interval = 2 ms`) or network blips affect *uptime* (4–5 nines) without endangering *run continuity* or *integrity*. The `1 s` idle pump is strictly a **state durability** control — it bounds how long a latent bit flip can sit undetected in WASM RAM or cold `DB1` during quiet intervals.
 
@@ -120,14 +120,17 @@ Solved with exact rational CTMCs separating **WASM RAM** (verified every batch o
 | **256 MiB Server — Active 30 Hz (10 Gbps LAN)** | `1.58 s` | **`2.92e-19`** *(1 in 3.4Qi)* | `3.65e-11` *(1 in 27.4B)* | **`4.35e-11`** *(1 in 23.0B)* |
 | **256 MiB Server — Steady / Post-Burst Idle + `1 s` Pump (1 Gbps)** | `4.00 s` / `4.10 s` | **`1.61e-18`** / **`2.05e-17`** *(1 in 621Q / 48.8Q)* | `8.99e-11` / `2.72e-10` | `1.07e-10` / `3.07e-10` *(1 in 9.3B / 3.3B)* |
 
-#### B. ECC Linux Servers — Persistent Mercurial CPU-Core Defects (`MTTR_HW` Host Replacement)
-Because `procA` and `procB` are pinned to fixed physical cores (§5), a persistent single-core hardware defect (`1.0e-3` / srv-yr) keeps that node down until the host is replaced (`MTTR_HW`). The remaining `N - 1` healthy nodes keep the cluster online (`4` survivors on 5-node, `2` survivors on 3-node):
+#### B. ECC Linux Servers — Persistent Mercurial CPU-Core Defects (`MTTR_HW` Serial Host Replacement)
+Because `procA`, `procB`, and `Gate` are pinned to fixed physical cores (§5), a persistent single-core hardware defect (`1.0e-3` / srv-yr) keeps that node down until the host is replaced (`MTTR_HW`, modeled conservatively as **serial** replacement — one host swapped at a time). The remaining `N - 1` healthy nodes keep the cluster online (`4` survivors on 5-node, `2` survivors on 3-node):
 
-| Hardware Replacement `MTTR_HW` *(64 MiB Active 100 Hz, 1 Gbps, Full HW)* | **5-Node Cluster** *(clus-yr)* | 5-Node *(srv-yr)* | **3-Node Cluster** *(clus-yr)* | 3-Node *(srv-yr)* |
+| Hardware Replacement `MTTR_HW` *(64 MiB Active 100 Hz, 1 Gbps, Full HW, serial swap)* | **5-Node Cluster** *(clus-yr)* | 5-Node *(srv-yr)* | **3-Node Cluster** *(clus-yr)* | 3-Node *(srv-yr)* |
 | :--- | :--- | ---: | :--- | ---: |
-| **`6 hours`** *(same-day replacement)* | **`1.55e-13`** *(1 in 6.4T clus-yr — 64× better)* | `3.10e-14` | `4.52e-08` *(1 in 22.1M clus-yr)* | `1.51e-08` |
-| **`12 hours`** *(half-day replacement)* | **`6.20e-13`** *(1 in 1.6T clus-yr — 16× better)* | `1.24e-13` | `9.04e-08` *(1 in 11.1M clus-yr)* | `3.01e-08` |
-| **`24 hours`** *(next-day replacement)* | **`2.48e-12`** *(1 in 404B clus-yr — 4× better)* | `4.96e-13` | `1.81e-07` *(1 in 5.5M clus-yr)* | `6.03e-08` |
+| **`6 hours`** *(same-day replacement)* | **`3.10e-13`** *(1 in 3.2T clus-yr — 32× better)* | `6.20e-14` | `4.52e-08` *(1 in 22.1M clus-yr)* | `1.51e-08` |
+| **`12 hours`** *(half-day replacement)* | **`1.24e-12`** *(1 in 807B clus-yr — 8× better)* | `2.48e-13` | `9.04e-08` *(1 in 11.1M clus-yr)* | `3.01e-08` |
+| **`24 hours`** *(next-day replacement)* | **`4.95e-12`** *(1 in 202B clus-yr — 2× better)* | `9.91e-13` | `1.81e-07` *(1 in 5.5M clus-yr)* | `6.03e-08` |
+
+**Persistent DIMM & Whole-Server Hardware AFR Sensitivity (RAM-Only Hosts):**
+- Because MonsterXt is RAM-only, a persistent bad DIMM (`30%–50%` of ECC DRAM errors = `0.4%–0.6% / yr` combined with CPU) or an outright whole-server failure (`2%–3% / yr` PSU/NIC/motherboard AFR) also removes a replica for `MTTR_HW`. Under serial swaps, `0.4%–0.6% / yr` persistent CPU+DIMM puts 5-node durability at `1 in 202B`–`90B` (`6 hr`) and `1 in 12.6B`–`5.6B` (`24 hr`). Including `2%–3% / yr` whole-server hardware AFR under `6–24 hr` serial manual swaps places 5-node in `1 in 3.0B`–`987M` (`6 hr`) to `1 in 185M`–`62M` (`24 hr`); deployments needing 11-nines continuity across manual whole-server swaps can use a **7-node cluster** (`1 in 14.9T`–`3.3T` at `6 hr`, `1 in 233B`–`52B` at `24 hr` serial).
 
 *(Legend: `M` = million / `1e6`, `B` = billion / `1e9`, `T` = trillion / `1e12`, `Q` = quadrillion / `1e15`, `Qi` = quintillion / `1e18`.)*
 
