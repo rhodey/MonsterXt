@@ -32,7 +32,7 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 **Why State Durability ≠ Operational Availability (and how 5-node vs. 3-node compare):**
 - **Integrity (Safety — SDC):** Both **5-node** and **3-node** clusters exceed $10^{-11}$ / cluster-year by $> 3$ orders of magnitude under independent hardware faults + 2-physical-core pinning (`XT_CHK_FRAME = 8` bytes yields a single-fault false-negative escape rate of $\sim 1.1\times 10^{-2} \times 2^{-64} \approx 6.0\times 10^{-22}$ / server-year; `XT_CHK_CMD = 16` bytes is 128-bit).
 - **State Durability (Run Continuity — `REPAIR_NO_QUORUM` → fresh `run`):**
-  - A **5-node cluster ($f = 2$)** scales as $60\lambda^3 T_{\text{repair}}^2$ per cluster-year during serial single-donor repair and $30\lambda^3 T_{\text{dwell}}^2$ (or $40\lambda^3 (T_{\text{pump}}/2)^2$ under synchronized periodic pump ticks) during parallel latent dwell. Because 4 healthy nodes remain after any single failure, 5-node absorbs both transient soft errors and `6–24 hr` persistent hardware replacements while staying **4× to $10^8\times$ better than $10^{-11}$ / cluster-year**.
+  - A **5-node cluster ($f = 2$)** scales as $60\lambda^3 T_{\text{repair}}^2$ per cluster-year during serial single-donor repair and $30\lambda^3 T_{\text{dwell}}^2$ (or $40\lambda^3 (T_{\text{pump}}/2)^2$ under synchronized periodic pump ticks) during parallel latent dwell. Because 4 healthy nodes remain after any single failure, 5-node absorbs both transient soft errors and `6–24 hr` persistent hardware replacements while staying **4× to 100M× better than $10^{-11}$ / cluster-year**.
   - A **3-node cluster ($f = 1$)** scales as $6\lambda^2 T_{\text{vuln}}$ per cluster-year. Because MonsterXt has zero disk rot, hashes 100% of WASM RAM on every batch, keeps compact in-memory `DB1` (`~9.54 MiB`), and finishes full online repairs in `~0.87–1.65 s`, 3-node transient-fault durability is **~10,000× stronger than disk-backed MonsterFt** — landing in the **tens of billions of cluster-years** (`1 in 22.3B`–`37.2B` active, `1 in 15.0B` steady idle). When a persistent single-core CPU defect takes 1 node offline, the 2 surviving hosts keep the cluster online, and State Durability during the swap window is governed by host replacement `MTTR_HW` (`1 in 22M`–`5.5M` clus-yr at `6–24 hr`).
 - **Operational Availability:** Follower faults and restarts incur no write pause; brief write pauses during leader elections (`~100 ms` under defaults; tunable to `~50 ms` on dedicated low-jitter LANs via `election_timeout = 50`, `tick_interval = 2 ms`, and `repair.pages = 64–128` or 10 Gbps LAN) or network blips affect *uptime* (4–5 nines) without endangering *run continuity* or *integrity*. The `1 s` idle pump is strictly a **state durability** control — it bounds how long a latent bit flip can sit undetected in WASM RAM or cold `DB1` during quiet intervals.
 
@@ -91,7 +91,7 @@ We evaluate independent **ECC Linux servers** using the same baseline rates and 
 Every command batch computes `XXH3-128` over the full WASM linear memory (`~15 GiB/s` on modern server CPUs). We model `10,000 CMD/s` (`100` batches/s × `100` CMDs/batch at `128 B/CMD` → `12.8 KiB` per `CMD` batch, `6.4 KiB/entry` average with `SYNC`s; `keep = 1_000 / 1_500`, avg `1,250` entries, max `1,500` entries → `~9.54 MiB` avg / `~11.4 MiB` max per `DB1`, i.e., `10` chunks avg at `repair.pages = 256` = `1 MiB`/chunk). During online repair:
 - **Donor peak RAM:** `Apply` pins a frozen WASM copy (`2×` WASM RAM) and each `Proc` directly serializes its `:memory:` DB1 into an immutable flat snapshot without retaining an intermediate backup SQLite handle (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`, `~45.8 MiB` peak).
 - **Cooperative donor hashing:** While a repair snapshot is pinned in `Apply`, `execute_inner` streams `XXH3-128` in `4 MiB` chunks and yields cooperatively so `RepairRamRead` requests complete with `< 0.3 ms` queueing delay (zero overhead when no repair is active).
-- **Sequential chunk transfer & end-to-end $T_{\text{vuln}}$:** `Target` transfers `DB1` then WASM RAM one chunk of `repair.pages × 4 KiB` per round-trip (`8×` local IPC hops across `64 KiB` `shmem` rings per RAM chunk). $T_{\text{vuln}}$ below includes **all** real recovery phases: `Supervisor` kill/reap + `restart_delay = 25 ms` + 3 child spawns + Cranelift WASM compilation + initial `memory_hash()` + TCP reconnect + heartbeat wait + `repair_begin` commit/pin/vote + sequential `DB1` & RAM transfer + `ProtocolStore::install` (deserialize + re-serialize hash check) + `Apply` swap + post-install log catch-up.
+- **Sequential chunk transfer & end-to-end vulnerability window ($T_{\text{vuln}}$):** `Target` transfers `DB1` then WASM RAM one chunk of `repair.pages × 4 KiB` per round-trip (`8×` local IPC hops across `64 KiB` `shmem` rings per RAM chunk). $T_{\text{vuln}}$ below includes **all** real recovery phases: `Supervisor` kill/reap + `restart_delay = 25 ms` + 3 child spawns + Cranelift WASM compilation + initial `memory_hash()` + TCP reconnect + heartbeat wait + `repair_begin` commit/pin/vote + sequential `DB1` & RAM transfer + `ProtocolStore::install` (deserialize + re-serialize hash check) + `Apply` swap + post-install log catch-up.
 
 | WASM RAM Tier & Config (ECC Linux, `100` CMDs/batch @ `128 B/CMD`) | Per-Batch Hash Time (Max Hz @ 50% 1c) | `1× DB1` Avg (`keep`) | Steady / Donor Peak RAM *(incl. `16 MiB` sample buf)* | Single Chunk RTT *(vs. `rpc_timeout`)* | Est. End-to-End $T_{\text{vuln}}$ *(1 Gbps / 10 Gbps)* |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -103,7 +103,7 @@ Every command batch computes `XXH3-128` over the full WASM linear memory (`~15 G
 
 ### 3.3 Exact Two-Class CTMC State Durability (`REPAIR_NO_QUORUM` / Run Reset)
 
-Solved with exact rational CTMCs separating **WASM RAM** (verified every batch or pump tick), **cold retained `DB1`** (rotated in $T_{\text{rotate}} = N_{\text{avg}} / \text{entry\_rate}$ with $N_{\text{avg}} = 1{,}250$ under `keep = 1_000 / 1_500`, with the exact 50% leader-donation impact factor on $N=3$ since only the leader runs `RepairDb1::pin()`), and **immediate active faults** (10% DRAM + 100% CPU-SDC). All values are **per cluster-year** (divide by $N$ for per-server-year):
+Solved with exact rational CTMCs separating **WASM RAM** (verified every batch or pump tick), **cold retained `DB1`** (rotated in $T_{\text{rotate}} = N_{\text{avg}} / \lambda_{\text{entry}}$ with $N_{\text{avg}} = 1250$ under `keep = 1_000 / 1_500`, with the exact 50% leader-donation impact factor on $N=3$ since only the leader runs `RepairDb1::pin()`), and **immediate active faults** (10% DRAM + 100% CPU-SDC). All values are **per cluster-year** (divide by $N$ for per-server-year):
 
 #### A. ECC Linux Servers — Transient Hardware Faults (`T_vuln` Software Repair)
 
@@ -129,7 +129,7 @@ Because `procA` and `procB` are pinned to fixed physical cores (§5), a persiste
 | **`12 hours`** *(half-day replacement)* | **`6.20e-13`** *(1 in 1.6T clus-yr — 16× better)* | `1.24e-13` | `9.04e-08` *(1 in 11.1M clus-yr)* | `3.01e-08` |
 | **`24 hours`** *(next-day replacement)* | **`2.48e-12`** *(1 in 404B clus-yr — 4× better)* | `4.96e-13` | `1.81e-07` *(1 in 5.5M clus-yr)* | `6.03e-08` |
 
-*(Legend: `M` = million $10^6$, `B` = billion $10^9$, `T` = trillion $10^{12}$, `Q` = quadrillion $10^{15}$, `Qi` = quintillion $10^{18}$.)*
+*(Legend: `M` = million / `1e6`, `B` = billion / `1e9`, `T` = trillion / `1e12`, `Q` = quadrillion / `1e15`, `Qi` = quintillion / `1e18`.)*
 
 ### 3.4 Idle Pump Sensitivity (64 MiB Defaults, `10,000 CMD/s` @ `128 B/CMD`, `keep = 1_000 / 1_500`, 1 Gbps LAN, Full HW Transient)
 
@@ -143,7 +143,7 @@ Each pump tick appends 2 lightweight entries (`CMD` + `SYNC`), verifying 100% of
 | **`60 s` Pump** *(lightweight 5-node option)* | `30 s` / `10.4 hr` | `0.01%` | **`8.42e-16`** / **`5.04e-13`** *(1 in 1.2Q / 2.0T)* | `1.96e-09` / `4.10e-08` *(1 in 509M / 24.4M)* |
 | **No Pump** *(24 hr completely quiescent)* | `12 hr` / `∞` | `0%` | `5.02e-11` *(1 in 19.9B)* | `8.14e-07` *(1 in 1.2M)* |
 
-*(Note: Synchronized periodic pump ticks across all 5 nodes increase the 3-node simultaneous-dwell rate by $4/3\times$ [+33%] over independent exponential checks — negligible relative to 5-node's 6–8 orders of magnitude margin.)*
+*(Note: Synchronized periodic pump ticks across all 5 nodes increase the 3-node simultaneous-dwell rate by `4/3×` [+33%] over independent exponential checks — negligible relative to 5-node's 6–8 orders of magnitude margin.)*
 
 ---
 
