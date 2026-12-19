@@ -117,10 +117,10 @@ Environment variables cover defaults kept out of the main option structs.
 | `XT_CHK_FRAME` | `8` | Wire | Frame checksum width in bytes (`1..=16`). |
 | `XT_CHK_CMD` | `16` | Wire | Command and state digest checksum width in bytes (`1..=16`). |
 | `XT_NET_MAX_CONNECTIONS` | `64` | `TcpCluster` | Maximum concurrent inbound TCP connections accepted per node. |
-| `XT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 8-byte checksummed length header has started arriving. |
+| `XT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Per-read idle timeout in milliseconds while receiving a TCP frame body after its 8-byte checksummed header has been read. |
 | `XT_MAX_INBOX` | `1,024` | `Gate` | Maximum pending messages and client operations queued on `Gate`. |
 | `XT_MAX_WAITERS` | `1,024` | `Gate` | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
-| `XT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
+| `XT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::SendError` capacity rejection above limit). |
 | `XT_MAX_REQUESTS` | `1,024` | `Engine` | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
 | `XT_IPC_POLL_US` | `0` | Linux `shmem-ipc` | Cooperative reply poll window in microseconds before sleeping (set e.g. `XT_IPC_POLL_US=60` for low-latency Linux). |
 
