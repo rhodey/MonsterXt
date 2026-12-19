@@ -977,6 +977,7 @@ pub const SuperSlot = struct {
     last_child_pid: sys.pid_t = 0,
     pgroup_wait_since_ms: u64 = 0,
     crash_streak: u8 = 0,
+    ft_first_ever: bool = false,
 };
 
 pub fn isFtSlotReadyForUdp(slots: []const SuperSlot, spawned_pids: []const sys.pid_t, ft_idx: usize) bool {
@@ -986,6 +987,15 @@ pub fn isFtSlotReadyForUdp(slots: []const SuperSlot, spawned_pids: []const sys.p
         }
     }
     return false;
+}
+
+pub fn setFtSlotFirstEver(slots: []SuperSlot, ft_idx: usize, val: bool) void {
+    for (slots) |*slot| {
+        if (std.mem.eql(u8, slot.kind, "ft") and slot.idx == ft_idx) {
+            slot.ft_first_ever = val;
+            return;
+        }
+    }
 }
 
 pub const SUPER_PGROUP_WAIT_CAP_MS: u64 = 2_500;
@@ -1057,6 +1067,7 @@ fn spawnSuperNode(
     child_bin: []const u8,
     extra_flag: []const u8,
     extra_val: []const u8,
+    first_ever: bool,
     bridge_bind_port: u16,
     out_target_port: u16,
     tcp_base_port: u16,
@@ -1090,6 +1101,9 @@ fn spawnSuperNode(
         "--listen-tcp",    lt,
         "--parent-fd",     pf,
     });
+    if (first_ever) {
+        try argv.append(alloc, "--first-ever");
+    }
 
     var p_count: usize = 0;
     for (NODE_IDS, 0..) |peer_id, p_idx| {
@@ -1563,6 +1577,7 @@ pub fn main(init: std.process.Init) !void {
                 slot.child_bin,
                 slot.extra_flag,
                 slot.extra_val,
+                false,
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
@@ -1599,6 +1614,7 @@ pub fn main(init: std.process.Init) !void {
                 .bridge_bind_port = @intCast(49201 + idx),
                 .out_target_port = BRIDGE_FT_PORT,
                 .tcp_base_port = 33401,
+                .ft_first_ever = true,
             };
             const pid: sys.pid_t = spawnSuperNode(
                 alloc,
@@ -1610,6 +1626,7 @@ pub fn main(init: std.process.Init) !void {
                 slot.child_bin,
                 slot.extra_flag,
                 slot.extra_val,
+                slot.ft_first_ever,
                 slot.bridge_bind_port,
                 slot.out_target_port,
                 slot.tcp_base_port,
@@ -2132,9 +2149,13 @@ pub fn main(init: std.process.Init) !void {
                         slot.hb_seen_this_tick = true;
                         slot.silent_ticks = 0;
                         slot.gate_open = m.gate_open;
+                        if (m.gate_open) {
+                            slot.ft_first_ever = false;
+                        }
                         if (std.mem.eql(u8, k, "ft") and ft_wipe_pending[slot.idx]) {
                             ft_wipe_pending[slot.idx] = false;
-                            sendJson(ft_udp, cfg.ft_addrs[slot.idx], "{{\"type\":\"wipe_sqlite\",\"restart_ms\":500}}", .{});
+                            slot.ft_first_ever = true;
+                            sendJson(ft_udp, cfg.ft_addrs[slot.idx], "{{\"type\":\"wipe_sqlite\",\"restart_ms\":500,\"first_ever\":true}}", .{});
                             ft_node_notes[slot.idx].set("wipe-recovery", t, 8000);
                             logLine("[demo] Delivered deferred FT_RECOVERY_WIPE to respawned ft-{s}", .{slot.id});
                             hud_dirty = true;
@@ -2860,6 +2881,7 @@ pub fn main(init: std.process.Init) !void {
                     slot.child_bin,
                     slot.extra_flag,
                     slot.extra_val,
+                    slot.ft_first_ever,
                     slot.bridge_bind_port,
                     slot.out_target_port,
                     slot.tcp_base_port,
@@ -3064,8 +3086,9 @@ pub fn main(init: std.process.Init) !void {
                         for (cfg.ft_addrs, 0..) |addr, f_idx| {
                             if (isFtSlotReadyForUdp(super_slots[0..super_slot_count], spawned.items, f_idx)) {
                                 ft_wipe_pending[f_idx] = false;
+                                setFtSlotFirstEver(super_slots[0..super_slot_count], f_idx, true);
                                 const delay_ms: u64 = 500 + f_idx * 1200;
-                                sendJson(ft_udp, addr, "{{\"type\":\"wipe_sqlite\",\"restart_ms\":{d}}}", .{delay_ms});
+                                sendJson(ft_udp, addr, "{{\"type\":\"wipe_sqlite\",\"restart_ms\":{d},\"first_ever\":true}}", .{delay_ms});
                                 ft_node_notes[f_idx].set("wipe-recovery", t, 8000);
                             } else {
                                 ft_wipe_pending[f_idx] = true;

@@ -193,6 +193,15 @@ Requires both Procs to agree on every output before releasing any.
 
 no findings
 
+## `_nextTimems`
+
+Computes monotonic elapsed milliseconds for ordered inputs, rejecting clock
+regressions and oversized steps.
+
+### findings
+
+no findings
+
 ## `_schedulePump`
 
 Schedules ordered processing of queued inputs.

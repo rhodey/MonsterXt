@@ -326,7 +326,7 @@ fn one_way_commit_waits_for_local_data_and_a_periodic_heartbeat_recovers_its_los
 fn leader_accepts_higher_term_err_from_peer_with_null_run() {
     let mut a = Protocol::new(&["a", "b", "c"], Options::default());
     a.leader();
-    let beats = a.at(a.now + 30);
+    let beats = a.at(a.now + 60);
     let beat = rpc(&beats, "b", "append");
     let cid = beat.cid().unwrap();
     let old_term = a.status.as_ref().unwrap().term;
@@ -482,6 +482,9 @@ fn vote_request_enforces_same_run_log_freshness_and_repair_needed_null_run() {
             ..
         }
     ));
+    // While donor `a` is live, unattached `b` cannot disrupt repair; once donor goes silent,
+    // `r` can vote with `b` to form a fresh run.
+    r.now += 100;
     let allow_fresh = r.peer(
         "b",
         None,
@@ -644,5 +647,146 @@ fn non_leader_higher_term_vote_preserves_election_deadline() {
     assert!(matches!(
         rpc(&election, "a", "vote_request"),
         Rpc::VoteRequest { term: 3, .. }
+    ));
+}
+
+#[test]
+fn cross_run_vote_request_does_not_bump_active_leader_term() {
+    let mut a = Protocol::new(&["a", "b", "c"], Options::default());
+    let votes = a.at(300);
+    let vote = rpc(&votes, "b", "vote_request");
+    a.peer(
+        "b",
+        None,
+        Rpc::Vote {
+            cid: vote.cid().unwrap(),
+            term: 1,
+            vote_granted: true,
+        },
+    );
+    assert_eq!(
+        a.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Leader
+    );
+    assert_eq!(a.status.as_ref().unwrap().term, 1);
+    assert!(a.status.as_ref().unwrap().run.is_some());
+
+    // Partitioned unattached node (run = None) with a runaway term must not step down active leader.
+    let reply = a.peer(
+        "c",
+        None,
+        Rpc::VoteRequest {
+            cid: 99,
+            term: 50,
+            term_p: -1,
+            seq_p: -1,
+        },
+    );
+    assert_eq!(
+        a.status.as_ref().unwrap().state,
+        monsterxt::protocol::State::Leader
+    );
+    assert_eq!(a.status.as_ref().unwrap().term, 1);
+    assert!(matches!(
+        rpc(&reply, "c", "vote"),
+        Rpc::Vote {
+            term: 1,
+            vote_granted: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn repairing_target_ignores_unattached_votes_while_donor_is_live() {
+    let mut c = Protocol::new(&["c", "a", "b", "d", "e"], Options::default());
+    let active_run = "0123456789abcdef".to_string();
+    c.now = 10;
+    let out = c.peer(
+        "a",
+        Some(active_run.clone()),
+        Rpc::Append {
+            cid: 1,
+            term: 3,
+            seq_p: 1,
+            term_p: 3,
+            commit_seq: 1,
+            repair_required: true,
+            run_active: true,
+            data: None,
+            repl_cancelled: Some(false),
+        },
+    );
+    assert!(matches!(
+        rpc(&out, "a", "repair_request"),
+        Rpc::RepairRequest { .. }
+    ));
+    assert_eq!(c.status.as_ref().unwrap().term, 3);
+
+    // While donor `a` is live (< election_timeout = 100 ms), unattached `d` (run = None)
+    // must NOT bump `c`'s term or trigger TermDiff against `a`.
+    c.now = 50;
+    let reply = c.peer(
+        "d",
+        None,
+        Rpc::VoteRequest {
+            cid: 2,
+            term: 4,
+            term_p: -1,
+            seq_p: -1,
+        },
+    );
+    assert_eq!(c.status.as_ref().unwrap().term, 3);
+    assert!(matches!(
+        rpc(&reply, "d", "vote"),
+        Rpc::Vote {
+            term: 3,
+            vote_granted: false,
+            ..
+        }
+    ));
+
+    // Donor heartbeat at term 3 still refreshes contact without TermDiff.
+    c.now = 90;
+    let hb = c.peer(
+        "a",
+        Some(active_run),
+        Rpc::Append {
+            cid: 3,
+            term: 3,
+            seq_p: 1,
+            term_p: 3,
+            commit_seq: 1,
+            repair_required: true,
+            run_active: true,
+            data: None,
+            repl_cancelled: Some(false),
+        },
+    );
+    assert!(
+        named(&hb, "err").is_none(),
+        "live donor heartbeat must not receive TermDiff"
+    );
+
+    // Once donor contact goes silent for >= election_timeout, `c` can vote to form a fresh run.
+    c.now = 200;
+    let reply = c.peer(
+        "d",
+        None,
+        Rpc::VoteRequest {
+            cid: 4,
+            term: 4,
+            term_p: -1,
+            seq_p: -1,
+        },
+    );
+    assert_eq!(c.status.as_ref().unwrap().term, 4);
+    assert!(matches!(
+        rpc(&reply, "d", "vote"),
+        Rpc::Vote {
+            term: 4,
+            vote_granted: true,
+            ..
+        }
     ));
 }

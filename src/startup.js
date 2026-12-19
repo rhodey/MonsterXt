@@ -34,7 +34,7 @@ class ProcStartup {
     } else if (utilm.isInputType(message.type) && this.step === 'opened') {
       if (message.type !== 'start') { throw illegal('Proc runtime has not started') }
       proc.engine = new RepairEngine(proc, this.opts)
-      proc._input(message, parsed.clusterMessage, parsed.warning)
+      proc._input(message, parsed)
     } else { throw illegal('Proc startup step is illegal') }
   }
 }

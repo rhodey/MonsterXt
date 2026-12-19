@@ -319,14 +319,15 @@ class RaftEngine {
       this.warn(err)
     }
     let granted = false
-    if (valid && term >= this.term) {
+    const donorLive = this.repairTarget?.isDonorLive() ?? false
+    const runOk = this.repairNeeded ? (msg.run === null && !donorLive) : msg.run === this.run
+    if (valid && term >= this.term && runOk) {
       const wasLeader = this.state === LEADER
       this.advanceTerm(term, null, wasLeader)
-      const runOk = this.repairNeeded ? msg.run === null : msg.run === this.run
       const logOk =
         this.repairNeeded ||
         (term >= termP && (termP > this.log.term || (termP === this.log.term && seqP >= this.seq)))
-      granted = !this.fatalError && (this.votedFor === null || this.votedFor === from) && runOk && logOk
+      granted = !this.fatalError && (this.votedFor === null || this.votedFor === from) && logOk
       if (granted) {
         if (this.state !== FOLLOWER) {
           this.follower(null)

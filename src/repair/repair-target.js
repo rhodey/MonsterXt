@@ -1,5 +1,6 @@
 import * as Err from '../error.js'
 import * as util from '../util.js'
+import * as utilm from '../utilm.js'
 
 const PHASE_REQUEST = 'request'
 const PHASE_STATUS = 'status'
@@ -15,9 +16,17 @@ class RepairTarget {
     this.completed = null
   }
 
+  isDonorLive() {
+    if (this.active === null) { return false }
+    return (this.engine.now - this.active.lastContact) < this.engine.opts.electionTimeout
+  }
+
   start(leader, message) {
     if (this.active !== null) {
-      if (this.active.leader === leader && this.active.run === message.run) { return }
+      if (this.active.leader === leader && this.active.run === message.run) {
+        this.active.lastContact = this.engine.now
+        return
+      }
       if (this.active.phase === PHASE_INSTALL || this.active.phase === PHASE_CONFIRM) { return }
       this.close()
     }
@@ -34,6 +43,7 @@ class RepairTarget {
       leader, run: message.run, seq: null, phase: PHASE_REQUEST,
       repairNonce: engine.random.nonce(),
       deadline: engine.now + engine.repairOptions.repairTimeout,
+      lastContact: engine.now,
       requests: new Set(), retry: null, timer: null,
       db1: [], page: 1, offset: 0, cid: null, stage: null,
     }
@@ -61,8 +71,12 @@ class RepairTarget {
     const attempt = this.active
     if (!attempt) { return }
     const engine = this.engine
+    const rpcBudget = Math.min(
+      Math.max(engine.opts.appendTimeout, engine.rpcTimeout),
+      Math.max(1, attempt.deadline - engine.now),
+    )
     const cid = engine.request(attempt.leader, message,
-      Math.min(engine.rpcTimeout, Math.max(1, attempt.deadline - engine.now)),
+      rpcBudget,
       (err, reply) => {
         attempt.requests.delete(cid)
         if (this.active !== attempt) { return }
@@ -70,6 +84,7 @@ class RepairTarget {
           attempt.retry = engine.executor.after(engine.retryms, () => this.request(message, complete))
           return
         }
+        attempt.lastContact = engine.now
         try {
           complete(reply)
         } catch (error) {
@@ -186,9 +201,15 @@ class RepairTarget {
   }
 
   onInstalled(reply) {
-    this.acceptInstall(reply)
-    this.engine.ramHash = reply.ramHash
-    const attempt = this.active
+    const attempt = this.acceptInstall(reply)
+    const moduleHash = reply.moduleHash instanceof Uint8Array ? util.asBuffer(reply.moduleHash) : null
+    const ramHash = reply.ramHash instanceof Uint8Array ? util.asBuffer(reply.ramHash) : null
+    const expectedModule = util.asBuffer(this.engine.wasmId.moduleHash)
+    if (!moduleHash || !ramHash || !moduleHash.equals(expectedModule) ||
+        !utilm.digestCheckpoint(reply.run, reply.seq, moduleHash, ramHash).equals(attempt.checkpointDigest)) {
+      throw new Err.ErrorWithCode('installed RAM differs from repair checkpoint', Err.MONSTER_ILLEGAL)
+    }
+    this.engine.ramHash = ramHash
     attempt.phase = PHASE_CONFIRM
     this.request({ type: 'repair_installed', seq: attempt.seq, repairNonce: attempt.repairNonce }, () => {
       if (this.active !== attempt) { return }

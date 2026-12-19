@@ -4,7 +4,7 @@ use monsterxt::{
     error::Code,
     local::{Input, LocalReply, OrderedInput, StartupRequest},
     proc::{Options, Proc},
-    protocol::{Envelope, WasmId},
+    protocol::Envelope,
     storage::ProcRole,
     wire,
 };
@@ -58,15 +58,22 @@ fn input(proc: &mut Proc, tick: i64, time: u64, input: Input) {
     );
 }
 fn start(proc: &mut Proc) {
+    let mut open = LocalReply::ack(1);
+    if let LocalReply::Ack {
+        module_hash,
+        ram_hash,
+        ..
+    } = &mut open
+    {
+        *module_hash = Some([2; 16]);
+        *ram_hash = Some([3; 16]);
+    }
     input(
         proc,
         1,
         1,
         Input::Start {
-            wasm_id: WasmId {
-                module_hash: [2; 16],
-                ram_hash: [3; 16],
-            },
+            frame: wire::encode_frame(&open).unwrap(),
         },
     );
     assert!(proc.is_open(), "{:?}", proc.fatal_error());
@@ -89,8 +96,8 @@ fn proc_b_checksums_match_proc_a_payloads() {
     start(&mut a);
     start(&mut b);
     for tick in 2..5 {
-        input(&mut a, tick, 1000 * tick as u64, Input::Tick);
-        input(&mut b, tick, 1000 * tick as u64, Input::Tick);
+        input(&mut a, tick, 500 * tick as u64, Input::Tick);
+        input(&mut b, tick, 500 * tick as u64, Input::Tick);
     }
     assert!(!a.is_stopped());
     assert!(!b.is_stopped());
@@ -315,4 +322,38 @@ fn best_effort_err_send_failure_does_not_mask_original_fatal_error() {
     input(&mut proc, 1, 2, Input::Tick);
     assert!(proc.is_stopped());
     assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+}
+
+#[test]
+fn proc_enforces_bounded_clock_steps_after_start() {
+    let (mut proc, _replies) = owner(ProcRole::A);
+    // Default Options: election_timeout = 100, local_timeout = 500 -> max_time_step = 1_000.
+    // start() delivers tick_count = 1, timems = 1.
+    start(&mut proc);
+    input(&mut proc, 2, 1_001, Input::Tick);
+    assert!(proc.is_open(), "{:?}", proc.fatal_error());
+    input(&mut proc, 3, 2_002, Input::Tick);
+    assert!(proc.is_stopped());
+    assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));
+}
+
+#[test]
+fn default_options_match_64_mib_baseline() {
+    let proc_opts = Options::default();
+    assert_eq!(proc_opts.local_timeout, Duration::from_millis(500));
+    assert_eq!(proc_opts.protocol.election_timeout, 100);
+    assert_eq!(proc_opts.protocol.append_timeout, 300);
+    let keep = proc_opts.protocol.keep.expect("default retention enabled");
+    assert_eq!(keep.target, 1_000);
+    assert_eq!(keep.trigger, 1_500);
+    assert_eq!(proc_opts.protocol.repair.pages, 256);
+    assert_eq!(proc_opts.protocol.repair.timeout, 10_000);
+    assert_eq!(
+        monsterxt::gate::GateOptions::default().local_timeout,
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        monsterxt::supervisor::SupervisorOptions::default().startup_timeout,
+        Duration::from_secs(3)
+    );
 }

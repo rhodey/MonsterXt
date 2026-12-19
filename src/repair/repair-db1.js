@@ -1,4 +1,3 @@
-import { DatabaseSync } from 'node:sqlite'
 import * as Err from '../error.js'
 import * as util from '../util.js'
 
@@ -16,19 +15,11 @@ class RepairDb1 {
     if (meta.run !== run || meta.applied_seq !== seq) {
       throw new Err.ErrorWithCode('DB1 repair checkpoint differs', Err.MONSTER_ILLEGAL)
     }
-    const db = new DatabaseSync(':memory:')
-    try {
-      db.deserialize(this.proc.store.db.serialize())
-      db.exec('PRAGMA query_only=ON')
-      const image = Buffer.from(db.serialize())
-      const pageSize = Number(db.prepare('PRAGMA page_size').get().page_size)
-      this.active = { run, seq, db, image, pageSize, pageCount: image.length / pageSize,
-        digest: util.cmdHash(image), next: 1, last: null }
-      return this.info()
-    } catch (err) {
-      db.close()
-      throw err
-    }
+    const image = util.asBuffer(this.proc.store.db.serialize())
+    const pageSize = Number(this.proc.store.db.prepare('PRAGMA page_size').get().page_size)
+    this.active = { run, seq, image, pageSize, pageCount: image.length / pageSize,
+      digest: util.cmdHash(image), next: 1, last: null }
+    return this.info()
   }
 
   info() {
@@ -66,9 +57,7 @@ class RepairDb1 {
   }
 
   close() {
-    const state = this.active
     this.active = null
-    state?.db.close()
   }
 }
 

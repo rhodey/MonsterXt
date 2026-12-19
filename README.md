@@ -7,7 +7,9 @@ a cluster of 3 nodes needs 2 to agree and nodes that disagree are repaired onlin
 
 MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
-called with `seq == 1 && idx == 0` at the right times. Watch live!
+called with `seq == 1 && idx == 0` at the right times. [Xt Modeling](MODEL.md)
+and [Ft Modeling](https://github.com/rhodey/MonsterFt/blob/main/MODEL.md) report
+error rates of 1 in 100 Billion years 🚨!!
 
 <a href="https://www.youtube.com/@americansmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
@@ -115,10 +117,10 @@ disagree and then queues repair.
 ```js
 // library defaults
 const opts = {
-  keepTarget: 10_000,
-  keepTrigger: 12_000,
-  repairPages: 32,
-  repairTimeout: 3_000,
+  keepTarget: 1_000,
+  keepTrigger: 1_500,
+  repairPages: 256,
+  repairTimeout: 10_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, opts
@@ -127,7 +129,7 @@ const proc = new MonsterProc(
 
 At `keepTrigger` applied log entries, retention prunes back to `keepTarget`.
 `repairPages` limits Raft log pages per RPC and sets the RAM RPC size in units
-of 4,096 bytes. The defaults equate to 128 KiB of RAM per repair RPC and a 3-second
+of 4,096 bytes. The defaults equate to 1 MiB of RAM per repair RPC and a 10-second
 repair deadline. Size retention so the target can catch up after repair.
 
 ### Examples
@@ -146,7 +148,7 @@ export WASI_SDK_PATH=/you/need/wasi
 MonsterXt is targeting survival of cosmic radiation and hardware faults and
 in this way it is similar to [MonsterFt](https://github.com/rhodey/MonsterFt).
 The difference is that an Xt cluster is a good fit for 3 computers sharing 1
-location while Ft is often about 3 or more computers far away from each other.
+location while Ft is often about 5 or more computers far away from each other.
 Imagine a medium-sized drone/UAV or an airplane and 3 Raspberry Pi Zero 2w
 onboard: they're running the flight control loop on Xt.
 
@@ -154,10 +156,10 @@ onboard: they're running the flight control loop on Xt.
 
 | Batch size | Latency (p95 ms) | Throughput (CMD/s) |
 | ---: | ---: | ---: |
-| 1 | 0.296 | 4,438 |
-| 256 | 0.659 | 432,449 |
-| 512 | 0.987 | 549,453 |
-| 1024 | 1.681 | 626,338 |
+| 1 | 0.292 | 4,483 |
+| 256 | 0.637 | 453,220 |
+| 512 | 0.959 | 563,180 |
+| 1024 | 1.622 | 650,981 |
 
 ### Collaborations
 
@@ -168,7 +170,7 @@ Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.9.0`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.9.1`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype. See
 [PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 

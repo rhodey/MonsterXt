@@ -46,7 +46,7 @@ fn capture(p: &mut Protocol, proposal: &Outputs) -> Outputs {
         ack.push((name.into(), field(&pin, name).unwrap().clone()));
     }
     p.input(Input::Repair(RepairInput::RepairRamPinResult {
-        reply: Value::Map(ack),
+        frame: monsterxt::wire::encode_frame(&Value::Map(ack)).unwrap(),
     }))
 }
 fn report(p: &mut Protocol, from: &str, ram: [u8; 16]) -> Outputs {
@@ -319,10 +319,11 @@ fn next_applied_command_invalidates_pending_report_retry() {
 #[test]
 fn repair_input_validate_rejects_malformed_reply_shape() {
     let bad = RepairInput::RepairRamPinResult {
-        reply: Value::Map(vec![
+        frame: monsterxt::wire::encode_frame(&Value::Map(vec![
             ("cid".into(), 1u64.into()),
             ("type".into(), "bogus".into()),
-        ]),
+        ]))
+        .unwrap(),
     };
     assert_eq!(bad.validate().unwrap_err().code, Some(Code::RpcIllegal));
 }

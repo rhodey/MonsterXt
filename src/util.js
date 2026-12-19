@@ -106,8 +106,8 @@ const peerSchema = z.looseObject({
 function normalizeRaftOptions(opts = {}) {
   const options = {
     ...opts,
-    electionTimeout: opts.electionTimeout === undefined ? 300 : opts.electionTimeout,
-    appendTimeout: opts.appendTimeout === undefined ? 500 : opts.appendTimeout,
+    electionTimeout: opts.electionTimeout === undefined ? 100 : opts.electionTimeout,
+    appendTimeout: opts.appendTimeout === undefined ? 300 : opts.appendTimeout,
     rpcMax: opts.rpcMax === undefined ? DEFAULT_RPL_MAX : opts.rpcMax,
     rpcMaxBytes: opts.rpcMaxBytes === undefined ? DEFAULT_RPL_MAX_BYTES : opts.rpcMaxBytes,
   }

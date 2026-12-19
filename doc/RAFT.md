@@ -118,7 +118,7 @@ no findings
 
 ## `voteRequest`
 
-Grants or rejects a candidate’s election request, enforcing same-run matching (`run === null` when `repairNeeded`) and Raft log freshness (`termP`, `seqP`).
+Grants or rejects a candidate’s election request, enforcing same-run matching (`run === null` when `repairNeeded`) before advancing terms, and Raft log freshness (`termP`, `seqP`).
 
 ### findings
 
@@ -186,7 +186,7 @@ Sends retained log entries and retries their acknowledgement; an expired peer re
 
 ### findings
 
-- **Accepted:** lost data ACKs can let retention overtake a follower that already has the entries, causing unnecessary repair; heartbeat ACKs do not certify data progress. Accepted because it is safe, only happens under prolonged ACK loss across a full retention window, and online repair recovers cleanly without pinning retention to slow followers.
+no findings
 
 ## `appendRequest`
 

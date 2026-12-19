@@ -230,7 +230,14 @@ class MonsterEngine extends RaftEngine {
     if (!entry.quorum) {
       return false
     }
-    return utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
+    const matches = utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
+    if (entry.agree.includes(this.id) && !matches) {
+      throw failure('SYNC agree contradicts local digest', Err.MONSTER_CORRUPT)
+    }
+    if (entry.disagree.includes(this.id) && matches) {
+      throw failure('SYNC disagree contradicts local digest', Err.MONSTER_CORRUPT)
+    }
+    return matches
   }
 
   writeCommandDecision(entry, seq, hash, repair) {
@@ -565,7 +572,7 @@ class MonsterEngine extends RaftEngine {
     const request = { to: 'gate', clientId, items, replied: false }
     try {
       this.available()
-      if (utilm.commandBytes(items, this.nodes.length) > maxFrameBytes()) {
+      if (utilm.commandBytes(items, this.nodes) > maxFrameBytes()) {
         throw failure('command items are illegal', Err.RPC_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
@@ -640,7 +647,7 @@ class MonsterEngine extends RaftEngine {
       const request = { to: from, cid: msg.cid, items: msg.items, replied: false }
       try {
         util.validate(utilm.monsterSchemas.forwarded, msg, 'forward CMD')
-        if (utilm.commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
+        if (utilm.commandBytes(msg.items, this.nodes) > maxFrameBytes()) {
           throw failure('forward CMD illegal', Err.RPC_ILLEGAL)
         }
         if (this.state !== LEADER) {

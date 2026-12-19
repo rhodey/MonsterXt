@@ -105,6 +105,8 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   }, req), (err) => err.code === Err.MONSTER_ILLEGAL)
   t.throws(() => utilr.normalizeRepairOptions({ repairPages: 0xffff_ffff }),
     (err) => err.code === Err.ARGUMENT_ILLEGAL)
+  t.same(utilr.normalizeRepairOptions(), { repairPages: 256, repairTimeout: 10_000 })
+  t.same(utilm.normalizeKeepOptions(), { target: 1_000n, trigger: 1_500n })
 
   // append rejects MAX_INT seqP and undefined options fall back to defaults.
   const max = 9_223_372_036_854_775_807n
@@ -118,8 +120,8 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   const opts = normalizeRaftOptions({
     electionTimeout: undefined, appendTimeout: undefined, rpcMax: undefined, rpcMaxBytes: undefined,
   })
-  t.equal(opts.electionTimeout, 300)
-  t.equal(opts.appendTimeout, 500)
+  t.equal(opts.electionTimeout, 100)
+  t.equal(opts.appendTimeout, 300)
   t.ok(opts.rpcMax > 0)
   t.ok(opts.rpcMaxBytes > 0)
   t.throws(() => normalizeRaftOptions({ electionTimeout: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)

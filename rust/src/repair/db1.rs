@@ -6,15 +6,23 @@ use crate::{
     storage::ProtocolStore,
 };
 use bytes::Bytes;
-use rusqlite::{
-    Connection,
-    backup::{Backup, StepResult},
-};
+use rusqlite::serialize::{Data, OwnedData};
+enum Snapshot {
+    Owned(OwnedData),
+    Copied(Vec<u8>),
+}
+impl Snapshot {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(owned) => owned,
+            Self::Copied(bytes) => bytes,
+        }
+    }
+}
 struct Active {
     run: String,
     seq: i64,
-    _db: Connection,
-    image: Bytes,
+    image: Snapshot,
     info: ImageInfo,
     next: u32,
     last: Option<(u32, u32, PageGroup)>,
@@ -27,7 +35,7 @@ impl RepairDb1 {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn pin(&mut self, store: &ProtocolStore, run: &str, seq: i64) -> Result<ImageInfo> {
+    pub fn pin(&mut self, store: &mut ProtocolStore, run: &str, seq: i64) -> Result<ImageInfo> {
         if self
             .active
             .as_ref()
@@ -43,27 +51,24 @@ impl RepairDb1 {
                 "DB1 repair checkpoint differs",
             ));
         }
-        let mut db = Connection::open_in_memory()?;
-        if !matches!(
-            Backup::new(store.db()?, &mut db)?.step(-1)?,
-            StepResult::Done
-        ) {
-            return Err(Error::new(Code::SqliteError, "DB1 backup did not complete"));
-        }
-        db.pragma_update(None, "query_only", true)?;
-        let image = Bytes::from(db.serialize(rusqlite::MAIN_DB)?.to_vec());
-        let page_size: u32 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
-        let digest = Digest::from(crate::wire::hash(&image));
+        let page_size: u32 = store
+            .db()?
+            .pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let image = match store.db_mut()?.serialize(rusqlite::MAIN_DB)? {
+            Data::Owned(owned) => Snapshot::Owned(owned),
+            Data::Shared(shared) => Snapshot::Copied(shared.to_vec()),
+        };
+        let slice = image.as_slice();
+        let digest = Digest::from(crate::wire::hash(slice));
         let info = ImageInfo {
             page_size,
-            page_count: (image.len() / page_size as usize) as u32,
-            byte_length: image.len(),
+            page_count: (slice.len() / page_size as usize) as u32,
+            byte_length: slice.len(),
             digest,
         };
         self.active = Some(Active {
             run: run.to_owned(),
             seq,
-            _db: db,
             image,
             info: info.clone(),
             next: 1,
@@ -104,12 +109,9 @@ impl RepairDb1 {
             ));
         }
         let size = state.info.page_size as usize;
+        let slice = state.image.as_slice();
         let pages = (start..start + count)
-            .map(|p| {
-                state
-                    .image
-                    .slice((p as usize - 1) * size..p as usize * size)
-            })
+            .map(|p| Bytes::copy_from_slice(&slice[(p as usize - 1) * size..p as usize * size]))
             .collect();
         state.next += count;
         let result = PageGroup {

@@ -36,8 +36,8 @@ pub struct Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            target: 10_000,
-            trigger: 12_000,
+            target: 1_000,
+            trigger: 1_500,
         }
     }
 }
@@ -48,7 +48,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             election_timeout: 100,
-            append_timeout: 200,
+            append_timeout: 300,
             rpc_max: DEFAULT_RPL_MAX,
             rpc_max_bytes: DEFAULT_RPL_MAX_BYTES,
             quorum: None,

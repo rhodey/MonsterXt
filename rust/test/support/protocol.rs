@@ -5,7 +5,7 @@ use monsterxt::{
     Bytes, Code, Value, engine,
     local::{Input, LocalReply, OrderedInput, StartupRequest},
     proc::{Options, Proc},
-    protocol::{self, ApplyCompletion, Envelope, Event, Execute, Outcome, Status, WasmId},
+    protocol::{self, ApplyCompletion, Envelope, Event, Execute, Outcome, Status},
     rpc::{self, ApplyRequest, ReplyFields, Rpc, RpcEnvelope},
     storage::{ProcRole, Receipt},
     wire,
@@ -103,11 +103,18 @@ impl Protocol {
             status: None,
             sent,
         };
+        let mut open = LocalReply::ack(nonce("open"));
+        if let LocalReply::Ack {
+            module_hash,
+            ram_hash,
+            ..
+        } = &mut open
+        {
+            *module_hash = Some(MODULE);
+            *ram_hash = Some(RAM);
+        }
         p.input(Input::Start {
-            wasm_id: WasmId {
-                module_hash: MODULE,
-                ram_hash: RAM,
-            },
+            frame: wire::encode_frame(&open).unwrap(),
         });
         p
     }

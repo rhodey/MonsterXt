@@ -10,3 +10,4 @@ demo/data/
 target/
 log.txt
 error.txt
+REPORT*.md

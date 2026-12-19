@@ -107,6 +107,7 @@ pub struct RunClock {
     leader: Option<String>,
     run_origin: Option<i128>,
     last_now: u64,
+    last_mono: Option<u64>,
 
     synced: bool,
     base_mono: i128,
@@ -182,6 +183,7 @@ impl RunClock {
             leader: None,
             run_origin: None,
             last_now: 0,
+            last_mono: None,
             synced: false,
             base_mono: 0,
             base_run: 0,
@@ -219,6 +221,7 @@ impl RunClock {
         self.leader = None;
         self.run_origin = None;
         self.last_now = 0;
+        self.last_mono = None;
         self.synced = false;
         self.base_mono = 0;
         self.base_run = 0;
@@ -263,8 +266,10 @@ impl RunClock {
             self.role = Some(State::Leader);
             self.run = Some(run.to_owned());
             self.leader = Some(self.id.clone());
-            self.run_origin = Some((self.mono)() as i128 - carry as i128);
+            let mono = (self.mono)();
+            self.run_origin = Some(mono as i128 - carry as i128);
             self.last_now = carry;
+            self.last_mono = Some(mono);
             return Ok(if was_ready {
                 StatusAction::Cleared
             } else {
@@ -285,9 +290,11 @@ impl RunClock {
                 let carry = self.now(true)?.unwrap_or(self.last_now);
                 self.role = Some(State::Follower);
                 self.leader = Some(leader.to_owned());
-                self.base_mono = (self.mono)() as i128;
+                let mono = (self.mono)();
+                self.base_mono = mono as i128;
                 self.base_run = carry as i128;
                 self.last_now = carry;
+                self.last_mono = Some(mono);
                 self.rate_ppb = self.skew_ppb;
                 self.synced = true;
                 self.window.clear();
@@ -317,9 +324,11 @@ impl RunClock {
             let carry = self.now(true)?.unwrap_or(self.last_now);
             self.role = Some(State::Follower);
             self.leader = None;
-            self.base_mono = (self.mono)() as i128;
+            let mono = (self.mono)();
+            self.base_mono = mono as i128;
             self.base_run = carry as i128;
             self.last_now = carry;
+            self.last_mono = Some(mono);
             self.rate_ppb = self.skew_ppb;
             self.synced = true;
             self.window.clear();
@@ -343,24 +352,66 @@ impl RunClock {
         u64::try_from(value.max(0)).unwrap_or(u64::MAX)
     }
 
+    fn eval_checked(&self, mono: u64) -> Result<u64> {
+        let last_mono = self.last_mono.ok_or_else(|| {
+            Error::new(Code::MonsterIllegal, "RunClock monotonic anchor is missing")
+        })?;
+        if mono < last_mono {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "RunClock monotonic clock regressed",
+            ));
+        }
+        let dt = (mono - last_mono) as i128;
+        if self.role == Some(State::Leader) {
+            let origin = self
+                .run_origin
+                .ok_or_else(|| Error::new(Code::MonsterIllegal, "RunClock origin is missing"))?;
+            let raw = mono as i128 - origin;
+            let computed = u64::try_from(raw)
+                .map_err(|_| Error::new(Code::MonsterIllegal, "RunClock leader time corrupted"))?;
+            if computed < self.last_now || (computed - self.last_now) as i128 != dt {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "RunClock monotonic state corrupted",
+                ));
+            }
+            return Ok(computed);
+        }
+        if self.role == Some(State::Follower) && self.synced {
+            if (mono as i128) < self.base_mono || self.rate_ppb.abs() > MAX_SLEW_PPB {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "RunClock follower servo state corrupted",
+                ));
+            }
+            let computed = self.eval_follower(mono as i128);
+            let max_advance = (dt * (SCALE + MAX_SLEW_PPB)) / SCALE + 1;
+            if computed < self.last_now || (computed - self.last_now) as i128 > max_advance {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "RunClock monotonic state corrupted",
+                ));
+            }
+            return Ok(computed);
+        }
+        Err(Error::new(
+            Code::MonsterIllegal,
+            "RunClock is not synchronized",
+        ))
+    }
+
     pub fn now(&mut self, is_open: bool) -> Result<Option<u64>> {
         self.require_enabled()?;
         if !is_open || self.run.is_none() {
             return Ok(None);
         }
-        if self.role == Some(State::Leader) {
-            let origin = self.run_origin.unwrap_or(0);
-            let elapsed =
-                u64::try_from(((self.mono)() as i128 - origin).max(0)).unwrap_or(u64::MAX);
-            let value = elapsed.max(self.last_now);
+        if self.role == Some(State::Leader) || (self.role == Some(State::Follower) && self.synced) {
+            let mono = (self.mono)();
+            let value = self.eval_checked(mono)?;
             self.last_now = value;
+            self.last_mono = Some(mono);
             return Ok(Some(value));
-        }
-        if self.role == Some(State::Follower) && self.synced {
-            let value = self.eval_follower((self.mono)() as i128);
-            let clamped = value.max(self.last_now);
-            self.last_now = clamped;
-            return Ok(Some(clamped));
         }
         Ok(None)
     }
@@ -407,45 +458,46 @@ impl RunClock {
         Ok(Some((outbound, delay)))
     }
 
-    fn on_clock_req(&mut self, from: &str, t1: u64) -> ReceiveAction {
-        let Ok(Some(t2)) = self.now(true) else {
-            return ReceiveAction::default();
-        };
+    fn on_clock_req(&mut self, from: &str, t1: u64) -> Result<ReceiveAction> {
         if self.role != Some(State::Leader) {
-            return ReceiveAction::default();
+            return Ok(ReceiveAction::default());
         }
-        let Ok(Some(t3)) = self.now(true) else {
-            return ReceiveAction::default();
+        let Some(t2) = self.now(true)? else {
+            return Ok(ReceiveAction::default());
         };
-        match self.encode_frame(from, GateRpc::ClockRes { t1, t2, t3 }) {
-            Ok(outbound) => ReceiveAction {
-                outbound: Some(outbound),
-                ..Default::default()
+        let Some(t3) = self.now(true)? else {
+            return Ok(ReceiveAction::default());
+        };
+        Ok(
+            match self.encode_frame(from, GateRpc::ClockRes { t1, t2, t3 }) {
+                Ok(outbound) => ReceiveAction {
+                    outbound: Some(outbound),
+                    ..Default::default()
+                },
+                Err(error) => ReceiveAction {
+                    warning: Some(error),
+                    ..Default::default()
+                },
             },
-            Err(error) => ReceiveAction {
-                warning: Some(error),
-                ..Default::default()
-            },
-        }
+        )
     }
 
-    fn on_clock_res(&mut self, from: &str, t1: u64, t2: u64, t3: u64) -> Option<String> {
-        let t4 = (self.mono)();
+    fn on_clock_res(&mut self, from: &str, t1: u64, t2: u64, t3: u64) -> Result<Option<String>> {
+        let t4_u64 = (self.mono)();
         if self.role != Some(State::Follower) || self.leader.as_deref() != Some(from) {
-            return None;
+            return Ok(None);
         }
-        let index = self
-            .pending
-            .iter()
-            .position(|pending_t1| *pending_t1 == t1)?;
+        let Some(index) = self.pending.iter().position(|pending_t1| *pending_t1 == t1) else {
+            return Ok(None);
+        };
         self.pending.remove(index);
-        if t4 < t1 || t3 < t2 {
-            return None;
+        if t4_u64 < t1 || t3 < t2 {
+            return Ok(None);
         }
-        let (t1, t2, t3, t4) = (t1 as i128, t2 as i128, t3 as i128, t4 as i128);
+        let (t1, t2, t3, t4) = (t1 as i128, t2 as i128, t3 as i128, t4_u64 as i128);
         let rtt = (t4 - t1) - (t3 - t2);
         if rtt < 0 {
-            return None;
+            return Ok(None);
         }
         let offset = ((t2 - t1) + (t3 - t4)) / 2;
 
@@ -470,22 +522,23 @@ impl RunClock {
             self.base_mono = t4;
             self.base_run = target;
             self.last_now = target_u64;
+            self.last_mono = Some(t4_u64);
             self.rate_ppb = self.skew_ppb;
             self.synced = true;
-            return self.run.clone();
+            return Ok(self.run.clone());
         }
 
-        let current = self.eval_follower(t4);
-        let anchor_run = current.max(self.last_now);
+        let anchor_run = self.eval_checked(t4_u64)?;
         let anchor_i128 = anchor_run as i128;
         self.base_mono = t4;
+        self.last_mono = Some(t4_u64);
         let phase_err = target - anchor_i128;
 
         if phase_err > HARD_STEP_NS {
             self.base_run = target;
             self.last_now = target_u64;
             self.rate_ppb = self.skew_ppb;
-            return None;
+            return Ok(None);
         }
 
         self.base_run = anchor_i128;
@@ -500,7 +553,7 @@ impl RunClock {
             .max(MIN_SLEW_TAU_NS);
         let slew_ppb = ((phase_err * SCALE) / tau_ns).clamp(-MAX_SLEW_PPB, MAX_SLEW_PPB);
         self.rate_ppb = (self.skew_ppb + slew_ppb).clamp(-MAX_SLEW_PPB, MAX_SLEW_PPB);
-        None
+        Ok(None)
     }
 
     fn update_skew(&mut self, best: SamplePoint) {
@@ -562,48 +615,48 @@ impl RunClock {
         }
     }
 
-    pub fn on_receive(&mut self, payload: &[u8]) -> ReceiveAction {
+    pub fn on_receive(&mut self, payload: &[u8]) -> Result<ReceiveAction> {
         if !self.enabled {
-            return ReceiveAction::default();
+            return Ok(ReceiveAction::default());
         }
         let envelope = match peer::decode_gate_peer(payload) {
             Ok(envelope) => envelope,
             Err(error) => {
-                return ReceiveAction {
+                return Ok(ReceiveAction {
                     warning: Some(error.context("cluster frame: ")),
                     ..Default::default()
-                };
+                });
             }
         };
         if envelope.to != self.id
             || envelope.from == self.id
             || !self.nodes.iter().any(|node| node == &envelope.from)
         {
-            return ReceiveAction {
+            return Ok(ReceiveAction {
                 warning: Some(Error::new(
                     Code::RpcIllegal,
                     "gate peer frame has invalid routing",
                 )),
                 ..Default::default()
-            };
+            });
         }
         if self.run.as_deref() != Some(envelope.run.as_str()) {
-            return ReceiveAction::default();
+            return Ok(ReceiveAction::default());
         }
         match envelope.body {
             GateRpc::ClockReq { t1 } => self.on_clock_req(&envelope.from, t1),
-            GateRpc::ClockRes { t1, t2, t3 } => ReceiveAction {
-                ready_run: self.on_clock_res(&envelope.from, t1, t2, t3),
+            GateRpc::ClockRes { t1, t2, t3 } => Ok(ReceiveAction {
+                ready_run: self.on_clock_res(&envelope.from, t1, t2, t3)?,
                 ..Default::default()
-            },
+            }),
             GateRpc::Sample { timestamp, data } => {
                 if self.role != Some(State::Leader) {
-                    return ReceiveAction::default();
+                    return Ok(ReceiveAction::default());
                 }
-                ReceiveAction {
+                Ok(ReceiveAction {
                     warning: self.push_sample(envelope.from, timestamp, data),
                     ..Default::default()
-                }
+                })
             }
         }
     }
@@ -642,5 +695,112 @@ impl RunClock {
         self.sample_bytes = 0;
         entries.sort_by_key(|entry| entry.1);
         Ok(Some((run, entries)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn status(state: State, leader: Option<&str>, run: Option<&str>) -> Status {
+        Status {
+            state,
+            leader: leader.map(str::to_owned),
+            term: 1,
+            seq: 1,
+            commit_seq: 1,
+            followers: Vec::new(),
+            run: run.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn seu_corruption_in_leader_or_follower_clock_fails_stop() {
+        let sim = Rc::new(Cell::new(10_000_000_000u64));
+        let mono_l = {
+            let sim = sim.clone();
+            Rc::new(move || sim.get()) as MonoClock
+        };
+        let mono_f = {
+            let sim = sim.clone();
+            Rc::new(move || sim.get() + 50_000_000_000) as MonoClock
+        };
+        let run = "1111111111111111";
+        let mut leader = RunClock::with_mono(
+            "a".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            16,
+            Duration::from_millis(100),
+            mono_l,
+        )
+        .unwrap();
+        let mut follower = RunClock::with_mono(
+            "b".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            16,
+            Duration::from_millis(100),
+            mono_f,
+        )
+        .unwrap();
+
+        leader
+            .on_status(&status(State::Leader, Some("a"), Some(run)))
+            .unwrap();
+        sim.set(sim.get() + 5_000_000);
+        assert_eq!(leader.now(true).unwrap(), Some(5_000_000));
+
+        // Upper-bit SEU in leader last_now must fail stop instead of latching.
+        leader.last_now |= 1u64 << 40;
+        sim.set(sim.get() + 1_000_000);
+        let err = leader.now(true).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Restore last_now; upper-bit SEU in run_origin must also fail stop.
+        leader.last_now = 5_000_000;
+        leader.run_origin = Some(leader.run_origin.unwrap() - (1i128 << 40));
+        let err = leader.now(true).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Reset leader cleanly and sync follower.
+        leader.reset();
+        leader
+            .on_status(&status(State::Leader, Some("a"), Some(run)))
+            .unwrap();
+        let StatusAction::Probe { outbound, .. } = follower
+            .on_status(&status(State::Follower, Some("a"), Some(run)))
+            .unwrap()
+        else {
+            panic!("expected probe");
+        };
+        sim.set(sim.get() + 100_000);
+        let res = leader
+            .on_receive(wire::verify_frame(&outbound.frame).unwrap())
+            .unwrap()
+            .outbound
+            .unwrap();
+        sim.set(sim.get() + 100_000);
+        assert_eq!(
+            follower
+                .on_receive(wire::verify_frame(&res.frame).unwrap())
+                .unwrap()
+                .ready_run,
+            Some(run.to_owned())
+        );
+
+        // Upper-bit SEU in follower last_now must fail stop on now() and on_clock_res().
+        let saved_last = follower.last_now;
+        follower.last_now |= 1u64 << 40;
+        sim.set(sim.get() + 1_000_000);
+        assert_eq!(
+            follower.now(true).unwrap_err().code,
+            Some(Code::MonsterIllegal)
+        );
+        follower.last_now = saved_last;
+        follower.base_run += 1i128 << 40;
+        assert_eq!(
+            follower.now(true).unwrap_err().code,
+            Some(Code::MonsterIllegal)
+        );
     }
 }

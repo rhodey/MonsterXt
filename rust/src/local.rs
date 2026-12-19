@@ -53,8 +53,8 @@ impl StartupRequest {
 #[allow(clippy::large_enum_variant)]
 pub enum Input {
     Start {
-        #[serde(rename = "wasmId")]
-        wasm_id: WasmId,
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
     },
     Tick,
     ClusterMessage {
@@ -97,6 +97,7 @@ impl OrderedInput {
         }
         match &self.input {
             Input::Repair(r) => r.validate(),
+            Input::Start { frame } => decode_start_frame(frame).map(|_| ()),
             Input::Append { client_id, items } if *client_id < 1 || items.is_empty() => Err(
                 Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
             ),
@@ -106,6 +107,26 @@ impl OrderedInput {
             )),
             _ => Ok(()),
         }
+    }
+}
+pub fn decode_start_frame(frame: &[u8]) -> Result<WasmId> {
+    let payload = crate::wire::verify_frame(frame)?;
+    let reply: LocalReply =
+        crate::wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
+    match reply {
+        LocalReply::Ack {
+            cid,
+            module_hash: Some(module_hash),
+            ram_hash: Some(ram_hash),
+            ..
+        } if cid >= 1 => Ok(WasmId {
+            module_hash,
+            ram_hash,
+        }),
+        _ => Err(Error::new(
+            Code::RpcIllegal,
+            "Proc start open reply is illegal",
+        )),
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

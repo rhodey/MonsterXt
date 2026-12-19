@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use monsterft::{
     apply::{Apply, apply_sync},
-    engine::Retention,
+    engine::{Retention, Scrub},
     error::{Code, Error, Result},
     gate::{EventKind, Gate, GateEvent, GateOptions},
     local::{COMPONENTS, Received, SendFrame},
@@ -81,6 +81,11 @@ fn proc_options() -> ProcOptions {
     opts.protocol.keep = Some(Retention {
         target: 2_000,
         trigger: 2_500,
+    });
+    opts.protocol.scrub = Some(Scrub {
+        pages: 1_024,
+        interval_cmd: 0,
+        interval_ms: 30_000,
     });
     opts.protocol.repair.pages = 64;
     opts.protocol.repair.timeout = 30_000;

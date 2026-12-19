@@ -69,7 +69,8 @@ no findings
 
 ## `_input`
 
-Applies an ordered input and publishes its committed results, including restart fences.
+Applies an ordered input, validating sequence and monotonic clock bounds, and
+publishes committed results.
 
 ### findings
 

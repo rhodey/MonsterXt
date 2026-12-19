@@ -41,6 +41,7 @@ const isXtLeaderFresh = demo.isXtLeaderFresh;
 const SmallStr = demo.SmallStr;
 const clearClusterLeaderIfNode = demo.clearClusterLeaderIfNode;
 const isFtSlotReadyForUdp = demo.isFtSlotReadyForUdp;
+const setFtSlotFirstEver = demo.setFtSlotFirstEver;
 const pollSlotChildPgroupDrain = demo.pollSlotChildPgroupDrain;
 const PgroupDrainState = demo.PgroupDrainState;
 
@@ -699,4 +700,22 @@ test "OutVoterDisplay drops 3->2 immediately on outlier or bad CRC without fabri
     d.observeDegraded();
     try std.testing.expectEqual(@as(u8, 2), d.value(2_010));
     try std.testing.expectEqual(@as(?u64, null), d.degrade_since_ms);
+}
+
+test "setFtSlotFirstEver updates only the matching ft slot" {
+    var slots = [_]SuperSlot{
+        .{ .kind = "xt", .id = "2", .idx = 1, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 0 },
+        .{ .kind = "ft", .id = "1", .idx = 0, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 1 },
+        .{ .kind = "ft", .id = "2", .idx = 1, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 2 },
+        .{ .kind = "ft", .id = "3", .idx = 2, .child_bin = "", .extra_flag = "", .extra_val = "", .bridge_bind_port = 0, .out_target_port = 0, .tcp_base_port = 0, .spawned_idx = 3 },
+    };
+
+    setFtSlotFirstEver(&slots, 1, true);
+    try std.testing.expect(!slots[0].ft_first_ever);
+    try std.testing.expect(!slots[1].ft_first_ever);
+    try std.testing.expect(slots[2].ft_first_ever);
+    try std.testing.expect(!slots[3].ft_first_ever);
+
+    setFtSlotFirstEver(&slots, 1, false);
+    try std.testing.expect(!slots[2].ft_first_ever);
 }

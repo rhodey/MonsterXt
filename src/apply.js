@@ -150,6 +150,10 @@ class MonsterApply extends EventEmitter {
       }
       outcomes.push([0, value])
     }
+    if (this._snapshot !== null) {
+      await new Promise((resolve) => setImmediate(resolve))
+      this._throwIfStopped()
+    }
     const ramHash = typeof this.guest.memoryHash === 'function'
       ? this.guest.memoryHash()
       : util.hash(this.guest.snapshot())
