@@ -9,7 +9,7 @@ MonsterXt works with RAM meaning that it is a match for applications which can
 tolerate starting from fresh after eg power-off. Your app AKA C function will be
 called with `seq == 1 && idx == 0` at the right times. [Xt Modeling](MODEL.md)
 and [Ft Modeling](https://github.com/rhodey/MonsterFt/blob/main/MODEL.md) report
-error rates of 1 in 100 Billion cluster-years 🚨!!
+error rates of 1 in 100 Billion years 🚨!!
 
 <a href="https://www.youtube.com/@americansmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
@@ -148,7 +148,7 @@ export WASI_SDK_PATH=/you/need/wasi
 MonsterXt is targeting survival of cosmic radiation and hardware faults and
 in this way it is similar to [MonsterFt](https://github.com/rhodey/MonsterFt).
 The difference is that an Xt cluster is a good fit for 3 computers sharing 1
-location while Ft is often about 3 or more computers far away from each other.
+location while Ft is often about 5 or more computers far away from each other.
 Imagine a medium-sized drone/UAV or an airplane and 3 Raspberry Pi Zero 2w
 onboard: they're running the flight control loop on Xt.
 
