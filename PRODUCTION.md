@@ -4,7 +4,7 @@
 
 ### How to Optimize: 64 MiB WASM RAM
 
-Each node stores two in-memory state types: **DB1** (two in-memory SQLite copies, one per `Proc`, holding Raft logs and protocol metadata) and **WASM RAM** (one copy in `Apply`, holding deterministic guest linear memory). The library defaults are tuned for a **5-node or 3-node cluster** running 64 MiB WASM RAM (`16,384` 4 KiB pages) over private LAN networking (1–10 Gbps, < 1 ms RTT) at **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s). See [MODEL.md](MODEL.md) for 5-node and 3-node reliability numbers plus tuned 256 MiB server and 4 MiB wired-Ethernet Pi tiers:
+Each node stores two in-memory state types: **DB1** (two in-memory SQLite copies, one per `Proc`, holding Raft logs and protocol metadata) and **WASM RAM** (one copy in `Apply`, holding deterministic guest linear memory). The library defaults are tuned for a **5-node or 3-node ECC Linux cluster** running 64 MiB WASM RAM (`16,384` 4 KiB pages) over private LAN networking (1–10 Gbps, < 1 ms RTT) at **100 batches/s** (`200` Raft log entries/s, `~1 KiB/entry`). See [MODEL.md](MODEL.md) for 5-node and 3-node cluster-year reliability numbers across 8 MiB, 64 MiB, and 256 MiB WASM RAM tiers:
 
 ```rust
 // Rust configuration (monsterxt::{proc, engine, gate, repair, supervisor})
@@ -13,12 +13,12 @@ let mut proc_opts = monsterxt::proc::Options::default();
 proc_opts.protocol.election_timeout = 200; // 250-500 for larger images / higher-RTT links; rpc_timeout = 0.3x (60 ms), retryms = 0.1x (20 ms)
 proc_opts.protocol.append_timeout = 500;   // tolerate brief stalls/failovers without spurious client timeouts
 proc_opts.protocol.keep = Some(monsterxt::engine::Retention {
-    target: 1_000,                         // 5.0 s catch-up at 200 entries/s (50 s at 10 Hz); ~15.3 MiB avg (~18.3 MiB max)/DB1 (~73 MiB donor 4x peak)
+    target: 1_000,                         // 5.0 s catch-up at 200 entries/s (50 s at 10 Hz); ~1.53 MiB avg (~1.83 MiB max)/DB1 (~7.3 MiB donor 4x peak)
     trigger: 1_500,                        // prune 500 entries every ~2.5 s at peak rate (0.40% of batches — outside p99)
 });
 proc_opts.protocol.repair = monsterxt::repair::types::RepairOptions {
     pages: 256,                            // 1 MiB/chunk -> 64 RAM chunks; ~13 ms per RPC on 1 Gbps LAN (~5 ms on 10 Gbps)
-    timeout: 10_000,                       // 10 s: full DB1 + 64 MiB RAM rebuild (~1.45-1.75 s on 1 Gbps LAN, ~0.9 s on 10 Gbps)
+    timeout: 10_000,                       // 10 s: full DB1 + 64 MiB RAM rebuild (~1.55 s on 1 Gbps LAN, ~0.85 s on 10 Gbps)
 };
 
 let gate_opts = monsterxt::gate::GateOptions {
@@ -34,11 +34,11 @@ let supervisor_opts = monsterxt::supervisor::SupervisorOptions {
 };
 ```
 
-Sizing notes for a 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
-- **Repair chunk & RPC budget:** `repair.pages = 256` transfers `1 MiB` per DB1 batch and WASM RAM chunk (`64` RAM chunks, `~16` DB1 chunks avg / `19` max at trigger), well below the `64 MiB` `XT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single chunk transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `60 ms`), or repair RPCs will time out and retry whole chunks. On wired 100 Mbps Ethernet edge links (e.g., Raspberry Pi Zero 2 W), lower `repair.pages` to `64` (`256 KiB`, `~28 ms`/chunk).
+Sizing notes for a 64 MiB WASM RAM cluster at 100 batches/s (`200` entries/s, `~1 KiB/entry`):
+- **Repair chunk & RPC budget:** `repair.pages = 256` transfers `1 MiB` per DB1 batch and WASM RAM chunk (`64` RAM chunks, `2` DB1 chunks), well below the `64 MiB` `XT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single chunk transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `60 ms`), or repair RPCs will time out and retry whole chunks.
 - **RAM growth during repair:** Donors pin a frozen copy of WASM linear memory in `Apply` (`2×` WASM RAM = `128 MiB`) and synchronously serialize an immutable DB1 snapshot in each `Proc` (`2×` DB1 per `Proc` = **`4×` DB1** across `procA` + `procB`) until repair finishes or `repair.timeout` expires. Targets stage the incoming WASM image (`2×` WASM RAM) before swapping it in.
-- **Sizing `keep.target` / `keep.trigger` for online repair catch-up:** Because `prune()` continues running while a donor copies WASM RAM (`DonorPhase::Copy`), choose `keep.target >= entry_rate × T_repair` with headroom so the newly repaired target can catch up from `repair_begin` without hitting `Code::ReplForgot` → `REPAIR_NO_REPL`. At `200` entries/s (`100` batches/s), `keep = 1_000 / 1_500` gives a **`5.0 s`** catch-up window (`~3.5×` typical repair time on 1 Gbps LAN; `50 s` at `10 Hz`) while pruning `500` entries every `~2.5 s` (`0.40%` of batches — outside `p99`). For higher batch rates or longer repair budgets, scale `keep.target` proportionally (e.g., `2_000 / 2_500` covers the full `10 s` `repair.timeout` at `200` entries/s).
-- **Total memory budget:** Each node holds `2×` DB1 (`procA`, `procB`) + `1×` live WASM RAM (`apply`) + `Gate`'s sample buffer (`16 MiB` default). At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs + ~25% SQLite overhead), `keep = 1_000 / 1_500` (avg `1,250` entries, max `1,500`) is ≈ `15.3 MiB` avg (`≈ 18.3 MiB` max) per DB1 (`≈ 30.5 MiB` avg / `≈ 36.6 MiB` max across both Procs; `≈ 73 MiB` donor `4×` repair peak), putting steady-state memory at `≈ 111 MiB` and **donor repair peak at ≈ 217 MiB** (`128 MiB` peak WASM RAM + `≈ 73 MiB` donor `4×` DB1 + `16 MiB` sample buffer) — comfortably inside a **256–512 MiB** per-node RAM budget.
+- **Sizing `keep.target` / `keep.trigger` for online repair catch-up:** Because `prune()` continues running while a donor copies WASM RAM, choose `keep.target >= entry_rate × T_repair` with headroom so the newly repaired target can catch up from `repair_begin` without hitting `Code::ReplForgot` → `REPAIR_NO_REPL`. At `200` entries/s (`100` batches/s), `keep = 1_000 / 1_500` gives a **`5.0 s`** catch-up window (`> 3×` typical repair time on 1 Gbps LAN; `50 s` at `10 Hz`) while pruning `500` entries every `~2.5 s` (`0.40%` of batches — outside `p99`). For higher batch rates or longer repair budgets, scale `keep.target` proportionally (e.g., `2_000 / 2_500` covers the full `10 s` `repair.timeout` at `200` entries/s).
+- **Total memory budget:** Each node holds `2×` DB1 (`procA`, `procB`) + `1×` live WASM RAM (`apply`) + `Gate`'s sample buffer (`16 MiB` default). At `≈ 1 KiB/entry` (+ ~25% SQLite overhead), `keep = 1_000 / 1_500` (avg `1,250` entries, max `1,500`) is `≈ 1.53 MiB` avg (`≈ 1.83 MiB` max) per DB1 (`≈ 3.1 MiB` avg across both Procs; `≈ 7.3 MiB` donor `4×` repair peak), putting steady-state memory at `≈ 83 MiB` and **donor repair peak at ≈ 151 MiB** (`128 MiB` peak WASM RAM + `≈ 7.3 MiB` donor `4×` DB1 + `16 MiB` sample buffer) — comfortably inside a **256 MiB** per-node RAM budget.
 
 ---
 
@@ -146,5 +146,5 @@ Environment variables cover defaults kept out of the main option structs.
 
 - **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your WASM `step()` verify the input checksum and add a checksum to return values too. This library protects commands once appended, but what happens before `Gate`, and on return values handed back to your caller, is outside our control.
 - **Idle integrity pump:** MonsterXt hashes 100% of WASM linear memory on every command batch and has no separate background scrubber. For workloads that can sit idle with zero commands, run an internal **pump** — any node in the cluster (the leader locally, or any follower via `gate.append(...)`) appends a lightweight no-op command on a schedule whenever no real traffic has executed (recommended: **`1 s`** pump for 3-node clusters; **`1–60 s`** for 5-node clusters) so latent WASM RAM bit-flips are caught and cold `DB1` logs continue rotating. See [MODEL.md](MODEL.md) for the exact pump sensitivity numbers.
-- **2-physical-core CPU pinning (Linux):** To isolate `procA` and `procB` against deterministic single-core CPU ("mercurial core") defects pin each `Proc` process to a distinct physical core (never SMT/Hyper-Threading siblings of the same core). This fits cleanly on both cloud servers and 4-core edge boards such as the Raspberry Pi Zero 2 W. See [MODEL.md](MODEL.md) for details.
+- **2-physical-core CPU pinning (Linux):** To isolate `procA` and `procB` against deterministic single-core CPU ("mercurial core") defects pin each `Proc` process to a distinct physical core (never SMT/Hyper-Threading siblings of the same core). See [MODEL.md](MODEL.md) for details.
 - **Allocator (`mimalloc`):** On Linux the `monsterxt` library stays allocator-agnostic. We've found that production binaries benefit with `mimalloc`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.
