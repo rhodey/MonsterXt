@@ -6,7 +6,7 @@
 > - **State Durability (Run Continuity — No Unrecoverable Quorum Loss):**
 >   - **5-Node ECC Cluster (Primary):** Exceeds **`1 in 100 Billion` ($10^{-11}$) cluster-years** by wide margins across every workload — **`3.11e-19` (`1 in 3.2Qi` clus-yr)** active on 1 Gbps LAN, **`6.97e-19` (`1 in 1.4Qi`)** idle with `1 s` pump, and **`1.55e-13`–`2.48e-12` (`1 in 6.4T`–`404B` clus-yr)** even under persistent single-core CPU defects requiring a **6–24 hr** hardware replacement.
 >   - **3-Node ECC Cluster:** Reaches **`4.48e-11` (`1 in 22.3B` clus-yr; `1 in 67B` srv-yr)** active on 1 Gbps LAN and **`2.69e-11` (`1 in 37.2B` clus-yr; `1 in 112B` srv-yr)** on 10 Gbps LAN against transient hardware faults (`1 in 15.0B` idle with `1 s` pump). Under persistent single-core CPU defects requiring a **6–24 hr** swap, the 2 surviving hosts stay online at `1 in 22M`–`5.5M` clus-yr (clean fresh `run` on a second fault, never silent corruption).
-> - **Operational Availability (Uptime):** Single-node faults, failovers (`~100 ms` default, tunable to `~50 ms` on dedicated low-jitter LANs), restarts, and maintenance are masked online without resetting the run; end-to-end uptime is governed by network redundancy and operations (typically 4–5 nines) rather than the State Durability floor.
+> - **Operational Availability (Uptime):** Follower faults and restarts are masked online with no write pause, and leader faults recover via a brief leader election (`~100 ms` default, tunable to `~50 ms` on dedicated low-jitter LANs) without resetting the run; end-to-end uptime is governed by network redundancy and operations (typically 4–5 nines) rather than the State Durability floor.
 
 ---
 
@@ -25,7 +25,7 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 | **State Durability — Persistent CPU Core (`6 hr` swap)** | **`1.55e-13`** *(1 in 6.4T clus-yr — 64× better)* | `4.52e-08` *(1 in 22.1M clus-yr)* | `1.0e-11` *(1 in 100B)* |
 | **State Durability — Persistent CPU Core (`12 hr` swap)** | **`6.20e-13`** *(1 in 1.6T clus-yr — 16× better)* | `9.04e-08` *(1 in 11.1M clus-yr)* | `1.0e-11` *(1 in 100B)* |
 | **State Durability — Persistent CPU Core (`24 hr` swap)** | **`2.48e-12`** *(1 in 404B clus-yr — 4× better)* | `1.81e-07` *(1 in 5.5M clus-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Operational Availability** *(Failovers, restarts, network/ops)* | Ops-bound *(typically 4–5 nines)* | Ops-bound *(typically 3–4 nines)* | Separate from durability |
+| **Operational Availability** *(Leader elections, network/ops)* | Ops-bound *(typically 4–5 nines)* | Ops-bound *(typically 3–4 nines)* | Separate from durability |
 
 *(See §3.3 for **8 MiB** and **256 MiB** ECC tiers, and §3.4 for idle pump sensitivity across `1 s`, `2 s`, `10 s`, `60 s`, and no pump.)*
 
@@ -34,7 +34,7 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 - **State Durability (Run Continuity — `REPAIR_NO_QUORUM` → fresh `run`):**
   - A **5-node cluster ($f = 2$)** scales as $60\lambda^3 T_{\text{repair}}^2$ per cluster-year during serial single-donor repair and $30\lambda^3 T_{\text{dwell}}^2$ (or $40\lambda^3 (T_{\text{pump}}/2)^2$ under synchronized periodic pump ticks) during parallel latent dwell. Because 4 healthy nodes remain after any single failure, 5-node absorbs both transient soft errors and `6–24 hr` persistent hardware replacements while staying **4× to $10^8\times$ better than $10^{-11}$ / cluster-year**.
   - A **3-node cluster ($f = 1$)** scales as $6\lambda^2 T_{\text{vuln}}$ per cluster-year. Because MonsterXt has zero disk rot, hashes 100% of WASM RAM on every batch, keeps compact in-memory `DB1` (`~9.54 MiB`), and finishes full online repairs in `~0.87–1.65 s`, 3-node transient-fault durability is **~10,000× stronger than disk-backed MonsterFt** — landing in the **tens of billions of cluster-years** (`1 in 22.3B`–`37.2B` active, `1 in 15.0B` steady idle). When a persistent single-core CPU defect takes 1 node offline, the 2 surviving hosts keep the cluster online, and State Durability during the swap window is governed by host replacement `MTTR_HW` (`1 in 22M`–`5.5M` clus-yr at `6–24 hr`).
-- **Operational Availability:** Brief write pauses during leader elections (`~100 ms` under defaults; tunable to `~50 ms` on dedicated low-jitter LANs via `election_timeout = 50`, `tick_interval = 2 ms`, and `repair.pages = 64–128` or 10 Gbps LAN), restarts, or network blips affect *uptime* (4–5 nines) without endangering *run continuity* or *integrity*. The `1 s` idle pump is strictly a **state durability** control — it bounds how long a latent bit flip can sit undetected in WASM RAM or cold `DB1` during quiet intervals.
+- **Operational Availability:** Follower faults and restarts incur no write pause; brief write pauses during leader elections (`~100 ms` under defaults; tunable to `~50 ms` on dedicated low-jitter LANs via `election_timeout = 50`, `tick_interval = 2 ms`, and `repair.pages = 64–128` or 10 Gbps LAN) or network blips affect *uptime* (4–5 nines) without endangering *run continuity* or *integrity*. The `1 s` idle pump is strictly a **state durability** control — it bounds how long a latent bit flip can sit undetected in WASM RAM or cold `DB1` during quiet intervals.
 
 ---
 
