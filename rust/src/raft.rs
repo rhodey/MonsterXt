@@ -141,7 +141,7 @@ impl Engine {
     ) -> Result<()> {
         let mut granted = false;
         let run_ok = if self.repair_needed {
-            run.is_none()
+            run.is_none() && !self.target_donor_live(ctx.executor.timems())
         } else {
             run == self.run
         };

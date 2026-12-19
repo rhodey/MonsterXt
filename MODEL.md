@@ -1,6 +1,6 @@
 # MonsterXt Reliability & Fault-Tolerance Analysis
 
-> **5-Node & 3-Node ECC Linux Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1s` Internal Pump, 2-Physical-Core CPU Pinning):**
+> **5-Node & 3-Node ECC Linux Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1s` Internal Pump, 3-Physical-Core CPU Pinning):**
 > MonsterXt separates **Integrity (Safety)** and **State Durability (Run Continuity)** from **Operational Availability** (analogous to AWS S3's 11-nines durability vs. 4–5-nines uptime):
 > - **Integrity (No Silent Data Corruption):** **`< 5e-15` / cluster-year** (`> 14 nines`, `> 1 in 200T` cluster-years; `< 1e-15` / server-year) for both **5-node** and **3-node** clusters.
 > - **State Durability (Run Continuity — No Unrecoverable Quorum Loss):**
@@ -10,7 +10,7 @@
 
 ---
 
-## 1. Headline Quantitative Summary (64 MiB WASM RAM, Library Defaults, ECC Linux Rust, Hardened User Contract, 2-Core Pinning)
+## 1. Headline Quantitative Summary (64 MiB WASM RAM, Library Defaults, ECC Linux Rust, Hardened User Contract, 3-Core Pinning)
 
 Library defaults (`keep = 1_000 / 1_500`, `repair.pages = 256` = 1 MiB/chunk, `repair.timeout = 10_000` ms, `election_timeout = 100` ms, `append_timeout = 300` ms; `10,000 CMD/s` = `100` batches/s × `100` CMDs/batch at `128 B/CMD` → `6.4 KiB/entry` avg, `~9.54 MiB` `1× DB1`; 1 Gbps LAN $T_{\text{vuln}} \approx 1.65\text{ s}$, 10 Gbps LAN $T_{\text{vuln}} \approx 0.87\text{ s}$) with the **Hardened User Contract** (including the recommended **`1 s` internal pump** when no application traffic is flowing).
 
@@ -30,11 +30,11 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 *(See §3.3 for **8 MiB** and **256 MiB** ECC tiers, and §3.4 for idle pump sensitivity across `1 s`, `2 s`, `10 s`, `60 s`, and no pump.)*
 
 **Why State Durability ≠ Operational Availability (and how 5-node vs. 3-node compare):**
-- **Integrity (Safety — SDC):** Both **5-node** and **3-node** clusters exceed $10^{-11}$ / cluster-year by $> 3$ orders of magnitude under the independent-component fault model (excluding common-mode kernel, uncore, and shared-`.text` faults) with 2-physical-core pinning (`XT_CHK_FRAME = 8` bytes yields a single-fault false-negative escape rate of $\sim 1.1\times 10^{-2} \times 2^{-64} \approx 6.0\times 10^{-22}$ / server-year; `XT_CHK_CMD = 16` bytes is 128-bit).
+- **Integrity (Safety — SDC):** Both **5-node** and **3-node** clusters exceed $10^{-11}$ / cluster-year by $> 3$ orders of magnitude under the independent-component fault model (excluding common-mode kernel, uncore, and shared-`.text` faults) with 3-physical-core pinning (`XT_CHK_FRAME = 8` B collision $\sim 6.0\times 10^{-22}$ / srv-yr, `XT_CHK_CMD = 16` B collision $< 10^{-38}$, `≥ 64`-bit app checksum on Gate ingress/egress $\sim 10^{-26}$, and independent simultaneous multi-node identical corruption $< 10^{-20}$).
 - **State Durability (Run Continuity — `REPAIR_NO_QUORUM` → fresh `run`):**
   - A **5-node cluster ($f = 2$)** scales as $60\lambda^3 T_{\text{repair}}^2$ per cluster-year during serial single-donor repair and $30\lambda^3 T_{\text{dwell}}^2$ (or $40\lambda^3 (T_{\text{pump}}/2)^2$ under synchronized periodic pump ticks) during parallel latent dwell. Because 4 healthy nodes remain after any single failure, 5-node absorbs both transient soft errors and `6–24 hr` persistent hardware replacements while staying **4× to 100M× better than $10^{-11}$ / cluster-year**.
   - A **3-node cluster ($f = 1$)** scales as $6\lambda^2 T_{\text{vuln}}$ per cluster-year. Because MonsterXt has zero disk rot, hashes 100% of WASM RAM on every batch, keeps compact in-memory `DB1` (`~9.54 MiB`), and finishes full online repairs in `~0.87–1.65 s`, 3-node transient-fault durability is **~10,000× stronger than disk-backed MonsterFt** — landing in the **tens of billions of cluster-years** (`1 in 22.3B`–`37.2B` active, `1 in 15.0B` steady idle). When a persistent single-core CPU defect takes 1 node offline, the 2 surviving hosts keep the cluster online, and State Durability during the swap window is governed by host replacement `MTTR_HW` (`1 in 22M`–`5.5M` clus-yr at `6–24 hr`).
-- **Operational Availability:** Follower faults and restarts incur no write pause; brief write pauses during leader elections (`~100 ms` under defaults; tunable to `~50 ms` on dedicated low-jitter LANs via `election_timeout = 50`, `tick_interval = 2 ms`, and `repair.pages = 64–128` or 10 Gbps LAN) or network blips affect *uptime* (4–5 nines) without endangering *run continuity* or *integrity*. The `1 s` idle pump is strictly a **state durability** control — it bounds how long a latent bit flip can sit undetected in WASM RAM or cold `DB1` during quiet intervals.
+- **Operational Availability:** Follower faults and restarts incur no write pause; brief write pauses during leader elections (`~100 ms` under defaults; tunable to `~50 ms` on dedicated low-jitter LANs via `election_timeout = 50`, `append_timeout = 150`, and `tick_interval = 2 ms`) or network blips affect *uptime* (4–5 nines) without endangering *run continuity* or *integrity*. The `1 s` idle pump is strictly a **state durability** control — it bounds how long a latent bit flip can sit undetected in WASM RAM or cold `DB1` during quiet intervals.
 
 ---
 
@@ -93,13 +93,13 @@ Every command batch computes `XXH3-128` over the full WASM linear memory (`~15 G
 - **Cooperative donor hashing:** While a repair snapshot is pinned in `Apply`, `execute_inner` streams `XXH3-128` in `4 MiB` chunks and yields cooperatively so `RepairRamRead` requests complete with `< 0.3 ms` queueing delay (zero overhead when no repair is active).
 - **Sequential chunk transfer & end-to-end vulnerability window ($T_{\text{vuln}}$):** `Target` transfers `DB1` then WASM RAM one chunk of `repair.pages × 4 KiB` per round-trip (`8×` local IPC hops across `64 KiB` `shmem` rings per RAM chunk). $T_{\text{vuln}}$ below includes **all** real recovery phases: `Supervisor` kill/reap + `restart_delay = 25 ms` + 3 child spawns + Cranelift WASM compilation + initial `memory_hash()` + TCP reconnect + heartbeat wait + `repair_begin` commit/pin/vote + sequential `DB1` & RAM transfer + `ProtocolStore::install` (deserialize + re-serialize hash check) + `Apply` swap + post-install log catch-up.
 
-| WASM RAM Tier & Config (ECC Linux, `100` CMDs/batch @ `128 B/CMD`) | Per-Batch Hash Time (Max Hz @ 50% 1c) | `1× DB1` Avg (`keep`) | Steady / Donor Peak RAM *(incl. `16 MiB` sample buf)* | Single Chunk RTT *(vs. `rpc_timeout`)* | Est. End-to-End $T_{\text{vuln}}$ *(1 Gbps / 10 Gbps)* |
+| WASM RAM Tier & Config (ECC Linux, `100` CMDs/batch @ `128 B/CMD`) | Per-Batch Hash Time (Max Hz @ 50% 1c) | `1× DB1` Avg (`keep`) | Steady / Donor Peak RAM *(incl. `16 MiB` sample buf)* | Single Chunk RTT *(vs. `append_timeout`)* | Est. End-to-End $T_{\text{vuln}}$ *(1 Gbps / 10 Gbps)* |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **8 MiB — Compact Control Loop** *(`keep = 1_000 / 1_500`, `pages = 256` = 1 MiB, `timeout = 10 s`, 100 Hz)* | `0.53 ms` (`~900 Hz`) | `~9.54 MiB` *(`10` chunks)* | `~43 MiB` / **`~78 MiB`** | `~13 ms` / `~5 ms` *(vs. 30 ms)* | **`0.75 s`** / **`0.60 s`** |
-| **64 MiB — Library Defaults** *(`keep = 1_000 / 1_500`, `pages = 256` = 1 MiB, `timeout = 10 s`, 100 Hz)* | `4.2 ms` (`~120 Hz`) | `~9.54 MiB` *(`10` chunks)* | `~99 MiB` / **`~190 MiB`** | `~13 ms` / `~5 ms` *(vs. 30 ms)* | **`1.65 s`** / **`0.87 s`** |
-| **256 MiB — Large Server** *(`keep = 1_000 / 1_500`, `pages = 256` = 1 MiB, `timeout = 15 s`, 30 Hz)* | `16.7 ms` (`~30 Hz`) | `~9.54 MiB` *(`10` chunks)* | `~291 MiB` / **`~574 MiB`** | `~13 ms` / `~5 ms` *(vs. 30 ms)* | **`4.10 s`** / **`1.58 s`** |
+| **8 MiB — Compact Control Loop** *(`keep = 1_000 / 1_500`, `pages = 256` = 1 MiB, `timeout = 10 s`, 100 Hz)* | `0.53 ms` (`~900 Hz`) | `~9.54 MiB` *(`10` chunks)* | `~43 MiB` / **`~78 MiB`** | `~13 ms` / `~5 ms` *(vs. 300 ms)* | **`0.75 s`** / **`0.60 s`** |
+| **64 MiB — Library Defaults** *(`keep = 1_000 / 1_500`, `pages = 256` = 1 MiB, `timeout = 10 s`, 100 Hz)* | `4.2 ms` (`~120 Hz`) | `~9.54 MiB` *(`10` chunks)* | `~99 MiB` / **`~190 MiB`** | `~13 ms` / `~5 ms` *(vs. 300 ms)* | **`1.65 s`** / **`0.87 s`** |
+| **256 MiB — Large Server** *(`keep = 1_000 / 1_500`, `pages = 256` = 1 MiB, `timeout = 15 s`, 30 Hz)* | `16.7 ms` (`~30 Hz`) | `~9.54 MiB` *(`10` chunks)* | `~291 MiB` / **`~574 MiB`** | `~13 ms` / `~5 ms` *(vs. 300 ms)* | **`4.10 s`** / **`1.58 s`** |
 
-*Why `keep = 1_000 / 1_500` and `repair.pages = 256` are the defaults:* Because `prune()` continues running while a donor copies RAM (`DonorPhase::Copy`), `keep.target` must satisfy `keep.target >= entry_rate × T_repair` with headroom so the target can catch up without triggering `Code::ReplForgot` → `REPAIR_NO_REPL`. At `10,000 CMD/s` (`100` batches/s = `200` entries/s), `keep.target = 1_000` provides a **`5.0 s`** catch-up window (`~3×` typical 64 MiB repair time on 1 Gbps LAN; `50 s` at `10 Hz`), while `repair.pages = 256` (`1 MiB`/chunk) keeps chunk RTT at `~13 ms` on 1 Gbps LAN (`2.3×` below `rpc_timeout = 30 ms`; `6×` below on 10 Gbps). For workloads running above `200` entries/s or requiring catch-up across the full `10 s` `repair.timeout`, raise `keep.target` proportionally (e.g., `keep = 2_000 / 2_500` gives `10.0 s` at `200` entries/s).
+*Why `keep = 1_000 / 1_500` and `repair.pages = 256` are the defaults:* Because `prune()` continues running while a donor copies RAM (`DonorPhase::Copy`), `keep.target` must satisfy `keep.target >= entry_rate × T_repair` with headroom so the target can catch up without triggering `Code::ReplForgot` → `REPAIR_NO_REPL`. At `10,000 CMD/s` (`100` batches/s = `200` entries/s), `keep.target = 1_000` provides a **`5.0 s`** catch-up window (`~3×` typical 64 MiB repair time on 1 Gbps LAN; `50 s` at `10 Hz`), while `repair.pages = 256` (`1 MiB`/chunk) keeps chunk RTT at `~13 ms` on 1 Gbps LAN (over `20×` below the `300 ms` repair chunk RPC timeout `max(append_timeout, rpc_timeout)`). For workloads running above `200` entries/s or requiring catch-up across the full `10 s` `repair.timeout`, raise `keep.target` proportionally (e.g., `keep = 2_000 / 2_500` gives `10.0 s` at `200` entries/s).
 
 ### 3.3 Exact Two-Class CTMC State Durability (`REPAIR_NO_QUORUM` / Run Reset)
 
@@ -107,7 +107,7 @@ Solved with exact rational CTMCs separating **WASM RAM** (verified every batch o
 
 #### A. ECC Linux Servers — Transient Hardware Faults (`T_vuln` Software Repair)
 
-| Scenario (Rust Runtime, `100` CMDs/batch @ `128 B/CMD`, Hardened Contract, 2-Core Pinning) | $T_{\text{vuln}}$ | **5-Node Full HW** *(clus-yr)* | **3-Node DRAM-Only** *(clus-yr)* | **3-Node Full HW** *(clus-yr)* |
+| Scenario (Rust Runtime, `100` CMDs/batch @ `128 B/CMD`, Hardened Contract, 3-Core Pinning) | $T_{\text{vuln}}$ | **5-Node Full HW** *(clus-yr)* | **3-Node DRAM-Only** *(clus-yr)* | **3-Node Full HW** *(clus-yr)* |
 | :--- | ---: | :--- | :--- | :--- |
 | **8 MiB — Active 100 Hz (1 Gbps LAN)** | `0.75 s` | **`2.84e-19`** *(1 in 3.5Qi)* | `3.31e-11` *(1 in 30.2B)* | **`3.80e-11`** *(1 in 26.3B)* |
 | **8 MiB — Active 100 Hz (10 Gbps LAN)** | `0.60 s` | **`2.46e-19`** *(1 in 4.1Qi)* | `3.03e-11` *(1 in 33.0B)* | **`3.46e-11`** *(1 in 28.9B)* |
@@ -141,7 +141,7 @@ Each pump tick appends 2 lightweight entries (`CMD` + `SYNC`), verifying 100% of
 | **`2 s` Pump** | `1.0 s` / `1,250 s` | `0.21%` | **`1.67e-18`** / **`5.76e-16`** *(1 in 598Q / 1.7Q)* | **`9.89e-11`** / **`1.40e-09`** *(1 in 10.1B / 712M)* |
 | **`10 s` Pump** | `5.0 s` / `104 min` | `0.04%` | **`2.60e-17`** / **`1.41e-14`** *(1 in 38.5Q / 71.1T)* | `3.56e-10` / `6.87e-09` *(1 in 2.8B / 146M)* |
 | **`60 s` Pump** *(lightweight 5-node option)* | `30 s` / `10.4 hr` | `0.01%` | **`8.42e-16`** / **`5.04e-13`** *(1 in 1.2Q / 2.0T)* | `1.96e-09` / `4.10e-08` *(1 in 509M / 24.4M)* |
-| **No Pump** *(24 hr completely quiescent)* | `12 hr` / `∞` | `0%` | `5.02e-11` *(1 in 19.9B)* | `8.14e-07` *(1 in 1.2M)* |
+| **No Pump** *(24 hr completely quiescent)* | `12 hr` / `∞` | `0%` | `6.70e-11` *(1 in 14.9B)* | `8.14e-07` *(1 in 1.2M)* |
 
 *(Note: Synchronized periodic pump ticks across all 5 nodes increase the 3-node simultaneous-dwell rate by `4/3×` [+33%] over independent exponential checks — negligible relative to 5-node's 6–8 orders of magnitude margin.)*
 
@@ -157,32 +157,33 @@ MonsterXt nodes restart with empty `:memory:` `DB1`s **by design** and remain im
 
 ---
 
-## 5. 2-Physical-Core CPU Pinning (Linux)
+## 5. 3-Physical-Core CPU Pinning (Linux)
 
 ### Why It Is Required for Full-Hardware $10^{-11}$
-- Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA` and `procB` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 2-Proc DMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes). Without 2-physical-core pinning, silent deterministic single-core CPU faults limit a cluster to roughly $\sim 10^{-5}$ / cluster-year under Full Hardware regardless of cluster size.
-- Pinning `procA` and `procB` onto **2 distinct physical cores** (2 physical cores only — never 1 shared core, and never SMT/Hyper-Threading siblings sharing a physical core) guarantees:
+- Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA` and `procB` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 2-Proc DMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes). Similarly, if `Gate` can share a defective core with `procA` and `Apply`, the single core covers the leader's local `ClientReply` comparison (`procA` vs. `procB` at `Gate`). Without physical-core pinning, silent deterministic single-core CPU faults limit a cluster to roughly $\sim 10^{-5}$ / cluster-year under Full Hardware regardless of cluster size.
+- Pinning `procA`, `procB`, and `Gate` onto **3 distinct physical cores** (never SMT/Hyper-Threading siblings sharing a physical core; `Apply` may share Core 0/1 or take a 4th core because remote quorum `SYNC` always cross-checks `Apply`) guarantees:
   - At most **1** `Proc` runs on any defective core — preserving **100%** runtime fail-stop detection at `Gate` (`procA` payload vs. `procB` `XT_CHK_FRAME`).
-  - Any single defective core also overlaps at most 1 `Proc` with `Gate` or `Apply`, keeping `Apply`/`Proc`/`Gate` cross-checks independent.
+  - `Gate` never shares a defective core with either `Proc`, keeping the local `ClientReply` DMR check independent even if `Apply` and one `Proc` share a core.
 - **Eliminating shared userspace `.text` DRAM frames:** On Linux, running `procA` and `procB` from the same binary inode maps their read-only `.text`/`.rodata` pages to the same physical DRAM frames. For high-assurance deployments, deploy `procA` and `procB` as **2 separate binary copies on disk (distinct inodes)** — ideally statically linked (e.g., `musl`) — so a single userspace code-page DRAM flip cannot affect both Procs identically. (Common-mode Linux kernel and CPU uncore/L3/memory-controller faults remain outside the independent-component fault model.)
 
 ### Operator Configuration (Outside the Library)
 - Because MonsterXt runs `Gate`, `procA`/`procB`, and `Apply` as separate OS processes launched by the operator or supervisor, Linux scheduler controls handle CPU affinity cleanly outside the library (avoiding platform-specific topology code and container cgroup conflicts; macOS and non-Linux dev setups simply skip pinning).
-- **1. Pick 2 distinct physical cores (`(SOCKET, CORE)` pairs):**
+- **1. Pick 3 distinct physical cores (`(SOCKET, CORE)` pairs):**
   ```sh
   lscpu -e=CPU,SOCKET,CORE,ONLINE
   # Or inspect sysfs directly:
   grep -H . /sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}
   ```
-  - On non-SMT ARM64 hosts (e.g., AWS Graviton / `c8g`), each logical CPU is a distinct physical core (e.g., `0`, `1`).
-  - On x86_64 hosts with SMT/Hyper-Threading enabled, two logical CPUs share one `(SOCKET, CORE)` — pick one CPU from each of 2 **different** physical `CORE`s (never sibling threads of the same core).
-- **2. Pin each `Proc` process at launch (or via `sched_setaffinity`):**
-  - Wrap `procA` and `procB` with `taskset -c <cpu>` in your `Supervisor` `ChildSpec` or service launcher:
+  - On non-SMT ARM64 hosts (e.g., AWS Graviton / `c8g`), each logical CPU is a distinct physical core (e.g., `0`, `1`, `2`).
+  - On x86_64 hosts with SMT/Hyper-Threading enabled, two logical CPUs share one `(SOCKET, CORE)` — pick one CPU from each of 3 **different** physical `CORE`s (never sibling threads of the same core).
+- **2. Pin `procA`, `procB`, and `Gate` at launch (or via `sched_setaffinity`):**
+  - Wrap `procA`, `procB`, and `Gate` with `taskset -c <cpu>` in your `Supervisor` `ChildSpec` or service launcher:
     ```sh
     taskset -c 0 /path/to/procA ...
     taskset -c 1 /path/to/procB ...
+    taskset -c 2 /path/to/gate ...
     ```
-  - Alternatively, call `sched_setaffinity(0, ...)` (e.g., via `libc` or the `core_affinity` crate) early in `procA` / `procB` `main()`, or combine container/cgroup `cpuset.cpus` (or systemd `CPUAffinity=`) with per-child `taskset`.
+  - Alternatively, call `sched_setaffinity(0, ...)` (e.g., via `libc` or the `core_affinity` crate) early in `procA` / `procB` / `Gate` `main()`, or combine container/cgroup `cpuset.cpus` (or systemd `CPUAffinity=`) with per-child `taskset`.
 - **3. Verify live affinity:**
   ```sh
   taskset -pc <proc_pid>

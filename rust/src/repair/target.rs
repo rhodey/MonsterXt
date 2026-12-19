@@ -63,6 +63,7 @@ pub(crate) struct Target {
     nonce: String,
     seq: Option<i64>,
     deadline: u64,
+    last_contact: u64,
     timer: TimerId,
     request: Option<u64>,
     retry: Option<TimerId>,
@@ -92,14 +93,20 @@ impl Target {
     }
 }
 impl Engine {
+    pub(crate) fn target_donor_live(&self, now: u64) -> bool {
+        self.repair.target.as_ref().is_some_and(|target| {
+            now.saturating_sub(target.last_contact) < self.opts.election_timeout
+        })
+    }
     pub(crate) fn start_target(
         &mut self,
         ctx: &mut Context<'_>,
         leader: String,
         run: String,
     ) -> Result<()> {
-        if let Some(existing) = &self.repair.target {
+        if let Some(existing) = self.repair.target.as_mut() {
             if existing.leader == leader && existing.run == run {
+                existing.last_contact = ctx.executor.timems();
                 return Ok(());
             }
             if existing.phase != TargetPhase::Transfer {
@@ -137,13 +144,15 @@ impl Engine {
             ctx.executor
                 .after(timeout, Task::Repair(RepairTask::TargetTimeout { id }), 0)?;
         let nonce = self.random.nonce();
+        let now = ctx.executor.timems();
         self.repair.target = Some(Target {
             id,
             leader,
             run,
             nonce,
             seq: None,
-            deadline: ctx.executor.timems() + timeout,
+            deadline: now + timeout,
+            last_contact: now,
             timer,
             request: None,
             retry: None,
@@ -204,11 +213,16 @@ impl Engine {
         target.request = Some(cid);
         let leader = target.leader.clone();
         let remaining = target.deadline.saturating_sub(ctx.executor.timems()).max(1);
+        let rpc_budget = self
+            .opts
+            .append_timeout
+            .max(self.rpc_timeout())
+            .min(remaining);
         self.request(
             ctx,
             leader,
             rpc,
-            self.rpc_timeout().min(remaining),
+            rpc_budget,
             RequestKind::Repair(RepairTask::Target { id, op }),
             Error::new(Code::RpcTimeout, "repair request timeout"),
         )?;
@@ -260,6 +274,7 @@ impl Engine {
         let Some(Rpc::Ack { fields, .. }) = reply else {
             return Err(Error::new(Code::RpcIllegal, "repair ACK is illegal"));
         };
+        target.last_contact = ctx.executor.timems();
         match op {
             TargetOp::Request => {
                 if fields.seq.is_some_and(|s| s < 0) {

@@ -319,7 +319,8 @@ class RaftEngine {
       this.warn(err)
     }
     let granted = false
-    const runOk = this.repairNeeded ? msg.run === null : msg.run === this.run
+    const donorLive = this.repairTarget?.isDonorLive() ?? false
+    const runOk = this.repairNeeded ? (msg.run === null && !donorLive) : msg.run === this.run
     if (valid && term >= this.term && runOk) {
       const wasLeader = this.state === LEADER
       this.advanceTerm(term, null, wasLeader)
