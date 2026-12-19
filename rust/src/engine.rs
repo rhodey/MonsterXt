@@ -47,8 +47,8 @@ const DEFAULT_RPL_MAX_BYTES: usize = 32 * 1024 * 1024;
 impl Default for Options {
     fn default() -> Self {
         Self {
-            election_timeout: 200,
-            append_timeout: 500,
+            election_timeout: 100,
+            append_timeout: 300,
             rpc_max: DEFAULT_RPL_MAX,
             rpc_max_bytes: DEFAULT_RPL_MAX_BYTES,
             quorum: None,

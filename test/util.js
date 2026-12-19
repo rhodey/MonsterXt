@@ -120,8 +120,8 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   const opts = normalizeRaftOptions({
     electionTimeout: undefined, appendTimeout: undefined, rpcMax: undefined, rpcMaxBytes: undefined,
   })
-  t.equal(opts.electionTimeout, 300)
-  t.equal(opts.appendTimeout, 500)
+  t.equal(opts.electionTimeout, 100)
+  t.equal(opts.appendTimeout, 300)
   t.ok(opts.rpcMax > 0)
   t.ok(opts.rpcMaxBytes > 0)
   t.throws(() => normalizeRaftOptions({ electionTimeout: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)

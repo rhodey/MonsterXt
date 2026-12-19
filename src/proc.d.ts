@@ -6,9 +6,9 @@ import type { DiagnosticEvents, ProcRole, Send } from './types.js'
 export interface ProcOptions {
   /** Milliseconds; defaults to 1,000. */
   localTimeout?: number
-  /** Milliseconds; defaults to 300. */
+  /** Milliseconds; defaults to 100. */
   electionTimeout?: number
-  /** Total public append deadline in milliseconds; also bounds Raft appends and defaults to 500. */
+  /** Total public append deadline in milliseconds; also bounds Raft appends and defaults to 300. */
   appendTimeout?: number
   quorum?: number
   /** Maximum entries per replication request; defaults to 1,024. */
