@@ -160,3 +160,7 @@ path = "example2/apply.rs"
 [[example]]
 name = "monsterxt-bench"
 path = "bench/entry.rs"
+
+[[example]]
+name = "monsterxt-repair-bench"
+path = "bench/repair/entry.rs"
