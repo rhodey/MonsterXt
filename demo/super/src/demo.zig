@@ -3377,12 +3377,13 @@ pub fn main(init: std.process.Init) !void {
                     .xt_leader_rf_fail => {
                         const xt_l = xt_leader.slice();
                         if (nodeIndex(xt_l)) |xt_l_idx| {
-                            logCallout("[CHAOS] >>> LEADER-ONLY RF FAILURE on Xt leader xt-{s} (10s — followers relay via gate.sample!) <<<", .{xt_l});
+                            const duration_ms: u64 = 6_000;
+                            logCallout("[CHAOS] >>> LEADER-ONLY RF FAILURE on Xt leader xt-{s} (6s — followers relay via gate.sample!) <<<", .{xt_l});
                             rf_drop_node.set(xt_l);
-                            rf_drop_until_ms = t + 10_000;
-                            xt_node_notes[xt_l_idx].set("rf down", t, 10_000);
+                            rf_drop_until_ms = t + duration_ms;
+                            xt_node_notes[xt_l_idx].set("rf down", t, duration_ms);
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: Leader-Only RF Failure on xt-{s}", .{xt_l}) catch "CHAOS: Leader RF Failure";
-                            hud_toast.show(.warn, ttl_txt, "", t, 6000);
+                            hud_toast.show(.warn, ttl_txt, "", t, duration_ms);
                             hud_dirty = true;
                         }
                     },
@@ -3520,11 +3521,12 @@ pub fn main(init: std.process.Init) !void {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
                         if (nodeIndex(ft_f)) |ft_f_idx| {
+                            const hud_ms: u64 = 6_000;
                             logCallout("[CHAOS] >>> SQLITE DISK GONE on Ft node {s} (wiping DB files, online peer rebuild) <<<", .{ft_f});
-                            ft_node_notes[ft_f_idx].set("disk gone", t, 6000);
+                            ft_node_notes[ft_f_idx].set("disk gone", t, hud_ms);
                             ft_node_live_ms[ft_f_idx] = 0;
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Gone on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Gone";
-                            hud_toast.show(.warn, ttl_txt, "", t, 5500);
+                            hud_toast.show(.warn, ttl_txt, "", t, hud_ms);
                             hud_dirty = true;
                             sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"wipe_sqlite\",\"restart_ms\":3000}}", .{});
                             chaos_busy_until_ms = t + 7500;
@@ -3537,11 +3539,12 @@ pub fn main(init: std.process.Init) !void {
                         const ft_f = pickFollower(ft_l_opt, ft_chaos_turn);
                         ft_chaos_turn += 1;
                         if (nodeIndex(ft_f)) |ft_f_idx| {
+                            const hud_ms: u64 = 6_000;
                             logCallout("[CHAOS] >>> SQLITE DISK DAMAGE on Ft node {s} (corrupting DB2, online repair) <<<", .{ft_f});
-                            ft_node_notes[ft_f_idx].set("disk dmg", t, 6000);
+                            ft_node_notes[ft_f_idx].set("disk dmg", t, hud_ms);
                             ft_node_live_ms[ft_f_idx] = 0;
                             const ttl_txt = std.fmt.bufPrint(&toast_buf, "CHAOS: SQLite Disk Damage on ft-{s}", .{ft_f}) catch "CHAOS: SQLite Disk Damage";
-                            hud_toast.show(.warn, ttl_txt, "", t, 5500);
+                            hud_toast.show(.warn, ttl_txt, "", t, hud_ms);
                             hud_dirty = true;
                             sendJson(ft_udp, cfg.ft_addrs[ft_f_idx], "{{\"type\":\"damage_sqlite\",\"restart_ms\":3000}}", .{});
                             chaos_busy_until_ms = t + 7500;
