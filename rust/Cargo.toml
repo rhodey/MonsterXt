@@ -1,6 +1,6 @@
 [package]
 name = "monsterxt"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -160,3 +160,7 @@ path = "example2/apply.rs"
 [[example]]
 name = "monsterxt-bench"
 path = "bench/entry.rs"
+
+[[example]]
+name = "monsterxt-repair-bench"
+path = "bench/repair/entry.rs"
