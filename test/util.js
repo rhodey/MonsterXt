@@ -2,7 +2,6 @@ import test from 'tape'
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { oneShot, raftSchemas, schemas, validate, normalizeRaftOptions, CMD_CHK_BYTES } from '../src/util.js'
-import { SQLiteLog } from '../src/log.js'
 import { readMeta } from '../src/utils.js'
 import * as utilm from '../src/utilm.js'
 import * as utilr from '../src/repair/utilr.js'
@@ -125,10 +124,6 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   t.ok(opts.rpcMax > 0)
   t.ok(opts.rpcMaxBytes > 0)
   t.throws(() => normalizeRaftOptions({ electionTimeout: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
-
-  const log = new SQLiteLog({ iterStepSize: undefined })
-  t.equal(log.iterStepSize, 1024)
-  t.throws(() => new SQLiteLog({ iterStepSize: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
 
   // parseProcRequest independently verifies apply_result frames and rejects bit flips with FRAME_CORRUPT.
   const cid = 1n

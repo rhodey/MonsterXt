@@ -17,12 +17,11 @@ impl Engine {
         if self.state == State::Leader || self.repair_needed {
             return Ok(());
         }
+        let election_timeout = self.opts.election_timeout_ms();
         let jitter = self
             .random
-            .int(0, (self.opts.election_timeout / 5).saturating_sub(1))?;
-        let delay = self
-            .opts
-            .election_timeout
+            .int(0, (election_timeout / 5).saturating_sub(1))?;
+        let delay = election_timeout
             .checked_add(jitter)
             .ok_or_else(|| Error::new(Code::RaftIllegal, "election deadline overflow"))?;
         self.election_timer = Some(ctx.executor.after(delay, Task::Election, 0)?);
@@ -287,9 +286,9 @@ impl Engine {
         ctx.store.log.append_batch(&entries, None)?;
         let seq = ctx.store.log.seq;
         let id = self.operation()?;
-        let timer = ctx
-            .executor
-            .after(self.opts.append_timeout, Task::AppendTimeout { id }, 0)?;
+        let timer =
+            ctx.executor
+                .after(self.opts.append_timeout_ms(), Task::AppendTimeout { id }, 0)?;
         self.append_waiters
             .insert(id, AppendWaiter { seq, timer, kind });
         let states: Vec<_> = self
@@ -504,7 +503,7 @@ impl Engine {
             ctx,
             to.into(),
             message,
-            self.opts.election_timeout,
+            self.opts.election_timeout_ms(),
             kind,
             Error::new(Code::HeartbeatTimeout, "heartbeat timeout"),
         )?;
@@ -630,15 +629,16 @@ impl Engine {
             seq_p,
             matched,
         };
+        let append_timeout = self.opts.append_timeout_ms();
         self.request(
             ctx,
             to.into(),
             message,
-            self.opts.append_timeout,
+            append_timeout,
             kind,
             Error::new(Code::RpcTimeout, "append timeout"),
         )?;
-        let interval = Self::three_tenths(self.opts.append_timeout);
+        let interval = Self::three_tenths(append_timeout);
         let timer = ctx.executor.after(
             interval,
             Task::Resend {

@@ -37,7 +37,7 @@ class MonsterProc extends EventEmitter {
     this.id = id
     this.nodes = [...new Set(nodes)].sort()
     this.tickCount = 0n
-    this.store = new ProtocolStore(opts)
+    this.store = new ProtocolStore()
     this.executor = new Executor()
     this.engine = null
     this.random = null

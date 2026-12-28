@@ -35,15 +35,10 @@ test('iterator batches lazily and preserves order', (t) => {
   const { create } = logFixture(t, '04-batches')
   const log = create()
   log.open()
-  const expected = ['zero', 'one', 'two', 'three', 'four']
+  const expected = Array.from({ length: 1026 }, (_, i) => String(i))
   log.db.exec('BEGIN IMMEDIATE')
   log.appendBatch(toEntries(expected))
   log.db.exec('COMMIT')
-
-  for (const iterStepSize of [1, 2, 3, 99]) {
-    const found = strings(collect(log.iter(0n, { iterStepSize })))
-    t.deepEqual(found, expected, `step size ${iterStepSize}`)
-  }
 
   const range = log._statements.range.all.bind(log._statements.range)
   let reads = 0
@@ -51,14 +46,19 @@ test('iterator batches lazily and preserves order', (t) => {
     reads++
     return range(...args)
   }
-  const iter = log.iter(0n, { iterStepSize: 2 })
+  const iter = log.iter(0n)
   t.equal(reads, 0, 'creating an iterator does not read rows')
-  t.equal(iter.next().value.entry.toString(), 'zero', 'first row is available')
+  t.equal(iter.next().value.entry.toString(), '0', 'first row is available')
   t.equal(reads, 1, 'first step reads one batch')
-  t.deepEqual(strings(collect(iter)), ['one', 'two', 'three', 'four'],
+  t.deepEqual(strings(collect(iter)), expected.slice(1),
     'remaining batches preserve order')
-  t.equal(reads, 3, 'five rows use three batches')
+  t.equal(reads, 2, '1026 rows use two batches')
   delete log._statements.range.all
+
+  t.deepEqual(strings(log.range(1023n, 1025n, 2)), ['1023', '1024'], 'range respects limit')
+  t.deepEqual(log.range(5n, 4n, 2), [], 'range returns empty when last < first')
+  t.throws(() => log.range(0n, 1n, 0), /\(log range\) limit must be int > 0/, 'range rejects zero limit')
+  t.throws(() => log.range(0n, 1n, 1.5), /\(log range\) limit must be int > 0/, 'range rejects fractional limit')
   t.end()
 })
 
@@ -126,12 +126,6 @@ test('iterator validates arguments', (t) => {
   throwsInvalidArgument(
     () => log.iter(0), /\(log iter\) seq must be bigint/,
     'non-bigint start')
-  throwsInvalidArgument(
-    () => log.iter(0n, { iterStepSize: 0 }),
-    /\(log iter\) iterStepSize must be int > 0/, 'zero step')
-  throwsInvalidArgument(
-    () => log.iter(0n, { iterStepSize: 1.5 }),
-    /\(log iter\) iterStepSize must be int > 0/, 'fractional step')
   t.end()
 })
 

@@ -120,8 +120,8 @@ fn join_error(err: tokio::task::JoinError) -> Error {
 
 fn proc_options() -> monsterxt::proc::Options {
     let mut opts = monsterxt::proc::Options::default();
-    opts.protocol.election_timeout = 450;
-    opts.protocol.append_timeout = 600;
+    opts.protocol.election_timeout = Duration::from_millis(450);
+    opts.protocol.append_timeout = Duration::from_millis(600);
     opts.protocol.keep = Some(Retention {
         target: 1_000,
         trigger: 1_250,
@@ -129,7 +129,7 @@ fn proc_options() -> monsterxt::proc::Options {
     opts.protocol.rpc_max = 128;
     opts.protocol.rpc_max_bytes = 32 * 1024;
     opts.protocol.repair.pages = 8;
-    opts.protocol.repair.timeout = 5_000;
+    opts.protocol.repair.timeout = Duration::from_millis(5_000);
     opts.local_timeout = Duration::from_millis(800);
     opts
 }

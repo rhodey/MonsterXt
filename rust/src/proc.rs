@@ -23,14 +23,12 @@ use std::{
 pub struct Options {
     pub protocol: engine::Options,
     pub local_timeout: Duration,
-    pub iter_step: usize,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
             protocol: engine::Options::default(),
             local_timeout: Duration::from_millis(500),
-            iter_step: 1024,
         }
     }
 }
@@ -78,19 +76,17 @@ impl Proc {
         let id = id.into();
         let (nodes, _) = protocol::membership(&id, nodes, options.protocol.quorum)?;
         options.protocol.validate()?;
-        if options.local_timeout.is_zero() || options.local_timeout.as_millis() > i64::MAX as u128 {
-            return Err(Error::new(
-                Code::ArgumentIllegal,
-                "localTimeout must be positive milliseconds",
-            ));
-        }
-        let store = ProtocolStore::new(options.iter_step)?;
+        let local_ms = engine::duration_ms(
+            options.local_timeout,
+            1,
+            "localTimeout must be positive milliseconds",
+        )?;
+        let store = ProtocolStore::new();
         let repair1 = RepairDb1::new();
         let startup = Startup::new(&options.protocol);
-        let local_ms = u64::try_from(options.local_timeout.as_millis()).unwrap_or(u64::MAX);
         let max_time_step = options
             .protocol
-            .election_timeout
+            .election_timeout_ms()
             .saturating_mul(10)
             .max(local_ms.saturating_mul(2));
         Ok(Self {

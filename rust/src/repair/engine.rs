@@ -236,7 +236,7 @@ impl Engine {
         }
         let id = self.operation()?;
         let timer = ctx.executor.after(
-            self.opts.repair.timeout,
+            self.opts.repair_timeout_ms(),
             Task::Repair(RepairTask::DonorTimeout { id }),
             0,
         )?;

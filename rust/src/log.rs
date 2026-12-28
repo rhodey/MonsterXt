@@ -32,6 +32,8 @@ pub struct Election {
     pub voted_for: Option<String>,
 }
 
+const ITER_STEP: usize = 1024;
+
 pub struct SqliteLog {
     pub seq: i64,
     pub term: i64,
@@ -39,7 +41,6 @@ pub struct SqliteLog {
     pub begin: i64,
     pub election: Election,
     prev_term: i64,
-    iter_step: usize,
     connection: Option<Connection>,
 }
 
@@ -94,15 +95,15 @@ pub(crate) fn row_error(error: rusqlite::Error, code: Code, context: &str) -> Er
     }
 }
 
+impl Default for SqliteLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SqliteLog {
-    pub fn new(iter_step: usize) -> Result<Self> {
-        if iter_step == 0 || iter_step > i64::MAX as usize {
-            return Err(Error::new(
-                Code::ArgumentIllegal,
-                "iterStepSize must be int > 0",
-            ));
-        }
-        Ok(Self {
+    pub fn new() -> Self {
+        Self {
             seq: -1,
             term: -1,
             head: None,
@@ -112,9 +113,8 @@ impl SqliteLog {
                 voted_for: None,
             },
             prev_term: -1,
-            iter_step,
             connection: None,
-        })
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -478,7 +478,7 @@ impl Iterator for LogIter<'_> {
                 self.next = None;
                 return None;
             }
-            match self.log.range(next, self.last, self.log.iter_step) {
+            match self.log.range(next, self.last, ITER_STEP) {
                 Ok(rows) if rows.is_empty() => {
                     self.next = None;
                     return None;

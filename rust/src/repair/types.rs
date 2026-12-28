@@ -1,45 +1,41 @@
 //! Repair configuration and typed messages shared by existing owners.
 use crate::wire::Digest;
 use crate::{
+    engine::duration_ms,
     error::{Code, Error, Result},
     protocol::Hash,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 pub fn is_run(run: &str) -> bool {
     run.len() == 16
         && run.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && run != "0000000000000000"
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RepairOptions {
-    #[serde(rename = "repairPages")]
     pub pages: u32,
-    #[serde(rename = "repairTimeout")]
-    pub timeout: u64,
+    pub timeout: Duration,
 }
 impl Default for RepairOptions {
     fn default() -> Self {
         Self {
             pages: 256,
-            timeout: 10_000,
+            timeout: Duration::from_secs(10),
         }
     }
 }
 impl RepairOptions {
     pub fn validate(&self) -> Result<()> {
-        if self.pages == 0
-            || self.pages > 0xffff_fffe
-            || self.timeout == 0
-            || self.timeout > i64::MAX as u64
-        {
-            Err(Error::new(
+        if self.pages == 0 || self.pages > 0xffff_fffe {
+            return Err(Error::new(
                 Code::ArgumentIllegal,
                 "repair options must be positive",
-            ))
-        } else {
-            Ok(())
+            ));
         }
+        duration_ms(self.timeout, 1, "repair options must be positive")?;
+        Ok(())
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

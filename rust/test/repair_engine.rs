@@ -15,7 +15,7 @@ fn donor(ids: &[&str]) -> Protocol {
         Options {
             repair: RepairOptions {
                 pages: 1,
-                timeout: 60,
+                timeout: std::time::Duration::from_millis(60),
             },
             ..Default::default()
         },

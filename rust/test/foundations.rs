@@ -287,8 +287,8 @@ fn executor_failed_input_skips_completion_and_clears_runnable_work() -> Result<(
 #[test]
 fn log_is_private_exclusive_and_tracks_entry_terms() -> Result<()> {
     use monsterxt::log::{LogEntry, SqliteLog};
-    let mut a = SqliteLog::new(2)?;
-    let mut b = SqliteLog::new(2)?;
+    let mut a = SqliteLog::new();
+    let mut b = SqliteLog::new();
     a.open(|_| Ok(()))?;
     b.open(|_| Ok(()))?;
     let mode: String = a
@@ -372,7 +372,7 @@ fn log_is_private_exclusive_and_tracks_entry_terms() -> Result<()> {
 #[test]
 fn log_overflow_and_missing_trailing_range_are_bounded() -> Result<()> {
     use monsterxt::log::{LogEntry, SqliteLog};
-    let mut log = SqliteLog::new(2)?;
+    let mut log = SqliteLog::new();
     log.open(|_| Ok(()))?;
     log.db()?.execute(
         "INSERT INTO raft_log(seq,term,entry) VALUES(?,1,x'01')",
@@ -400,7 +400,7 @@ fn log_overflow_and_missing_trailing_range_are_bounded() -> Result<()> {
     // open_image must reject an empty or missing-table SQLite image with LogCorrupt.
     let mut empty_db = rusqlite::Connection::open_in_memory()?;
     let empty_image = empty_db.serialize(rusqlite::MAIN_DB)?.to_vec();
-    let mut restored = SqliteLog::new(2)?;
+    let mut restored = SqliteLog::new();
     assert_eq!(
         restored.open_image(&empty_image).unwrap_err().code,
         Some(Code::LogCorrupt)
@@ -437,10 +437,41 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         wire::decode_frame(&wire::encode_frame(&apply_input).unwrap()).unwrap();
     assert!(matches!(decoded.input, Input::ApplyResult { frame } if frame == raw));
 
+    use std::time::Duration;
     assert_eq!(
         RepairOptions {
             pages: u32::MAX,
-            timeout: 1_000,
+            timeout: Duration::from_secs(1),
+        }
+        .validate()
+        .unwrap_err()
+        .code,
+        Some(Code::ArgumentIllegal)
+    );
+    assert_eq!(
+        RepairOptions {
+            pages: 1,
+            timeout: Duration::from_micros(500),
+        }
+        .validate()
+        .unwrap_err()
+        .code,
+        Some(Code::ArgumentIllegal)
+    );
+    assert_eq!(
+        monsterxt::engine::Options {
+            election_timeout: Duration::from_micros(500),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .code,
+        Some(Code::ArgumentIllegal)
+    );
+    assert_eq!(
+        monsterxt::engine::Options {
+            append_timeout: Duration::from_micros(500),
+            ..Default::default()
         }
         .validate()
         .unwrap_err()

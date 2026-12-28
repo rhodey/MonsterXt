@@ -403,8 +403,8 @@ pub mod owners {
                     .collect(),
                 nodes: BTreeMap::new(),
                 options: engine::Options {
-                    election_timeout: 100,
-                    append_timeout: 500,
+                    election_timeout: std::time::Duration::from_millis(100),
+                    append_timeout: std::time::Duration::from_millis(500),
                     ..Default::default()
                 },
                 filter: Rc::new(RefCell::new(Box::new(|_, _, _| true))),

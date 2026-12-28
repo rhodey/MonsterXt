@@ -54,7 +54,7 @@ fn first_report_counts_once_missing_outcome_has_separate_fatal_timeout() {
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
-            append_timeout: 55,
+            append_timeout: std::time::Duration::from_millis(55),
             ..Default::default()
         },
     );
@@ -217,7 +217,7 @@ fn attached_follower_campaigns_on_same_run_after_election_timeout_and_forward_wa
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
-            append_timeout: 52,
+            append_timeout: std::time::Duration::from_millis(52),
             ..Default::default()
         },
     );

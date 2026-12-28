@@ -9,7 +9,7 @@ fn run() -> String {
     "a".repeat(16)
 }
 fn donor() -> Result<ProtocolStore> {
-    let mut store = ProtocolStore::new(8)?;
+    let mut store = ProtocolStore::new();
     store.open()?;
     store.reset_run(&run())?;
     for _ in 0..12 {
@@ -78,7 +78,7 @@ fn private_snapshot_survives_live_append_pruning_and_closure() -> Result<()> {
     }
     assert_eq!(wire::Digest::from(wire::hash(&image)), info.digest);
     assert_eq!(image.len(), info.byte_length);
-    let mut target = ProtocolStore::new(8)?;
+    let mut target = ProtocolStore::new();
     target.open()?;
     target.install(&image, &run(), seq, &info.digest)?;
     assert_eq!(target.log.seq, seq);
@@ -124,7 +124,7 @@ fn installed_store_donor_pin_survives_live_append_prune_and_closure() -> Result<
     }
 
     // Loading via install() produces a memdb whose serialize() returns Data::Shared.
-    let mut repaired = ProtocolStore::new(8)?;
+    let mut repaired = ProtocolStore::new();
     repaired.open()?;
     repaired.install(&image1, &run(), seq1, &info1.digest)?;
 
@@ -155,7 +155,7 @@ fn installed_store_donor_pin_survives_live_append_prune_and_closure() -> Result<
         page += count;
     }
     assert_eq!(wire::Digest::from(wire::hash(&image2)), info2.digest);
-    let mut third = ProtocolStore::new(8)?;
+    let mut third = ProtocolStore::new();
     third.open()?;
     third.install(&image2, &run(), seq1, &info2.digest)?;
     assert_eq!(third.log.seq, seq1);

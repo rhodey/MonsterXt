@@ -74,13 +74,13 @@ fn env_u64(name: &str) -> Result<Option<u64>> {
 fn proc_options() -> Result<monsterxt::proc::Options> {
     let mut opts = monsterxt::proc::Options::default();
     if let Some(v) = env_u64("MONSTERXT_ELECTION_TIMEOUT")? {
-        opts.protocol.election_timeout = v;
+        opts.protocol.election_timeout = std::time::Duration::from_millis(v);
     }
     if let Some(v) = env_u64("MONSTERXT_APPEND_TIMEOUT")? {
-        opts.protocol.append_timeout = v;
+        opts.protocol.append_timeout = std::time::Duration::from_millis(v);
     }
     if let Some(v) = env_u64("MONSTERXT_REPAIR_TIMEOUT")? {
-        opts.protocol.repair.timeout = v;
+        opts.protocol.repair.timeout = std::time::Duration::from_millis(v);
     }
     if let Some(v) = env_u64("MONSTERXT_REPAIR_PAGES")? {
         opts.protocol.repair.pages = v as u32;
