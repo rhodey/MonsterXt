@@ -164,8 +164,7 @@ impl SuperLink {
         let queued_bytes = Rc::new(Cell::new(0usize));
         let peer_cb: PeerCallback = Rc::new(RefCell::new(None));
         let fault_cb: FaultCallback = Rc::new(RefCell::new(None));
-        let pending_poll: Rc<RefCell<Option<oneshot::Sender<Bytes>>>> =
-            Rc::new(RefCell::new(None));
+        let pending_poll: Rc<RefCell<Option<oneshot::Sender<Bytes>>>> = Rc::new(RefCell::new(None));
         let closed = Rc::new(Cell::new(false));
         let disconnect_reason = Rc::new(Cell::new(None));
         let rx_seq = Rc::new(Cell::new(0u64));
@@ -380,7 +379,10 @@ impl SuperLink {
         let _ = self.pending_poll.borrow_mut().take();
         if !tasks.writer_done {
             let _ = self.drain_tx.send(true);
-            if tokio::time::timeout(timeout, &mut tasks.writer).await.is_ok() {
+            if tokio::time::timeout(timeout, &mut tasks.writer)
+                .await
+                .is_ok()
+            {
                 tasks.writer_done = true;
             }
         }
@@ -556,10 +558,7 @@ impl SuperLink {
         self.poll_with_timeout(DEFAULT_POLL_TIMEOUT).await
     }
 
-    pub async fn poll_with_timeout<T: DeserializeOwned>(
-        &self,
-        timeout: Duration,
-    ) -> io::Result<T> {
+    pub async fn poll_with_timeout<T: DeserializeOwned>(&self, timeout: Duration) -> io::Result<T> {
         if self.closed.get() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,

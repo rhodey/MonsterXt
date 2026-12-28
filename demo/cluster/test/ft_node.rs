@@ -9,7 +9,8 @@ fn data_dir_flock_rejects_concurrent_owner_and_releases_on_drop() {
     let dir = tempfile::tempdir().unwrap();
     let data_prefix = dir.path().join("1");
     let lock_path = data_dir_lock_path(&data_prefix);
-    let guard = node_runtime::acquire_exclusive_lock(&lock_path).expect("first lock should succeed");
+    let guard =
+        node_runtime::acquire_exclusive_lock(&lock_path).expect("first lock should succeed");
     assert!(node_runtime::acquire_exclusive_lock(&lock_path).is_err());
     drop(guard);
     let guard2 =

@@ -1596,12 +1596,12 @@ pub fn main(init: std.process.Init) !void {
         logLine("[demo] Using external Xt super-nodes ({s})", .{cfg.external_xt_spec.?});
     }
 
-    // 3. Spawn 3 local Ft Ground Control super-nodes (5-proc SQLite cluster).
+    // 3. Spawn 3 local Ft Ground Control super-nodes (4-proc SQLite cluster).
     {
         const gcs_name = try std.fmt.allocPrint(arena, "mxt-gcs-{d}-{d}", .{ std.c.getpid(), sys.nowMs() % 1_000_000 });
         gcs_dir_name = gcs_name;
         const gcs_root = try std.fmt.allocPrint(arena, "/tmp/{s}", .{gcs_name});
-        logLine("[demo] Spawning 3 local Ft super-nodes (5-proc ft-node, SQLite at {s})...", .{gcs_root});
+        logLine("[demo] Spawning 3 local Ft super-nodes (4-proc ft-node, SQLite at {s})...", .{gcs_root});
         for (NODE_IDS, 0..) |id, idx| {
             const data_dir = try std.fmt.allocPrint(arena, "{s}/{s}", .{ gcs_root, id });
             var slot = SuperSlot{

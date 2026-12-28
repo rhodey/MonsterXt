@@ -978,11 +978,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
             if let GateEvent::Change(status) = event {
                 let clock_ready = g_weak
                     .upgrade()
-                    .and_then(|slot| {
-                        slot.borrow()
-                            .as_ref()
-                            .and_then(|g| g.now().ok().flatten())
-                    })
+                    .and_then(|slot| slot.borrow().as_ref().and_then(|g| g.now().ok().flatten()))
                     .is_some();
                 s.send_out(&NodeToSim::Status {
                     from: node.clone(),
@@ -1046,9 +1042,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                         disagree: disagree.clone(),
                     });
                 }
-                if *quorum
-                    && let Some(vals) = values
-                {
+                if *quorum && let Some(vals) = values {
                     let run = g_weak
                         .upgrade()
                         .and_then(|slot| slot.borrow().as_ref().and_then(|g| g.status().run))
@@ -1244,7 +1238,8 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                 }
             };
             let now = Instant::now();
-            pending_rf_retry.retain(|(_, queued_at)| now.duration_since(*queued_at) <= RF_RETRY_TTL);
+            pending_rf_retry
+                .retain(|(_, queued_at)| now.duration_since(*queued_at) <= RF_RETRY_TTL);
             if !reply.rf_cmds.is_empty() {
                 for rf in reply.rf_cmds {
                     let cmd = encode_command_input_with_crc(
@@ -1255,7 +1250,10 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                         rf.param_deg,
                         rf.crc32,
                     );
-                    if !pending_rf_retry.iter().any(|(existing, _)| existing == &cmd) {
+                    if !pending_rf_retry
+                        .iter()
+                        .any(|(existing, _)| existing == &cmd)
+                    {
                         while pending_rf_retry.len() >= RF_RETRY_MAX {
                             pending_rf_retry.pop_front();
                         }
@@ -1643,14 +1641,14 @@ fn main() -> ExitCode {
     let lock_path = PathBuf::from(format!("/tmp/mxt-lock-xt-{}.lock", parent_args.id));
     // Hold the exclusive node flock in main() across rt.shutdown_timeout() and fallback IPC cleanup;
     // returning ExitCode normally drops `_node_lock` cleanly before process exit.
-    let _node_lock = match prepare_parent_process(&lock_path, parent_args.parent_fd).map_err(io_error)
-    {
-        Ok(lock) => lock,
-        Err(err) => {
-            eprintln!("Error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let _node_lock =
+        match prepare_parent_process(&lock_path, parent_args.parent_fd).map_err(io_error) {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
