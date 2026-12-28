@@ -4,7 +4,7 @@
 
 ### How to Optimize: 64 MiB WASM RAM
 
-Each node stores two in-memory state types: **DB1** (two in-memory SQLite copies, one per `Proc`, holding Raft logs and protocol metadata) and **WASM RAM** (one copy in `Apply`, holding deterministic guest linear memory). The library defaults are tuned for a **3-node ECC Linux cluster** running 64 MiB WASM RAM (`16,384` 4 KiB pages) over private LAN networking (1–10 Gbps, < 1 ms RTT) at **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch at `≈ 128 B/CMD`, generating up to `200` Raft log entries/s) — clearing **`1 in 100 Million` cluster-years** on integrity and transient soft-error run continuity (see [MODEL.md](MODEL.md) for 3-, 5-, and 7-node comparisons across 8 MiB, 64 MiB, and 256 MiB WASM RAM tiers):
+Each node stores two in-memory state types: **DB1** (two in-memory SQLite copies, one per `Proc`, holding Raft logs and protocol metadata) and **WASM RAM** (one copy in `Apply`, holding deterministic guest linear memory). The library defaults are tuned for a **3-node ECC Linux cluster** running 64 MiB WASM RAM (`16,384` 4 KiB pages) over private LAN networking (1–10 Gbps, < 1 ms RTT) at **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch at `≈ 128 B/CMD`, generating up to `200` Raft log entries/s) — clearing **`1 in 100 Million` cluster-years** on integrity and transient error run continuity (see [MODEL.md](MODEL.md) for 3-, 5-, and 7-node comparisons across 8 MiB, 64 MiB, and 256 MiB WASM RAM tiers):
 
 ```rust
 // Rust configuration (monsterxt::{proc, engine, gate, repair, supervisor})
