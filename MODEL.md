@@ -1,15 +1,15 @@
 # MonsterXt Reliability & Fault-Tolerance Analysis
 
-> **3-Node, 5-Node & 7-Node Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1 s` Pump, 3-Physical-Core CPU Pinning):**
-> Because MonsterXt is **RAM-only** (no disk persistence), it separates **Integrity (Safety)** and **State Durability / Run Continuity** from **Operational Availability**:
-> - **Integrity (No Silent Data Corruption Within an Active `run`):**
->   - **Random hardware faults (incl. single-host uncore/L3/memory-controller `IMC` & kernel-RAM upsets):** **`<= 1e-8` / cluster-year (`1 in 100 Million`, est.)** across 3-, 5-, and 7-node clusters (see §3.1; systematic OS/CPU-errata/SW bugs are separated from random-HW rates).
->   - **Independent-component faults only:** **`< 3e-15` / cluster-year** on 3-node (`< 5e-15` on 5-node; `> 14 nines`; `< 1e-15` / server-year).
-> - **State Durability / Run Continuity (Keeping One Unbroken `run` Alive):**
->   - **3-Node Cluster (Recommended — Embedded / Edge / Bounded Missions):** Clears **`1 in 100 Million` cluster-years** on Integrity (**`<= 1e-8`**, est.) and transient soft-error continuity (**`1 in 22.3B–37.2B`** active, **`1 in 15.0B`** idle with `1 s` pump). Under persistent host faults (`6–24 hr` swap: `1 in 5.5M–922K` CPU+DIMM; `1 in 487K–58K` whole-server `AFR`), the 2 surviving hosts stay online and a second simultaneous fault fail-stops cleanly (`REPAIR_NO_QUORUM`) into a fresh isolated `run` with zero SDC risk.
->   - **5-Node Cluster (Comparison — 24/7 Continuous Runs):** Adds $f = 2$ redundancy so the cluster clears **`1 in 100 Million`** across persistent CPU + DIMM (**`1 in 202B–5.6B`**, `6–24 hr`), whole-server **`AFR`** (**`1 in 3.6B–282M`** at `6–12 hr`; **`1 in 222M`** at `24 hr`, `2%` `AFR`), rolling maintenance, and relaxed idle pumps (**`1 in 3.2Qi`** active 1 Gbps, **`1 in 1.4Qi`** idle with `1 s` pump).
->   - **7-Node Cluster (Comparison):** Clears **`1 in 100 Billion`** across persistent CPU + DIMM (**`1 in 1.6Q–24.4T`**) and `2%` whole-server `AFR` (**`1 in 18.5T–289B`** at `6–24 hr` swaps; `1 in 368B+` at `3%` bounded).
-> - **Operational Availability:** Follower faults and restarts incur no write pause; leader elections (`~100 ms` default, tunable to `~50 ms`) and network/ops govern uptime (typically 4–5 nines).
+> **Integrity vs. Run Continuity (Read This First):**
+> Because MonsterXt is **RAM-only** (no disk persistence), its reliability guarantees cleanly separate three properties:
+> - **Integrity / Safety (Within an Active Run):** **`<= 1e-8` / cluster-year (`1 in 100 Million`, est.)** across 3-, 5-, and 7-node clusters including single-host random hardware faults (uncore/L3/memory-controller `IMC` & kernel-RAM upsets; systematic OS/CPU-errata/SW bugs separated, see §3.1), and **`< 3e-15` / cluster-year** on 3-node (`< 5e-15` on 5-node; `> 14 nines`; `< 1e-15` / server-year) under independent-component faults only. Every command, WASM state transition, and verified output in an active `run` is protected against Silent Data Corruption (SDC).
+> - **State Durability / Run Continuity (Keeping One Unbroken `run` Alive):** Measures how likely a long-running `run` is to continue with an **unbroken sequence** without losing majority quorum. If enough hosts fail simultaneously to lose quorum (e.g., 2 of 3 hosts down at once during hardware replacement), MonsterXt does **not** risk silent data corruption or mix state across epochs — it fail-stops cleanly (`REPAIR_NO_QUORUM`) and the surviving/replacement majority begins a brand-new, isolated `run` (fresh 64-bit random `run` nonce, fresh WASM instance at `seq = 0`) where the same integrity guarantee immediately resumes.
+> - **Operational Availability (Uptime):** Follower faults and restarts are masked online with zero write pause, and leader faults recover via a brief leader election (`~100 ms` default, tunable to `~50 ms` on dedicated low-jitter LANs) *within the same unbroken run*; end-to-end uptime is governed by network redundancy and operations (typically 4–5 nines) rather than the State Durability floor.
+>
+> **3-Node, 5-Node & 7-Node ECC Linux Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1 s` Pump, 3-Physical-Core CPU Pinning):**
+> - **3-Node Cluster:** Clears **`1 in 100 Million` cluster-years** on Integrity (**`<= 1e-8`**, est.) and transient soft-error continuity (**`1 in 22.3B`** active 1 Gbps, **`1 in 37.2B`** active 10 Gbps, **`1 in 15.0B`** idle with `1 s` pump). Under persistent host faults (`6–24 hr` swap: `1 in 5.5M–922K` CPU+DIMM; `1 in 487K–58K` whole-server `AFR`), the 2 surviving hosts stay online and a second simultaneous fault transitions cleanly to a fresh isolated `run` with zero SDC risk.
+> - **5-Node Cluster:** Adds $f = 2$ redundancy, clearing **`1 in 100 Million`** across transient soft errors (**`1 in 3.2Qi`** active 1 Gbps, **`1 in 1.4Qi`** idle with `1 s` pump), persistent CPU + DIMM (**`1 in 202B–5.6B`**, `6–24 hr`), whole-server **`AFR`** (**`1 in 3.6B–282M`** at `6–12 hr`; **`1 in 222M`** at `24 hr`, `2%` `AFR`), rolling maintenance, and relaxed idle pumps.
+> - **7-Node Cluster:** Clears **`1 in 100 Billion`** across persistent CPU + DIMM (**`1 in 1.6Q–24.4T`**) and `2%` whole-server `AFR` (**`1 in 18.5T–289B`** at `6–24 hr` swaps; `1 in 368B+` at `3%` bounded).
 
 ---
 
@@ -17,7 +17,7 @@
 
 Library defaults: `keep = 1_000 / 1_500`, `repair.pages = 256` (`1 MiB`/chunk), `repair.timeout = 10_000 ms`, `election_timeout = 100 ms`, `append_timeout = 300 ms`; `10,000 CMD/s` (`100` batches/s × `100` CMDs/batch at `128 B/CMD` → `6.4 KiB/entry` avg, `~9.54 MiB` `1× DB1`; 1 Gbps LAN $T_{\text{vuln}} \approx 1.65\text{ s}$, 10 Gbps LAN $T_{\text{vuln}} \approx 0.87\text{ s}$) with the **Hardened User Contract** (incl. the recommended **`1 s` internal pump** when idle). All rates below are **per cluster-year**:
 
-| Metric (64 MiB WASM RAM, Full HW) | **3-Node Cluster (Recommended)** | **5-Node Cluster** | **7-Node Cluster** |
+| Metric (64 MiB WASM RAM, Full HW) | **3-Node Cluster** | **5-Node Cluster** | **7-Node Cluster** |
 | :--- | :--- | :--- | :--- |
 | **Integrity: SDC** *(random HW incl. uncore/L3/IMC & kernel-RAM)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* |
 | **Integrity: SDC** *(independent components only)* | **`< 3e-15`** *(> 14 nines)* | **`< 5e-15`** *(> 14 nines)* | **`< 7e-15`** *(> 14 nines)* |
@@ -27,7 +27,7 @@ Library defaults: `keep = 1_000 / 1_500`, `repair.pages = 256` (`1 MiB`/chunk), 
 | **Run Continuity — Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, `6 / 12 / 24 hr`)* | `1 in 5.5M–3.7M` (`6h`) / `2.8M–1.8M` (`12h`) / `1.4M–922K` (`24h`) | **`1 in 202B–90B`** (`6h`) / **`50.5B–22.4B`** (`12h`) / **`12.6B–5.6B`** (`24h`) | **`1 in 5.3Q–1.6Q`** (`6h`) / **`658T–195T`** (`12h`) / **`82.2T–24.4T`** (`24h`) |
 | **Run Continuity — Whole-Server AFR** *(`2%–3%/yr`, `6 / 12 / 24 hr` serial)* | `1 in 487K–232K` (`6h`) / `243K–116K` (`12h`) / `122K–58K` (`24h`) | **`1 in 3.6B–1.1B`** (`6h`) / **`888M–282M`** (`12h`) / **`222M–70.5M`** (`24h`) | **`1 in 18.5T–3.9T`** (`6h`) / **`2.3T–490B`** (`12h`) / **`289B–61B`** (`24h`) |
 
-*On quorum loss (`REPAIR_NO_QUORUM`), MonsterXt never risks silent corruption or mixes state across epochs: surviving/replacement hosts fail closed and start an isolated fresh `run` (new 64-bit random `run` nonce, `seq = 0`, fresh WASM instance) where the same integrity guarantee resumes immediately. See §3.3A for 8 MiB and 256 MiB tiers, §3.3B for full 3/5/7-node persistent-HW tables (incl. CPU-only and bounded swaps), and §3.4 for idle pump sensitivity.*
+*See §3.3A for 8 MiB and 256 MiB tiers, §3.3B for full 3/5/7-node persistent-HW tables (incl. CPU-only and bounded swaps), and §3.4 for idle pump sensitivity.*
 
 ---
 
