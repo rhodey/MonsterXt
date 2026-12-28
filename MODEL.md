@@ -1,14 +1,14 @@
 # MonsterXt Reliability & Fault-Tolerance Analysis
 
-> **5-Node, 7-Node & 3-Node Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1 s` Pump, 3-Physical-Core CPU Pinning):**
+> **3-Node, 5-Node & 7-Node Rust Verdict (64 MiB WASM RAM, Library Defaults, Hardened User Contract with `1 s` Pump, 3-Physical-Core CPU Pinning):**
 > Because MonsterXt is **RAM-only** (no disk persistence), it separates **Integrity (Safety)** and **State Durability / Run Continuity** from **Operational Availability**:
 > - **Integrity (No Silent Data Corruption Within an Active `run`):**
->   - **Random hardware faults (incl. single-host uncore/L3/memory-controller `IMC` & kernel-RAM upsets):** **`<= 1e-8` / cluster-year (`1 in 100 Million`, est.)** across 5-, 7-, and 3-node clusters (see §3.1; systematic OS/CPU-errata/SW bugs are separated from random-HW rates).
->   - **Independent-component faults only:** **`< 5e-15` / cluster-year** (`> 14 nines`; `< 1e-15` / server-year).
+>   - **Random hardware faults (incl. single-host uncore/L3/memory-controller `IMC` & kernel-RAM upsets):** **`<= 1e-8` / cluster-year (`1 in 100 Million`, est.)** across 3-, 5-, and 7-node clusters (see §3.1; systematic OS/CPU-errata/SW bugs are separated from random-HW rates).
+>   - **Independent-component faults only:** **`< 3e-15` / cluster-year** on 3-node (`< 5e-15` on 5-node; `> 14 nines`; `< 1e-15` / server-year).
 > - **State Durability / Run Continuity (Keeping One Unbroken `run` Alive):**
->   - **5-Node Cluster (Recommended — 24/7 Continuous Runs):** Clears **`1 in 100 Million` cluster-years** across transient soft errors (**`1 in 3.2Qi`** active 1 Gbps, **`1 in 1.4Qi`** idle with `1 s` pump), persistent CPU + DIMM (**`1 in 202B–5.6B`**, `6–24 hr`), and whole-server **`AFR`** (**`1 in 3.6B–282M`** at `6–12 hr`; **`1 in 222M`** at `24 hr`, `2%` `AFR`).
->   - **3-Node Cluster (Recommended — Embedded / Edge / Bounded Missions):** Clears **`1 in 100 Million` cluster-years** on Integrity (**`<= 1e-8`**, est.) and transient soft-error continuity (**`1 in 22.3B–37.2B`** active, **`1 in 15.0B`** idle with `1 s` pump) — suited to weight/power-constrained deployments and bounded mission envelopes (e.g., UAV flight loops). Under persistent faults (`6–24 hr` swap: `1 in 5.5M–922K` CPU+DIMM; `1 in 487K–58K` whole-server `AFR`), the 2 surviving hosts stay online and a second simultaneous fault fail-stops cleanly (`REPAIR_NO_QUORUM`) into a fresh isolated `run` with zero SDC risk.
->   - **7-Node Cluster:** Clears **`1 in 100 Billion` cluster-years** across persistent CPU + DIMM (**`1 in 1.6Q–24.4T`**) and `2%` whole-server `AFR` (**`1 in 18.5T–289B`** at `6–24 hr` swaps; `1 in 368B+` at `3%` bounded).
+>   - **3-Node Cluster (Recommended — Embedded / Edge / Bounded Missions):** Clears **`1 in 100 Million` cluster-years** on Integrity (**`<= 1e-8`**, est.) and transient soft-error continuity (**`1 in 22.3B–37.2B`** active, **`1 in 15.0B`** idle with `1 s` pump). Under persistent host faults (`6–24 hr` swap: `1 in 5.5M–922K` CPU+DIMM; `1 in 487K–58K` whole-server `AFR`), the 2 surviving hosts stay online and a second simultaneous fault fail-stops cleanly (`REPAIR_NO_QUORUM`) into a fresh isolated `run` with zero SDC risk.
+>   - **5-Node Cluster (Comparison — 24/7 Continuous Runs):** Adds $f = 2$ redundancy so the cluster clears **`1 in 100 Million`** across persistent CPU + DIMM (**`1 in 202B–5.6B`**, `6–24 hr`), whole-server **`AFR`** (**`1 in 3.6B–282M`** at `6–12 hr`; **`1 in 222M`** at `24 hr`, `2%` `AFR`), rolling maintenance, and relaxed idle pumps (**`1 in 3.2Qi`** active 1 Gbps, **`1 in 1.4Qi`** idle with `1 s` pump).
+>   - **7-Node Cluster (Comparison):** Clears **`1 in 100 Billion`** across persistent CPU + DIMM (**`1 in 1.6Q–24.4T`**) and `2%` whole-server `AFR` (**`1 in 18.5T–289B`** at `6–24 hr` swaps; `1 in 368B+` at `3%` bounded).
 > - **Operational Availability:** Follower faults and restarts incur no write pause; leader elections (`~100 ms` default, tunable to `~50 ms`) and network/ops govern uptime (typically 4–5 nines).
 
 ---
@@ -17,15 +17,15 @@
 
 Library defaults: `keep = 1_000 / 1_500`, `repair.pages = 256` (`1 MiB`/chunk), `repair.timeout = 10_000 ms`, `election_timeout = 100 ms`, `append_timeout = 300 ms`; `10,000 CMD/s` (`100` batches/s × `100` CMDs/batch at `128 B/CMD` → `6.4 KiB/entry` avg, `~9.54 MiB` `1× DB1`; 1 Gbps LAN $T_{\text{vuln}} \approx 1.65\text{ s}$, 10 Gbps LAN $T_{\text{vuln}} \approx 0.87\text{ s}$) with the **Hardened User Contract** (incl. the recommended **`1 s` internal pump** when idle). All rates below are **per cluster-year**:
 
-| Metric (64 MiB WASM RAM, Full HW) | **5-Node Cluster (24/7)** | **7-Node Cluster** | **3-Node Cluster (Edge/Mission)** |
+| Metric (64 MiB WASM RAM, Full HW) | **3-Node Cluster (Recommended)** | **5-Node Cluster** | **7-Node Cluster** |
 | :--- | :--- | :--- | :--- |
 | **Integrity: SDC** *(random HW incl. uncore/L3/IMC & kernel-RAM)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* |
-| **Integrity: SDC** *(independent components only)* | **`< 5e-15`** *(> 14 nines)* | **`< 7e-15`** *(> 14 nines)* | **`< 3e-15`** *(> 14 nines)* |
-| **Run Continuity — Active 100 Hz, 1 Gbps LAN** *(transient HW)* | **`1 in 3.2Qi`** *(`3.11e-19`)* | — | **`1 in 22.3B`** *(`4.48e-11`)* |
-| **Run Continuity — Active 100 Hz, 10 Gbps LAN** *(transient HW)* | **`1 in 8.6Qi`** *(`1.16e-19`)* | — | **`1 in 37.2B`** *(`2.69e-11`)* |
-| **Run Continuity — Idle + `1 s` Pump** *(1 Gbps, transient HW)* | **`1 in 1.4Qi`** *(`6.97e-19`)* | — | **`1 in 15.0B`** *(`6.67e-11`)* |
-| **Run Continuity — Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, `6 / 12 / 24 hr`)* | **`1 in 202B–90B`** (`6h`) / **`50.5B–22.4B`** (`12h`) / **`12.6B–5.6B`** (`24h`) | **`1 in 5.3Q–1.6Q`** (`6h`) / **`658T–195T`** (`12h`) / **`82.2T–24.4T`** (`24h`) | `1 in 5.5M–3.7M` (`6h`) / `2.8M–1.8M` (`12h`) / `1.4M–922K` (`24h`) |
-| **Run Continuity — Whole-Server AFR** *(`2%–3%/yr`, `6 / 12 / 24 hr` serial)* | **`1 in 3.6B–1.1B`** (`6h`) / **`888M–282M`** (`12h`) / **`222M–70.5M`** (`24h`) | **`1 in 18.5T–3.9T`** (`6h`) / **`2.3T–490B`** (`12h`) / **`289B–61B`** (`24h`) | `1 in 487K–232K` (`6h`) / `243K–116K` (`12h`) / `122K–58K` (`24h`) |
+| **Integrity: SDC** *(independent components only)* | **`< 3e-15`** *(> 14 nines)* | **`< 5e-15`** *(> 14 nines)* | **`< 7e-15`** *(> 14 nines)* |
+| **Run Continuity — Active 100 Hz, 1 Gbps LAN** *(transient HW)* | **`1 in 22.3B`** *(`4.48e-11`)* | **`1 in 3.2Qi`** *(`3.11e-19`)* | — |
+| **Run Continuity — Active 100 Hz, 10 Gbps LAN** *(transient HW)* | **`1 in 37.2B`** *(`2.69e-11`)* | **`1 in 8.6Qi`** *(`1.16e-19`)* | — |
+| **Run Continuity — Idle + `1 s` Pump** *(1 Gbps, transient HW)* | **`1 in 15.0B`** *(`6.67e-11`)* | **`1 in 1.4Qi`** *(`6.97e-19`)* | — |
+| **Run Continuity — Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, `6 / 12 / 24 hr`)* | `1 in 5.5M–3.7M` (`6h`) / `2.8M–1.8M` (`12h`) / `1.4M–922K` (`24h`) | **`1 in 202B–90B`** (`6h`) / **`50.5B–22.4B`** (`12h`) / **`12.6B–5.6B`** (`24h`) | **`1 in 5.3Q–1.6Q`** (`6h`) / **`658T–195T`** (`12h`) / **`82.2T–24.4T`** (`24h`) |
+| **Run Continuity — Whole-Server AFR** *(`2%–3%/yr`, `6 / 12 / 24 hr` serial)* | `1 in 487K–232K` (`6h`) / `243K–116K` (`12h`) / `122K–58K` (`24h`) | **`1 in 3.6B–1.1B`** (`6h`) / **`888M–282M`** (`12h`) / **`222M–70.5M`** (`24h`) | **`1 in 18.5T–3.9T`** (`6h`) / **`2.3T–490B`** (`12h`) / **`289B–61B`** (`24h`) |
 
 *On quorum loss (`REPAIR_NO_QUORUM`), MonsterXt never risks silent corruption or mixes state across epochs: surviving/replacement hosts fail closed and start an isolated fresh `run` (new 64-bit random `run` nonce, `seq = 0`, fresh WASM instance) where the same integrity guarantee resumes immediately. See §3.3A for 8 MiB and 256 MiB tiers, §3.3B for full 3/5/7-node persistent-HW tables (incl. CPU-only and bounded swaps), and §3.4 for idle pump sensitivity.*
 
@@ -91,31 +91,31 @@ Solved with exact rational `CTMC`s separating **WASM RAM** (verified every batch
 
 #### A. Transient Hardware Faults (`T_vuln` Software Repair)
 
-| Scenario (Rust Runtime, `100` CMDs/batch @ `128 B/CMD`, Hardened Contract, 3-Core Pinning) | $T_{\text{vuln}}$ | **5-Node Full HW** *(clus-yr)* | **3-Node DRAM-Only** *(clus-yr)* | **3-Node Full HW** *(clus-yr)* |
+| Scenario (Rust Runtime, `100` CMDs/batch @ `128 B/CMD`, Hardened Contract, 3-Core Pinning) | $T_{\text{vuln}}$ | **3-Node Full HW** *(clus-yr)* | **3-Node DRAM-Only** *(clus-yr)* | **5-Node Full HW** *(clus-yr)* |
 | :--- | ---: | :--- | :--- | :--- |
-| **8 MiB — Active 100 Hz (1 Gbps LAN)** | `0.75 s` | **`2.84e-19`** *(1 in 3.5Qi)* | `3.31e-11` *(1 in 30.2B)* | **`3.80e-11`** *(1 in 26.3B)* |
-| **64 MiB Defaults — Active 100 Hz (1 Gbps LAN)** | `1.65 s` | **`3.11e-19`** *(1 in 3.2Qi)* | `3.76e-11` *(1 in 26.6B)* | **`4.48e-11`** *(1 in 22.3B)* |
-| **64 MiB Defaults — Active 100 Hz (10 Gbps LAN)** | `0.87 s` | **`1.16e-19`** *(1 in 8.6Qi)* | `2.28e-11` *(1 in 43.9B)* | **`2.69e-11`** *(1 in 37.2B)* |
-| **64 MiB Defaults — Steady-State Idle + `1 s` Pump** *(shrunk `0.25 MiB` DB1)* | `1.50 s` | **`6.97e-19`** *(1 in 1.4Qi)* | `5.78e-11` *(1 in 17.3B)* | **`6.67e-11`** *(1 in 15.0B)* |
-| **64 MiB Defaults — Post-Burst Idle + `1 s` Pump** *(`9.54 MiB` DB1)* | `1.65 s` | **`1.48e-16`** *(1 in 6.8Q)* | `6.52e-10` *(1 in 1.5B)* | **`7.21e-10`** *(1 in 1.4B)* |
-| **256 MiB Server — Active 30 Hz (1 Gbps LAN)** | `4.10 s` | **`1.56e-18`** *(1 in 640Q)* | `8.45e-11` *(1 in 11.8B)* | **`1.01e-10`** *(1 in 9.9B)* |
+| **8 MiB — Active 100 Hz (1 Gbps LAN)** | `0.75 s` | **`3.80e-11`** *(1 in 26.3B)* | `3.31e-11` *(1 in 30.2B)* | **`2.84e-19`** *(1 in 3.5Qi)* |
+| **64 MiB Defaults — Active 100 Hz (1 Gbps LAN)** | `1.65 s` | **`4.48e-11`** *(1 in 22.3B)* | `3.76e-11` *(1 in 26.6B)* | **`3.11e-19`** *(1 in 3.2Qi)* |
+| **64 MiB Defaults — Active 100 Hz (10 Gbps LAN)** | `0.87 s` | **`2.69e-11`** *(1 in 37.2B)* | `2.28e-11` *(1 in 43.9B)* | **`1.16e-19`** *(1 in 8.6Qi)* |
+| **64 MiB Defaults — Steady-State Idle + `1 s` Pump** *(shrunk `0.25 MiB` DB1)* | `1.50 s` | **`6.67e-11`** *(1 in 15.0B)* | `5.78e-11` *(1 in 17.3B)* | **`6.97e-19`** *(1 in 1.4Qi)* |
+| **64 MiB Defaults — Post-Burst Idle + `1 s` Pump** *(`9.54 MiB` DB1)* | `1.65 s` | **`7.21e-10`** *(1 in 1.4B)* | `6.52e-10` *(1 in 1.5B)* | **`1.48e-16`** *(1 in 6.8Q)* |
+| **256 MiB Server — Active 30 Hz (1 Gbps LAN)** | `4.10 s` | **`1.01e-10`** *(1 in 9.9B)* | `8.45e-11` *(1 in 11.8B)* | **`1.56e-18`** *(1 in 640Q)* |
 
-*Other `8 / 256 MiB` points (Full HW):* `8 MiB` 10 Gbps (`0.60 s`) is `1 in 4.1Qi` (5-node) / `1 in 28.9B` (3-node), and steady/post-burst idle + `1 s` pump (`0.65 / 0.75 s`) is `1 in 96Q / 760T` (5-node) and `1 in 5.1B / 478M` (3-node); `256 MiB` 10 Gbps (`2.00 s`) is `1 in 2.3Qi` (5-node) / `1 in 18.8B` (3-node), and steady/post-burst idle + `1 s` pump (`4.00 / 4.10 s`) is `1 in 621Q / 48.8Q` (5-node) and `1 in 9.3B / 3.3B` (3-node).
+*Other `8 / 256 MiB` points (Full HW):* `8 MiB` 10 Gbps (`0.60 s`) is `1 in 28.9B` (3-node) / `1 in 4.1Qi` (5-node), and steady/post-burst idle + `1 s` pump (`0.65 / 0.75 s`) is `1 in 5.1B / 478M` (3-node) and `1 in 96Q / 760T` (5-node); `256 MiB` 10 Gbps (`2.00 s`) is `1 in 18.8B` (3-node) / `1 in 2.3Qi` (5-node), and steady/post-burst idle + `1 s` pump (`4.00 / 4.10 s`) is `1 in 9.3B / 3.3B` (3-node) and `1 in 621Q / 48.8Q` (5-node).
 
 *Conservatism note:* The `CTMC` treats every rotated cold-`DB1` flip as triggering an active repair and any 3-node fault state on 5-node as absorbing. A tighter code-faithful `DB1` model improves 3-node active ~1.4×–1.5× (`1 in 32.7B` at 1 Gbps, `1 in 53.2B` at 10 Gbps), 5-node active ~2.4× (`1 in 7.7Qi`), and 5-node post-burst idle ~85× (`1 in 578Q`).
 
 #### B. Persistent Hardware Faults (Total Recovery Time `MTTR_HW` = Swap + Rejoin, Serial Replacement)
 A persistent hardware fault — defective CPU core (`0.1%/yr`), persistent bad DIMM (`30%–50%` of ECC DRAM UCEs → `0.4%–0.6%/yr` combined with CPU), or whole-server failure (`2%–3%/yr` PSU/NIC/motherboard + DIMM + CPU; `2.5%–3.5%/yr` total including `0.5%/yr` transient soft errors) — removes that replica for `MTTR_HW`. Remaining `N - 1` healthy nodes keep the active `run` online; quorum loss requires $f$ persistent faults plus any $(f+1)$-th fault during the swap window. Numbers use the conservative **exponential serial** model ($60\lambda_p^2\lambda_{\text{tot}}T^2$ on 5-node, $840\lambda_p^3\lambda_{\text{tot}}T^3$ on 7-node; under bounded/deterministic swaps, 5-node tightens **`2×`** and 7-node **`6×`**):
 
-| Persistent Fault Profile & `MTTR_HW` *(64 MiB ECC Linux, serial swap)* | **5-Node Cluster** *(clus-yr)* | **7-Node Cluster** *(clus-yr)* | **3-Node Cluster** *(clus-yr)* |
+| Persistent Fault Profile & `MTTR_HW` *(64 MiB ECC Linux, serial swap)* | **3-Node Cluster** *(clus-yr)* | **5-Node Cluster** *(clus-yr)* | **7-Node Cluster** *(clus-yr)* |
 | :--- | :--- | :--- | :--- |
-| **Persistent CPU Core Only** *(`0.1%/yr`, HWPOISON/transient DRAM) — `6 / 12 / 24 hr`* | **`1 in 3.2T`** / **`807B`** / **`202B`** | **`1 in 337Q`** / **`42.1Q`** / **`5.3Q`** | `1 in 22.1M` / `11.1M` / `5.5M` |
-| **Persistent CPU + DIMM (`0.4%–0.6%/yr`) — `6 hr`** *(same-day swap)* | **`1 in 202B–90B`** *(`4.95e-12`–`1.11e-11`)* | **`1 in 5.3Q–1.6Q`** | `1 in 5.5M–3.7M` |
-| **Persistent CPU + DIMM (`0.4%–0.6%/yr`) — `12 hr`** *(half-day swap)* | `1 in 50.5B–22.4B` *(`1.98e-11`–`4.46e-11`)* | **`1 in 658T–195T`** | `1 in 2.8M–1.8M` |
-| **Persistent CPU + DIMM (`0.4%–0.6%/yr`) — `24 hr`** *(next-day swap)* | `1 in 12.6B–5.6B` *(`7.93e-11`–`1.78e-10`)* | **`1 in 82.2T–24.4T`** | `1 in 1.4M–922K` |
-| **Whole-Server AFR (`2%–3%/yr`) — `6 hr`** *(same-day manual swap)* | `1 in 3.6B–1.1B` *(`2.81e-10`–`8.87e-10`)* | **`1 in 18.5T–3.9T`** | `1 in 487K–232K` |
-| **Whole-Server AFR (`2%–3%/yr`) — `12 hr`** *(half-day manual swap)* | `1 in 888M–282M` *(`1.13e-09`–`3.55e-09`)* | **`1 in 2.3T–490B`** | `1 in 243K–116K` |
-| **Whole-Server AFR (`2%–3%/yr`) — `24 hr`** *(next-day manual swap)* | `1 in 222M–70.5M` *(`4.50e-09`–`1.42e-08`)* | **`1 in 289B–61B`** *(bounded: `1.7T–368B`)* | `1 in 122K–58K` |
+| **Persistent CPU Core Only** *(`0.1%/yr`, HWPOISON/transient DRAM) — `6 / 12 / 24 hr`* | `1 in 22.1M` / `11.1M` / `5.5M` | **`1 in 3.2T`** / **`807B`** / **`202B`** | **`1 in 337Q`** / **`42.1Q`** / **`5.3Q`** |
+| **Persistent CPU + DIMM (`0.4%–0.6%/yr`) — `6 hr`** *(same-day swap)* | `1 in 5.5M–3.7M` | **`1 in 202B–90B`** *(`4.95e-12`–`1.11e-11`)* | **`1 in 5.3Q–1.6Q`** |
+| **Persistent CPU + DIMM (`0.4%–0.6%/yr`) — `12 hr`** *(half-day swap)* | `1 in 2.8M–1.8M` | `1 in 50.5B–22.4B` *(`1.98e-11`–`4.46e-11`)* | **`1 in 658T–195T`** |
+| **Persistent CPU + DIMM (`0.4%–0.6%/yr`) — `24 hr`** *(next-day swap)* | `1 in 1.4M–922K` | `1 in 12.6B–5.6B` *(`7.93e-11`–`1.78e-10`)* | **`1 in 82.2T–24.4T`** |
+| **Whole-Server AFR (`2%–3%/yr`) — `6 hr`** *(same-day manual swap)* | `1 in 487K–232K` | `1 in 3.6B–1.1B` *(`2.81e-10`–`8.87e-10`)* | **`1 in 18.5T–3.9T`** |
+| **Whole-Server AFR (`2%–3%/yr`) — `12 hr`** *(half-day manual swap)* | `1 in 243K–116K` | `1 in 888M–282M` *(`1.13e-09`–`3.55e-09`)* | **`1 in 2.3T–490B`** |
+| **Whole-Server AFR (`2%–3%/yr`) — `24 hr`** *(next-day manual swap)* | `1 in 122K–58K` | `1 in 222M–70.5M` *(`4.50e-09`–`1.42e-08`)* | **`1 in 289B–61B`** *(bounded: `1.7T–368B`)* |
 
 *(Under `2%/yr` whole-server AFR, a 5-node cluster with `≤ 1 hr` automated/hot-spare replacement also clears `1 in 100B` at **`1 in 128B`** exp-serial / **`1 in 256B`** bounded. Legend: `M` = `1e6`, `B` = `1e9`, `T` = `1e12`, `Q` = `1e15`, `Qi` = `1e18`.)*
 
@@ -123,13 +123,13 @@ A persistent hardware fault — defective CPU core (`0.1%/yr`), persistent bad D
 
 Each pump tick appends 2 lightweight entries (`CMD` + `SYNC`), verifying 100% of WASM RAM every $T_{\text{pump}}$ and rotating the `1,250`-entry average `DB1` every $T_{\text{rotate}} = 625 \cdot T_{\text{pump}}$. With `PRAGMA auto_vacuum = FULL`, once active `12.8 KiB` entries rotate out (~10 min at `1 s` pump), `1× DB1` shrinks from `9.54 MiB` (**Post-Burst**) to `~0.25 MiB` (**Steady-State**). All rates are **per cluster-year**:
 
-| Internal Pump Policy (64 MiB Defaults, `keep = 1_000 / 1_500`) | WASM Dwell / DB1 Rotate | Hash CPU (1c) | **5-Node Full HW** *(Steady / Post-Burst, clus-yr)* | **3-Node Full HW** *(Steady / Post-Burst, clus-yr)* |
+| Internal Pump Policy (64 MiB Defaults, `keep = 1_000 / 1_500`) | WASM Dwell / DB1 Rotate | Hash CPU (1c) | **3-Node Full HW** *(Steady / Post-Burst, clus-yr)* | **5-Node Full HW** *(Steady / Post-Burst, clus-yr)* |
 | :--- | :--- | ---: | :--- | :--- |
-| **`1 s` Pump** *(recommended Hardened Contract)* | `0.5 s` / `625 s` | `0.42%` | **`6.97e-19`** / **`1.48e-16`** *(1 in 1.4Qi / 6.8Q)* | **`6.67e-11`** / **`7.21e-10`** *(1 in 15.0B / 1.4B)* |
-| **`2 s` Pump** | `1.0 s` / `1,250 s` | `0.21%` | **`1.67e-18`** / **`5.76e-16`** *(1 in 598Q / 1.7Q)* | **`9.89e-11`** / **`1.40e-09`** *(1 in 10.1B / 712M)* |
-| **`10 s` Pump** | `5.0 s` / `104 min` | `0.04%` | **`2.60e-17`** / **`1.41e-14`** *(1 in 38.5Q / 71.1T)* | `3.56e-10` / `6.87e-09` *(1 in 2.8B / 146M)* |
-| **`60 s` Pump** *(lightweight 5-node option)* | `30 s` / `10.4 hr` | `0.01%` | **`8.42e-16`** / **`5.04e-13`** *(1 in 1.2Q / 2.0T)* | `1.96e-09` / `4.10e-08` *(1 in 509M / 24.4M)* |
-| **No Pump** *(24 hr completely quiescent, shrunk `0.25 MiB` DB1)* | `12 hr` / `∞` | `0%` | `6.70e-11` *(1 in 14.9B)* | `8.14e-07` *(1 in 1.2M)* |
+| **`1 s` Pump** *(recommended Hardened Contract)* | `0.5 s` / `625 s` | `0.42%` | **`6.67e-11`** / **`7.21e-10`** *(1 in 15.0B / 1.4B)* | **`6.97e-19`** / **`1.48e-16`** *(1 in 1.4Qi / 6.8Q)* |
+| **`2 s` Pump** | `1.0 s` / `1,250 s` | `0.21%` | **`9.89e-11`** / **`1.40e-09`** *(1 in 10.1B / 712M)* | **`1.67e-18`** / **`5.76e-16`** *(1 in 598Q / 1.7Q)* |
+| **`10 s` Pump** | `5.0 s` / `104 min` | `0.04%` | `3.56e-10` / `6.87e-09` *(1 in 2.8B / 146M)* | **`2.60e-17`** / **`1.41e-14`** *(1 in 38.5Q / 71.1T)* |
+| **`60 s` Pump** *(lightweight 5-node option)* | `30 s` / `10.4 hr` | `0.01%` | `1.96e-09` / `4.10e-08` *(1 in 509M / 24.4M)* | **`8.42e-16`** / **`5.04e-13`** *(1 in 1.2Q / 2.0T)* |
+| **No Pump** *(24 hr completely quiescent, shrunk `0.25 MiB` DB1)* | `12 hr` / `∞` | `0%` | `8.14e-07` *(1 in 1.2M)* | `6.70e-11` *(1 in 14.9B)* |
 
 *(Synchronized periodic pump ticks across all 5 nodes raise the 3-node simultaneous-dwell rate by `4/3×` [+33%] over independent exponential checks. The `No Pump` row assumes `DB1` has already shrunk to `0.25 MiB`; an unrotated `9.54 MiB` post-burst `DB1` requires periodic pump ticks to rotate out.)*
 
