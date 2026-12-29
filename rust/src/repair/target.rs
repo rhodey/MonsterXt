@@ -95,7 +95,7 @@ impl Target {
 impl Engine {
     pub(crate) fn target_donor_live(&self, now: u64) -> bool {
         self.repair.target.as_ref().is_some_and(|target| {
-            now.saturating_sub(target.last_contact) < self.opts.election_timeout
+            now.saturating_sub(target.last_contact) < self.opts.election_timeout_ms()
         })
     }
     pub(crate) fn start_target(
@@ -139,7 +139,7 @@ impl Engine {
             return Ok(());
         }
         let id = self.operation()?;
-        let timeout = self.opts.repair.timeout;
+        let timeout = self.opts.repair_timeout_ms();
         let timer =
             ctx.executor
                 .after(timeout, Task::Repair(RepairTask::TargetTimeout { id }), 0)?;
@@ -215,7 +215,7 @@ impl Engine {
         let remaining = target.deadline.saturating_sub(ctx.executor.timems()).max(1);
         let rpc_budget = self
             .opts
-            .append_timeout
+            .append_timeout_ms()
             .max(self.rpc_timeout())
             .min(remaining);
         self.request(

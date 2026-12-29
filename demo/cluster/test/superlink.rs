@@ -4,11 +4,7 @@ use monsterxt_demo_cluster::superlink::{
     TAG_POLL_REQ, TAG_PONG, build_frame,
 };
 use std::{
-    cell::RefCell,
-    io,
-    os::fd::IntoRawFd,
-    os::unix::net::UnixStream as StdUnixStream,
-    rc::Rc,
+    cell::RefCell, io, os::fd::IntoRawFd, os::unix::net::UnixStream as StdUnixStream, rc::Rc,
     time::Duration,
 };
 use tokio::{
@@ -108,7 +104,8 @@ async fn unix_socketpair_dispatches_fault_inject_flushes_priority_and_detects_pe
             assert_eq!(seen_fault.borrow().as_ref(), fault_json);
 
             link.send_out_priority(&serde_json::json!({"kind": "supervisor_fatal"}));
-            link.shutdown_graceful(tasks, Duration::from_millis(200)).await;
+            link.shutdown_graceful(tasks, Duration::from_millis(200))
+                .await;
 
             let mut buf = Vec::new();
             parent.read_to_end(&mut buf).await.unwrap();
@@ -122,12 +119,10 @@ async fn unix_socketpair_dispatches_fault_inject_flushes_priority_and_detects_pe
             let (parent2_std, child2_std) = StdUnixStream::pair().unwrap();
             let (link2, mut tasks2) = SuperLink::from_fd(child2_std.into_raw_fd()).unwrap();
             drop(parent2_std);
-            let reason = tokio::time::timeout(
-                Duration::from_millis(200),
-                tasks2.wait_disconnected(),
-            )
-            .await
-            .expect("wait_disconnected after parent close");
+            let reason =
+                tokio::time::timeout(Duration::from_millis(200), tasks2.wait_disconnected())
+                    .await
+                    .expect("wait_disconnected after parent close");
             assert_eq!(reason, DisconnectReason::PeerClosed);
             assert!(link2.is_closed());
         })
@@ -245,7 +240,8 @@ async fn normal_tx_respects_byte_budget_and_disconnect_releases_callbacks() {
             let mut sink = [0u8; 512];
             let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
             while link.queued_bytes() > 0 && tokio::time::Instant::now() < deadline {
-                let _ = tokio::time::timeout(Duration::from_millis(20), parent.read(&mut sink)).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(20), parent.read(&mut sink)).await;
             }
             assert_eq!(link.queued_bytes(), 0);
 
@@ -307,13 +303,15 @@ async fn wait_disconnected_writer_first_followed_by_shutdown_graceful_does_not_p
             link.send_peer("2", Bytes::from_static(b"trigger-epipe"))
                 .unwrap();
 
-            let reason = tokio::time::timeout(Duration::from_millis(200), tasks.wait_disconnected())
-                .await
-                .expect("writer disconnect");
+            let reason =
+                tokio::time::timeout(Duration::from_millis(200), tasks.wait_disconnected())
+                    .await
+                    .expect("writer disconnect");
             assert_eq!(reason, DisconnectReason::PeerClosed);
 
             // Must NOT panic from double-polling `tasks.writer` inside `shutdown_graceful`.
-            link.shutdown_graceful(tasks, Duration::from_millis(50)).await;
+            link.shutdown_graceful(tasks, Duration::from_millis(50))
+                .await;
             assert_eq!(link.disconnect_reason(), Some(DisconnectReason::PeerClosed));
         })
         .await;

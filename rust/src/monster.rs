@@ -469,7 +469,7 @@ impl Engine {
             ctx.executor.cancel(timer);
         }
         self.decision_timer = Some(ctx.executor.after(
-            self.opts.append_timeout,
+            self.opts.append_timeout_ms(),
             Task::DecisionTimeout { id },
             0,
         )?);
@@ -824,7 +824,7 @@ impl Engine {
                 ctx,
                 to,
                 message,
-                self.opts.append_timeout,
+                self.opts.append_timeout_ms(),
                 RequestKind::Forward { request },
                 Error::new(Code::AppendTimeout, "fwd_cmd timeout"),
             )?;

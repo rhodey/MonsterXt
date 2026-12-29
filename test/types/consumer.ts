@@ -118,3 +118,5 @@ new Gate('a', ['a', 'b', 'c'], send, send, { applyTimeout: '100' })
 gate.sample('sensor')
 // @ts-expect-error Sample limits are numeric.
 new Gate('a', ['a', 'b', 'c'], send, send, { maxSamples: '10' })
+// @ts-expect-error iterStepSize has been removed from ProcOptions.
+new MonsterProc('procA', 'a', ['a', 'b', 'c'], send, { iterStepSize: 128 })

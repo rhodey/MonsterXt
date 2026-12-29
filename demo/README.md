@@ -25,7 +25,7 @@ too. [![24/7 Live Demo](https://img.shields.io/badge/YouTube-24%2F7%20Live%20Dem
 - **Power-Off Xt Follower / Leader** — `SIGKILL` Xt follower or leader for 3 s; mid-flight Raft failover with run survival.
 
 ### MonsterFt Faults (9)
-- **Worker Damage (`procA`)**, **Worker Crash (`procB`)**, **Worker Freeze (`procB`)** — Exercises 5-process isolation & watchdog recovery on Ft.
+- **Worker Damage (`procA`)**, **Worker Crash (`procB`)**, **Worker Freeze (`procB`)** — Exercises 4-process isolation & watchdog recovery on Ft.
 - **Net Partition (`cut_net`)** & **Packet Loss (`drop_rate`, 35%)** — Exercises Ft Raft resilience over degraded links.
 - **Power-Off Ft Follower / Leader** — `SIGKILL` Ft follower or leader for 4 s; SQLite commits on 2/3 and fails over cleanly.
 - **SQLite Disk Gone (`wipe_sqlite`)** — Power-offs an Ft follower and deletes all its SQLite DB1/DB2 files; node rebuilds from peers on restart.

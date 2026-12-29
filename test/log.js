@@ -268,8 +268,14 @@ test('sizes detects gaps, readHead stays atomic, iter checks open, and empty ima
   t.equal(log.termAt(2n), null, 'termAt after trim returns null past head')
 
   // Closing mid-iteration reports LOG_NOT_OPEN instead of TypeError.
-  const it = log.iter(0n, { iterStepSize: 1 })
-  t.equal(it.next().value.entry.toString(), 'zero')
+  log.trim(-1n)
+  log.db.exec('BEGIN')
+  log.appendBatch(Array.from({ length: 1025 }, (_, i) => toEntry(`e${i}`, 1n)))
+  log.db.exec('COMMIT')
+  const it = log.iter(0n)
+  for (let i = 0; i < 1024; i++) {
+    t.equal(it.next().value.entry.toString(), `e${i}`)
+  }
   log.close()
   t.throws(() => it.next(), (err) => err.code === LOG_NOT_OPEN, 'closed iterator throws LOG_NOT_OPEN')
 

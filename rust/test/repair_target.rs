@@ -13,10 +13,10 @@ fn target() -> (Protocol, Outputs) {
     let mut p = Protocol::new(
         &["c", "a", "b"],
         Options {
-            append_timeout: 90,
+            append_timeout: std::time::Duration::from_millis(90),
             repair: RepairOptions {
                 pages: 1,
-                timeout: 250,
+                timeout: std::time::Duration::from_millis(250),
             },
             ..Default::default()
         },

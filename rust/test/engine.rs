@@ -68,8 +68,8 @@ fn data_resends_keep_cid_and_original_commit_deadline_with_fractional_timing() {
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
-            election_timeout: 300,
-            append_timeout: 53,
+            election_timeout: std::time::Duration::from_millis(300),
+            append_timeout: std::time::Duration::from_millis(53),
             ..Default::default()
         },
     );
@@ -102,7 +102,7 @@ fn input_ack_wins_at_deadline_and_execution_waits_for_replication() {
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
-            append_timeout: 53,
+            append_timeout: std::time::Duration::from_millis(53),
             ..Default::default()
         },
     );
@@ -214,8 +214,8 @@ fn next_cmd_carries_sync_commit_and_other_peers_get_a_one_way_announcement() {
     let mut p = Protocol::new(
         &["a", "b", "c"],
         Options {
-            election_timeout: 300,
-            append_timeout: 100,
+            election_timeout: std::time::Duration::from_millis(300),
+            append_timeout: std::time::Duration::from_millis(100),
             ..Default::default()
         },
     );
@@ -621,7 +621,7 @@ fn non_leader_higher_term_vote_preserves_election_deadline() {
     let mut b = Protocol::new(
         &["b", "a", "c"],
         Options {
-            election_timeout: 300,
+            election_timeout: std::time::Duration::from_millis(300),
             ..Options::default()
         },
     );

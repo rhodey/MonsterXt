@@ -214,9 +214,15 @@ async fn worker_drain_exits_on_ok_and_survives_incoming_frames_during_drain() {
     let driver = async {
         let _ = done_tx.send(());
         tokio::time::sleep(Duration::from_millis(5)).await;
-        ipc_tx.send(Bytes::from_static(b"late-frame-1")).await.unwrap();
+        ipc_tx
+            .send(Bytes::from_static(b"late-frame-1"))
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
-        ipc_tx.send(Bytes::from_static(b"late-frame-2")).await.unwrap();
+        ipc_tx
+            .send(Bytes::from_static(b"late-frame-2"))
+            .await
+            .unwrap();
         std::future::pending::<()>().await;
     };
 
@@ -239,7 +245,11 @@ fn fatal_exit_code_maps_disconnect_crash_and_close_timeout() {
         EXIT_CRASH_LOOP
     );
     assert_eq!(
-        fatal_exit_code::<&str>(false, Some(DisconnectReason::PollTimeout), &CloseOutcome::Ok),
+        fatal_exit_code::<&str>(
+            false,
+            Some(DisconnectReason::PollTimeout),
+            &CloseOutcome::Ok
+        ),
         EXIT_POLL_TIMEOUT
     );
     assert_eq!(
@@ -258,10 +268,7 @@ fn fatal_exit_code_maps_disconnect_crash_and_close_timeout() {
         fatal_exit_code::<&str>(false, None, &CloseOutcome::TimedOut),
         EXIT_CLOSE_TIMEOUT
     );
-    assert_eq!(
-        fatal_exit_code::<&str>(false, None, &CloseOutcome::Ok),
-        1
-    );
+    assert_eq!(fatal_exit_code::<&str>(false, None, &CloseOutcome::Ok), 1);
 }
 
 #[test]
@@ -275,7 +282,10 @@ fn finish_parent_process_reaps_untracked_child_and_skips_in_flight_cleanup() {
     let mut status: libc::c_int = 0;
     let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
     assert_eq!(rc, -1);
-    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
     let _ = child.try_wait();
 
     // Active in-flight blocking cleanup prevents concurrent fallback cleanup_ns invocation.
@@ -351,7 +361,10 @@ fn emergency_kill_and_reap_pids_kills_and_reaps_own_pgroup_child() {
     let mut status: libc::c_int = 0;
     let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
     assert_eq!(rc, -1);
-    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
     let _ = child.try_wait();
 }
 

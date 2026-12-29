@@ -1075,7 +1075,7 @@ pub const SuperNode = struct {
     fn anyDbFileExists(self: *const SuperNode) bool {
         const base = self.cfg.data_dir orelse return false;
         var path_buf: [512]u8 = undefined;
-        const suffixes = [_][]const u8{ "1a", "1b", "1c", "2" };
+        const suffixes = [_][]const u8{ "1a", "1b", "2" };
         for (suffixes) |sfx| {
             const p = formatPathZ(&path_buf, base, sfx) orelse continue;
             if (c.access(p, c.F_OK) == 0) return true;
@@ -1101,9 +1101,8 @@ pub const SuperNode = struct {
                 const db_suffixes = [_][]const u8{
                     "1a", "1a-wal", "1a-shm", "1a-journal",
                     "1b", "1b-wal", "1b-shm", "1b-journal",
-                    "1c", "1c-wal", "1c-shm", "1c-journal",
                     "2",  "2-wal",  "2-shm",  "2-journal",
-                    "2.incomplete", ".repair", ".repair.tmp",
+                    ".repair",
                 };
                 for (db_suffixes) |sfx| {
                     unlinkZ(&path_buf, base, sfx);

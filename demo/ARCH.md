@@ -20,7 +20,7 @@ Internal architecture, transports, supervision, recovery, and build/run referenc
 
 2. **Ground Control Station (GCS) — MonsterFt (3 nodes)**
    - Runs as 3 local nodes on `mac2` alongside X-Plane 12 (`1 s` `local_timeout`, `2 s` `apply_timeout`, `600 ms` election / `1,200 ms` append, `>= 5 s` startup timeout, `2,000/2,500` log retention, `1,024`-page / `30 s` DB2 scrub).
-   - Each `ft-node` runs **5 isolated OS processes** (`gate`, `procA`, `procB`, `procC`, `apply`) via `monsterft::supervisor::Supervisor` managing replicated SQLite databases (`mission_state`, `black_box_log`, `fault_log`).
+   - Each `ft-node` runs **4 isolated OS processes** (`gate`, `procA`, `procB`, `apply`) via `monsterft::supervisor::Supervisor` managing replicated SQLite databases (`mission_state`, `black_box_log`, `fault_log`).
    - Commits every airshow maneuver (`mission_seq >= 1`, monotonic `min_mission_seq` floor across SQLite wipes) before RF uplink and logs `record_black_box` snapshots every `1.5 s`.
 
 3. **Zig Orchestration Layer (`demo/super/`)**

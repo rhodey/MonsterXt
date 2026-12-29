@@ -51,14 +51,17 @@ pub struct Meta {
 }
 pub struct ProtocolStore {
     pub log: SqliteLog,
-    iter_step: usize,
+}
+impl Default for ProtocolStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 impl ProtocolStore {
-    pub fn new(iter_step: usize) -> Result<Self> {
-        Ok(Self {
-            log: SqliteLog::new(iter_step)?,
-            iter_step,
-        })
+    pub fn new() -> Self {
+        Self {
+            log: SqliteLog::new(),
+        }
     }
     pub fn open(&mut self) -> Result<()> {
         self.log.open(create_meta)
@@ -106,7 +109,7 @@ impl ProtocolStore {
         seq: i64,
         expected_hash: &Digest,
     ) -> Result<InstallResult> {
-        let mut next = SqliteLog::new(self.iter_step)?;
+        let mut next = SqliteLog::new();
         let election = self.log.election.clone();
         next.open_image(bytes)?;
         if Digest::from(wire::hash(&next.image()?)) != *expected_hash {

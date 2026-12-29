@@ -84,9 +84,10 @@ pub fn send_error(error: std::io::Error) -> Error {
 pub fn proc_options() -> Result<monsterxt::proc::Options> {
     let mut options = monsterxt::proc::Options::default();
     if let Ok(value) = std::env::var("MONSTERXT_APPEND_TIMEOUT") {
-        options.protocol.append_timeout = value
+        let ms: u64 = value
             .parse()
             .map_err(|_| Error::new(Code::ArgumentIllegal, "invalid MONSTERXT_APPEND_TIMEOUT"))?;
+        options.protocol.append_timeout = std::time::Duration::from_millis(ms);
     }
     Ok(options)
 }

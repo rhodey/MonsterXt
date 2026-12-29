@@ -47,10 +47,10 @@ impl Startup {
                 }
                 self.seed = Some(*seed);
                 Ok(StartupAction::Hello {
-                    append_timeout: self.options.append_timeout,
+                    append_timeout: self.options.append_timeout_ms(),
                     repair: RepairSettings {
                         repair_pages: self.options.repair.pages,
-                        repair_timeout: self.options.repair.timeout,
+                        repair_timeout: self.options.repair_timeout_ms(),
                     },
                 })
             }

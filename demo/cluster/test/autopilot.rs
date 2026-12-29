@@ -115,7 +115,8 @@ impl AutopilotWasm {
         target_ias_kt: f32,
         param_deg: f32,
     ) -> io::Result<ControlOutput> {
-        let bytes = encode_command_input(mode, mission_seq, target_alt_ft, target_ias_kt, param_deg);
+        let bytes =
+            encode_command_input(mode, mission_seq, target_alt_ft, target_ias_kt, param_deg);
         self.step_raw(&bytes)
     }
 
@@ -591,13 +592,9 @@ fn rejects_nan_inf_huge_heading_and_inverted_dive_pullout() {
     };
     // Even with the outlier in slot 0, circular median picks one of +/-179 (rolling wings-level),
     // and inverted pitch unload triggers even with pitch_deg == 0.0 >= dive_limit.
-    let mut out_wrap = ap4
-        .step_sensor(0.05, &[wrap_bad, wrap_a, wrap_b])
-        .unwrap();
+    let mut out_wrap = ap4.step_sensor(0.05, &[wrap_bad, wrap_a, wrap_b]).unwrap();
     for _ in 0..4 {
-        out_wrap = ap4
-            .step_sensor(0.05, &[wrap_bad, wrap_a, wrap_b])
-            .unwrap();
+        out_wrap = ap4.step_sensor(0.05, &[wrap_bad, wrap_a, wrap_b]).unwrap();
     }
     assert!(
         out_wrap.roll.abs() > 0.3,
@@ -721,7 +718,10 @@ fn unwrapped_roll_batch_validation_and_envelope_safety() {
         ..Default::default()
     };
     let out_inv = ap_inv.step_sensor(0.05, &[inverted]).unwrap();
-    assert_eq!(out_inv.yaw, 0.0, "inverted stabilization should zero rudder");
+    assert_eq!(
+        out_inv.yaw, 0.0,
+        "inverted stabilization should zero rudder"
+    );
 
     // 5. PHASE_ENTRY immediately aborts to MODE_ORBIT/PHASE_IDLE when stalling or inverted.
     let mut ap_entry = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
@@ -767,7 +767,10 @@ fn inverted_stall_loop_apex_departure_and_orbit_reset() {
     for _ in 0..8 {
         out = ap.step_sensor(0.05, &[inv_stall]).unwrap();
     }
-    assert_eq!(out.throttle, 1.0, "inverted stall must command full throttle");
+    assert_eq!(
+        out.throttle, 1.0,
+        "inverted stall must command full throttle"
+    );
     assert!(
         out.roll < -0.3,
         "inverted stall must roll aggressively toward upright, got roll={}",

@@ -9,7 +9,7 @@ fn run() -> String {
     "a".repeat(16)
 }
 fn checkpoint() -> Result<ProtocolStore> {
-    let mut store = ProtocolStore::new(32)?;
+    let mut store = ProtocolStore::new();
     store.open()?;
     store.reset_run(&run())?;
     let entry = Entry::RepairBegin {
@@ -32,7 +32,7 @@ fn checkpoint() -> Result<ProtocolStore> {
 }
 #[test]
 fn new_run_and_receipt_progress_preserve_election_state() -> Result<()> {
-    let mut store = ProtocolStore::new(4)?;
+    let mut store = ProtocolStore::new();
     store.open()?;
     assert_eq!(store.load()?.applied_seq, -1);
     store.log.election(7, Some("A".into()))?;
@@ -66,7 +66,7 @@ fn install_keeps_newer_or_equal_local_election_vote() -> Result<()> {
     for (term, vote, expected_term, expected_vote) in
         [(2, "C", 3, "A"), (3, "B", 3, "B"), (9, "C", 9, "C")]
     {
-        let mut target = ProtocolStore::new(8)?;
+        let mut target = ProtocolStore::new();
         target.open()?;
         target.log.election(term, Some(vote.into()))?;
         let result = target.install(&image, &run(), 1, &digest)?;
@@ -89,7 +89,7 @@ fn invalid_images_never_replace_the_live_connection() -> Result<()> {
     let mut donor = checkpoint()?;
     let image = donor.log.image()?;
     let digest = wire::Digest::from(wire::hash(&image));
-    let mut target = ProtocolStore::new(8)?;
+    let mut target = ProtocolStore::new();
     target.open()?;
     target.reset_run(&"b".repeat(16))?;
     let before = target.load()?;
@@ -159,7 +159,7 @@ fn install_rejects_nonmarker_or_pending_command_or_wrong_head() -> Result<()> {
             }
         }
         let image = donor.log.image()?;
-        let mut target = ProtocolStore::new(8)?;
+        let mut target = ProtocolStore::new();
         target.open()?;
         assert_eq!(
             target

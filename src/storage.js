@@ -5,9 +5,8 @@ import { SQLiteLog } from './log.js'
 import { digestEntry, decodeEntry } from './utilm.js'
 
 class ProtocolStore {
-  constructor(opts = {}) {
-    this.opts = opts
-    this.log = new SQLiteLog(opts)
+  constructor() {
+    this.log = new SQLiteLog()
   }
 
   get db() { return this.log.db }
@@ -31,7 +30,7 @@ class ProtocolStore {
 
   install(bytes, run, seq, expectedHash) {
     util.validate(util.schemas.digest, expectedHash, 'DB1 digest', Err.MONSTER_ILLEGAL)
-    const next = new SQLiteLog(this.opts)
+    const next = new SQLiteLog()
     const election = { ...this.log.elec }
     try {
       next.open({ image: bytes })
@@ -40,7 +39,7 @@ class ProtocolStore {
         throw new Err.ErrorWithCode('installed DB1 hash differs', Err.REPAIR_FAILED)
       }
       const meta = sql.readMeta(next.db)
-      const marker = next.iter(seq, { iterStepSize: 1 }).next().value
+      const marker = next.range(seq, seq, 1)[0]
       if (meta.run !== run || meta.applied_seq !== seq || next.seq !== seq ||
           meta.pending_cmd_seq !== null || meta.repair_state !== BigInt(Err.REPAIR_NONE) ||
           !marker || decodeEntry(marker.entry).type !== 'repair_begin') {

@@ -67,6 +67,14 @@ Restores cached log bounds, head, and election state.
 
 - **Accepted:** stored votes accept any nonempty member ID; this helper does not validate membership.
 
+## `range`
+
+Returns a bounded slice of validated entries between `first` and `last`.
+
+### findings
+
+no findings
+
 ## `iter`
 
 Iterates validated entries through the head captured at iterator creation.

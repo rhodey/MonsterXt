@@ -378,7 +378,10 @@ pub struct ParentArgs {
     pub parent_fd: Option<RawFd>,
 }
 
-pub fn parse_parent_args(args: &[String], extra_flag: &str) -> std::result::Result<ParentArgs, String> {
+pub fn parse_parent_args(
+    args: &[String],
+    extra_flag: &str,
+) -> std::result::Result<ParentArgs, String> {
     let mut id = String::new();
     let mut extra_path = PathBuf::new();
     let mut super_fd: Option<RawFd> = None;
@@ -649,10 +652,7 @@ pub fn remove_dir_all_ignore_not_found(path: &Path) -> io::Result<()> {
     }
 }
 
-pub async fn cleanup_prev_active_ipc<F>(
-    active_ipc: &ActiveIpcSlot,
-    cleanup_fn: F,
-) -> io::Result<()>
+pub async fn cleanup_prev_active_ipc<F>(active_ipc: &ActiveIpcSlot, cleanup_fn: F) -> io::Result<()>
 where
     F: FnOnce(&Path, &str) -> io::Result<()> + Send + 'static,
 {

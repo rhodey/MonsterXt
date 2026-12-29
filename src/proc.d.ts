@@ -15,8 +15,6 @@ export interface ProcOptions {
   rpcMax?: number
   /** Replication byte budget; defaults to 32 MiB. */
   rpcMaxBytes?: number
-  /** Entries per SQLite iteration step; defaults to 1,024. */
-  iterStepSize?: number
   /** Retained entries after pruning; defaults to 1,000. Zero disables retention and ignores keepTrigger. */
   keepTarget?: number
   /** Prune at this entry count; defaults to 1,500. Must exceed an enabled keepTarget, which must be >= 2. */

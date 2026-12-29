@@ -12,6 +12,7 @@ use monsterft::{
     },
     proc::{Options as ProcOptions, Proc},
     protocol::{Outcome, State},
+    repair::types::RepairOptions,
     storage::ProcRole,
     supervisor::{ChildSpec, Children, Setup, Supervisor, SupervisorOptions},
 };
@@ -75,8 +76,8 @@ fn join_error(err: tokio::task::JoinError) -> Error {
 
 fn proc_options() -> ProcOptions {
     let mut opts = ProcOptions::default();
-    opts.protocol.election_timeout = 600;
-    opts.protocol.append_timeout = 1_200;
+    opts.protocol.election_timeout = Duration::from_millis(600);
+    opts.protocol.append_timeout = Duration::from_millis(1_200);
     opts.local_timeout = Duration::from_secs(1);
     opts.protocol.keep = Some(Retention {
         target: 2_000,
@@ -84,11 +85,12 @@ fn proc_options() -> ProcOptions {
     });
     opts.protocol.scrub = Some(Scrub {
         pages: 1_024,
-        interval_cmd: 0,
-        interval_ms: 30_000,
+        interval: Duration::from_secs(30),
     });
-    opts.protocol.repair.pages = 64;
-    opts.protocol.repair.timeout = 30_000;
+    opts.protocol.repair = Some(RepairOptions {
+        pages: 64,
+        timeout: Duration::from_secs(30),
+    });
     opts
 }
 
@@ -417,9 +419,9 @@ async fn setup_attempt(
             }
             children.push(child);
         }
-        let children: [ChildSpec; 4] = children
+        let children: [ChildSpec; 3] = children
             .try_into()
-            .map_err(|_| error("expected 4 child specs"))?;
+            .map_err(|_| error("expected 3 child specs"))?;
 
         let peer_link = super_link.clone();
         let send: SendFrame =
@@ -1255,7 +1257,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let is_worker = matches!(
         args.first().map(String::as_str),
-        Some("procA" | "procB" | "procC" | "apply")
+        Some("procA" | "procB" | "apply")
     );
     if is_worker {
         let child = match ChildArgs::parse(&args) {
@@ -1282,7 +1284,6 @@ fn main() -> ExitCode {
                     match child.role.as_str() {
                         "procA" => run_proc_child(child, ProcRole::A).await,
                         "procB" => run_proc_child(child, ProcRole::B).await,
-                        "procC" => run_proc_child(child, ProcRole::C).await,
                         "apply" => run_apply_child(child).await,
                         other => Err(error(format!("unknown child role: {other}"))),
                     }
@@ -1309,14 +1310,14 @@ fn main() -> ExitCode {
     let lock_path = data_dir_lock_path(&parent_args.extra_path);
     // Hold the exclusive data-dir flock in main() across rt.shutdown_timeout() and fallback IPC cleanup;
     // returning ExitCode normally drops `_data_lock` cleanly before process exit.
-    let _data_lock = match prepare_parent_process(&lock_path, parent_args.parent_fd).map_err(io_error)
-    {
-        Ok(lock) => lock,
-        Err(err) => {
-            eprintln!("Error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let _data_lock =
+        match prepare_parent_process(&lock_path, parent_args.parent_fd).map_err(io_error) {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

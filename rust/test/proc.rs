@@ -341,13 +341,19 @@ fn proc_enforces_bounded_clock_steps_after_start() {
 fn default_options_match_64_mib_baseline() {
     let proc_opts = Options::default();
     assert_eq!(proc_opts.local_timeout, Duration::from_millis(500));
-    assert_eq!(proc_opts.protocol.election_timeout, 100);
-    assert_eq!(proc_opts.protocol.append_timeout, 300);
+    assert_eq!(
+        proc_opts.protocol.election_timeout,
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        proc_opts.protocol.append_timeout,
+        Duration::from_millis(300)
+    );
     let keep = proc_opts.protocol.keep.expect("default retention enabled");
     assert_eq!(keep.target, 1_000);
     assert_eq!(keep.trigger, 1_500);
     assert_eq!(proc_opts.protocol.repair.pages, 256);
-    assert_eq!(proc_opts.protocol.repair.timeout, 10_000);
+    assert_eq!(proc_opts.protocol.repair.timeout, Duration::from_secs(10));
     assert_eq!(
         monsterxt::gate::GateOptions::default().local_timeout,
         Duration::from_millis(500)
