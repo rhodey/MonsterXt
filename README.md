@@ -95,7 +95,7 @@ Batches share a Seq and idx is used for inner-batch identity. Value is the outpu
 buffer and batchValues is an array of output buffers.
 
 ```js
-const nowNs = gate.now() // run-relative nanoseconds
+const tsNs = gate.now() // run-relative nanoseconds
 gate.sample(buffer) // auto stamp with now() and send to leader
 const [run, entries] = gate.samples() ?? [] // leader: [run, [[from, tsNs, buffer], ...]]
 ```
