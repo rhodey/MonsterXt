@@ -7,11 +7,9 @@
 
 #define STATUS_OK 0U
 #define STATUS_BAD_FRAME 1U
-#define STATUS_BAD_RUN 2U
-#define STATUS_BAD_PAYLOAD 3U
+#define STATUS_BAD_PAYLOAD 2U
 
 struct sample_state {
-    uint64_t run;
     uint64_t count;
     uint64_t sum;
 };
@@ -51,11 +49,6 @@ uint32_t step(const uint8_t *input, uint32_t len, uint64_t seq, uint32_t idx) {
     struct xt_sample s;
     if (!xt_verify_sample(input, len, &s)) {
         return write_output(STATUS_BAD_FRAME, 0);
-    }
-    if (state.run == 0) {
-        state.run = s.run;
-    } else if (s.run != state.run) {
-        return write_output(STATUS_BAD_RUN, 0);
     }
     if (s.data_len != sizeof(uint64_t)) {
         return write_output(STATUS_BAD_PAYLOAD, 0);

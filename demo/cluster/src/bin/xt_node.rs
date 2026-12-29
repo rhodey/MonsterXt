@@ -1347,9 +1347,18 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                 *loop_tick_meta.borrow_mut() = None;
             }
 
-            let Ok(Some((_sample_run, entries))) = gate.samples() else {
+            let Ok(Some((sample_run, entries))) = gate.samples() else {
                 continue;
             };
+            if sample_run != active_run {
+                last_append_run = Some(sample_run);
+                last_append_seq = 0;
+                last_stepped_tick = 0;
+                rf_pending.clear();
+                fresh_imu.clear();
+                *loop_tick_meta.borrow_mut() = None;
+                continue;
+            }
             if entries.is_empty() && rf_pending.is_empty() {
                 continue;
             }

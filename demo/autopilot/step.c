@@ -124,7 +124,6 @@ struct ap_state {
     float vsi_int;
     float ias_int;
 
-    uint64_t sample_run;
     uint32_t initialized;
     struct control_output last_out;
 };
@@ -951,6 +950,8 @@ static int sample_sender_seen(
 static int accept_sample_frame(
     const uint8_t *frame,
     size_t len,
+    uint8_t expected_tag,
+    size_t expected_len,
     const uint8_t *seen_from[MAX_SAMPLES],
     size_t seen_len[MAX_SAMPLES],
     uint32_t *seen_count,
@@ -959,9 +960,7 @@ static int accept_sample_frame(
     if (!xt_verify_sample(frame, len, out)) {
         return 0;
     }
-    if (state.sample_run == 0u) {
-        state.sample_run = out->run;
-    } else if (out->run != state.sample_run) {
+    if (out->data_len != expected_len || out->data[0] != expected_tag) {
         return 0;
     }
     if (*seen_count >= MAX_SAMPLES ||
@@ -1007,10 +1006,15 @@ static void handle_sensor_frames(const uint8_t *input, uint32_t len) {
         pos += flen;
 
         struct xt_sample xs;
-        if (!accept_sample_frame(frame, flen, seen_from, seen_len, &seen_count, &xs)) {
-            continue;
-        }
-        if (xs.data_len != 1u + IMU_SAMPLE_WIRE_SIZE || xs.data[0] != SAMPLE_TAG_IMU) {
+        if (!accept_sample_frame(
+                frame,
+                flen,
+                SAMPLE_TAG_IMU,
+                1u + IMU_SAMPLE_WIRE_SIZE,
+                seen_from,
+                seen_len,
+                &seen_count,
+                &xs)) {
             continue;
         }
         memcpy(&in.samples[in.sample_count], xs.data + 13u, sizeof(struct imu_sample));
@@ -1052,10 +1056,15 @@ static void handle_command_frames(const uint8_t *input, uint32_t len) {
         pos += flen;
 
         struct xt_sample xs;
-        if (!accept_sample_frame(frame, flen, seen_from, seen_len, &seen_count, &xs)) {
-            continue;
-        }
-        if (xs.data_len != 1u + sizeof(struct command_input) || xs.data[0] != SAMPLE_TAG_RF_CMD) {
+        if (!accept_sample_frame(
+                frame,
+                flen,
+                SAMPLE_TAG_RF_CMD,
+                1u + sizeof(struct command_input),
+                seen_from,
+                seen_len,
+                &seen_count,
+                &xs)) {
             continue;
         }
         memcpy(&batch.cmds[batch.cmd_count], xs.data + 1u, sizeof(struct command_input));

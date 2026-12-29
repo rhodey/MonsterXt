@@ -970,7 +970,6 @@ fn wasm_verifies_raw_xxh3_sample_frames_rejects_tampering_and_duplicate_senders(
     };
 
     const RUN1: &str = "1111111111111111";
-    const RUN2: &str = "2222222222222222";
     let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
 
     let mut good = ImuSample {
@@ -1014,14 +1013,6 @@ fn wasm_verifies_raw_xxh3_sample_frames_rejects_tampering_and_duplicate_senders(
     assert_eq!(rejected.mode, MODE_ORBIT);
     assert_eq!(rejected.mission_seq, 0);
     assert!(verify_control_output_crc(&rejected));
-
-    // A mismatched run RF frame is also rejected.
-    let rf_wrong_run = make_sample_frame("1", RUN2, 201, encode_rf_cmd_sample(&loop_cmd).to_vec());
-    let wrong_run = ap
-        .step_raw(&encode_command_frames(&[rf_wrong_run]))
-        .expect("wrong run frame does not trap");
-    assert_eq!(wrong_run.mode, MODE_ORBIT);
-    assert_eq!(wrong_run.mission_seq, 0);
 
     // Valid RF frame triggers MODE_LOOP.
     let accepted = ap
