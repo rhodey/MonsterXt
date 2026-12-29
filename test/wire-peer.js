@@ -60,7 +60,7 @@ test('wire-peer rejects empty envelope names, corrupt destination bytes, and mis
   t.throws(() => wirePeer.encodePeer({ to: 'b', message: { ...validMsg, from: '' } }),
     (err) => err.code === Err.RPC_ILLEGAL)
 
-  const validGate = { type: 'clock_req', from: 'a', run: '0000000000000001', t1: 1n }
+  const validGate = { type: 'sample', from: 'a', run: '0000000000000001', timestamp: 1n, data: Buffer.from([1]) }
   t.throws(() => wirePeer.encodeGatePeer({ to: '', message: validGate }),
     (err) => err.code === Err.RPC_ILLEGAL)
   t.throws(() => wirePeer.encodeGatePeer({ to: 'b', message: { ...validGate, from: '' } }),
@@ -69,15 +69,12 @@ test('wire-peer rejects empty envelope names, corrupt destination bytes, and mis
   t.throws(() => wirePeer.peerDestination(Buffer.from([0x0a, 0xff])),
     (err) => err.code === Err.RPC_ILLEGAL)
 
-  for (const body of [
-    { case: 'clockReq', value: {} },
-    { case: 'clockRes', value: { t1: 1n, t2: 2n } },
-    { case: 'sample', value: { data: new Uint8Array([1, 2]) } },
-  ]) {
-    const raw = create(GatePeerSchema, { to: 'a', from: 'b', run: 1n, body })
-    const payload = Buffer.concat([Buffer.from([0x01]), Buffer.from(toBinary(GatePeerSchema, raw))])
-    t.throws(() => wirePeer.decodeGatePeer(payload),
-      (err) => err.code === Err.RPC_ILLEGAL, `${body.case} missing required timestamp`)
-  }
+  const raw = create(GatePeerSchema, { to: 'a', from: 'b', run: 1n, body: { case: 'sample', value: { data: new Uint8Array([1, 2]) } } })
+  const payload = Buffer.concat([Buffer.from([0x01]), Buffer.from(toBinary(GatePeerSchema, raw))])
+  t.throws(() => wirePeer.decodeGatePeer(payload),
+    (err) => err.code === Err.RPC_ILLEGAL, 'sample missing required timestamp')
+
+  t.throws(() => wirePeer.encodePeer({ to: 'a', message: { type: 'clock_req', from: 'b', run: '0000000000000001', t1: 1n, dissent: 2 } }),
+    (err) => err.code === Err.RPC_ILLEGAL, 'clock_req rejects out-of-range dissent')
   t.end()
 })

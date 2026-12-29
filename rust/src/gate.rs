@@ -2,10 +2,7 @@
 pub use crate::diagnostics::ListenerId;
 use crate::{
     Value,
-    clock::{
-        DEFAULT_CLOCK_SYNC_INTERVAL, DEFAULT_MAX_SAMPLE_BYTES, DEFAULT_MAX_SAMPLES, RunClock,
-        SampleEntry, StatusAction,
-    },
+    clock::{DEFAULT_MAX_SAMPLE_BYTES, DEFAULT_MAX_SAMPLES, GateClock, SampleEntry},
     diagnostics::{ErrorListener, Listeners, emit_error, emit_warn, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
@@ -16,7 +13,7 @@ use crate::{
 };
 use bytes::Bytes;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     ops::ControlFlow,
@@ -40,7 +37,6 @@ pub struct GateOptions {
     pub apply_timeout: Option<Duration>,
     pub max_samples: usize,
     pub max_sample_bytes: usize,
-    pub clock_sync_interval: Duration,
 }
 impl Default for GateOptions {
     fn default() -> Self {
@@ -50,7 +46,6 @@ impl Default for GateOptions {
             apply_timeout: None,
             max_samples: DEFAULT_MAX_SAMPLES,
             max_sample_bytes: DEFAULT_MAX_SAMPLE_BYTES,
-            clock_sync_interval: DEFAULT_CLOCK_SYNC_INTERVAL,
         }
     }
 }
@@ -131,9 +126,9 @@ enum Command {
     Stop,
     Drain(Reply<()>),
     Append(Vec<Bytes>, Instant, Reply<(String, i64, Vec<Bytes>)>),
+    Sample(Bytes),
     Wait(EventKind, Condition, Reply<GateEvent>),
     Leader(Reply<()>),
-    Warn(Error),
     Fatal(Error),
 }
 /// Gate mailbox entries contain a local component role or `None` for a cluster frame.
@@ -146,8 +141,8 @@ pub struct Gate {
     commands: mpsc::Sender<Command>,
     incoming: mpsc::Sender<GateMessage>,
     view: Rc<RefCell<View>>,
-    clock: Rc<RefCell<RunClock>>,
-    send: Rc<RefCell<SendFrame>>,
+    clock: Rc<RefCell<GateClock>>,
+    clock_start: Rc<Cell<Option<Instant>>>,
     listeners: Listeners<(EventKind, Listener)>,
     warnings: Listeners<ErrorListener>,
     errors: Listeners<ErrorListener>,
@@ -176,14 +171,13 @@ impl Gate {
                 "Gate timeouts must be positive",
             ));
         }
-        let clock = Rc::new(RefCell::new(RunClock::with_limits(
+        let clock = Rc::new(RefCell::new(GateClock::new(
             id.clone(),
             nodes.clone(),
             options.max_samples,
             options.max_sample_bytes,
-            options.clock_sync_interval,
-            crate::clock::default_mono_clock(),
         )?));
+        let clock_start = Rc::new(Cell::new(None));
         let max_inbox = protocol::env_positive_usize("XT_MAX_INBOX", DEFAULT_MAX_INBOX)?;
         let max_waiters = protocol::env_positive_usize("XT_MAX_WAITERS", 1024)?;
         let send = Rc::new(RefCell::new(send));
@@ -216,7 +210,7 @@ impl Gate {
             incoming,
             view: view.clone(),
             clock: clock.clone(),
-            send: send.clone(),
+            clock_start: clock_start.clone(),
             listeners: listeners.clone(),
             warnings: warnings.clone(),
             errors: errors.clone(),
@@ -231,7 +225,6 @@ impl Gate {
             options,
             view,
             clock,
-            next_clock_probe: None,
             commands: command_rx,
             incoming: incoming_rx,
             warnings,
@@ -251,7 +244,7 @@ impl Gate {
             next_client_id: 1,
             tick_count: 0,
             timems: 0,
-            clock_start: None,
+            clock_start,
             tick_queued: false,
             next_tick: None,
             open_waiters: Vec::new(),
@@ -291,7 +284,18 @@ impl Gate {
         self.view.borrow().status.run.clone()
     }
     pub fn now(&self) -> Result<Option<u64>> {
-        match self.clock.borrow_mut().now(self.is_open()) {
+        let mono_ns = match self.clock_start.get() {
+            Some(start) => match Instant::now().checked_duration_since(start) {
+                Some(elapsed) => u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+                None => {
+                    let error = Error::new(Code::MonsterIllegal, "Gate monotonic clock regressed");
+                    let _ = self.commands.try_send(Command::Fatal(error.clone()));
+                    return Err(error);
+                }
+            },
+            None => 0,
+        };
+        match self.clock.borrow_mut().now(mono_ns, self.is_open()) {
             Ok(value) => Ok(value),
             Err(error) => {
                 if error.code == Some(Code::MonsterIllegal) {
@@ -301,42 +305,29 @@ impl Gate {
             }
         }
     }
-    pub fn sample(&self, data: Bytes) -> Result<Option<u64>> {
-        let (timestamp, outbound, warning) =
-            match self.clock.borrow_mut().sample(data, self.is_open()) {
-                Ok(result) => result,
-                Err(error) => {
-                    if error.code == Some(Code::MonsterIllegal) {
-                        let _ = self.commands.try_send(Command::Fatal(error.clone()));
-                    }
-                    return Err(error);
-                }
-            };
-        if let Some(warning) = warning {
-            let _ = self.commands.try_send(Command::Warn(warning));
+    pub fn sample(&self, data: Bytes) -> Result<()> {
+        if !self.clock.borrow().is_enabled() {
+            return Err(Error::new(
+                Code::ArgumentIllegal,
+                "clock and sampling are disabled",
+            ));
         }
-        if let Some(outbound) = outbound {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                (self.send.borrow_mut())(&outbound.to, outbound.frame)
-            }));
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    let _ = self.commands.try_send(Command::Warn(
-                        error.with_code(Code::SendError).context("send "),
-                    ));
-                }
-                Err(panic) => {
-                    let _ = self.commands.try_send(Command::Fatal(
-                        panic_error(panic).with_code(Code::SendError),
-                    ));
-                }
-            }
+        if !self.is_open() || !self.clock.borrow().has_lease() {
+            return Ok(());
         }
-        Ok(timestamp)
+        let _ = self.commands.try_send(Command::Sample(data));
+        Ok(())
     }
     pub fn samples(&self) -> Result<Option<(String, Vec<SampleEntry>)>> {
-        self.clock.borrow_mut().samples(self.is_open())
+        match self.clock.borrow_mut().samples(self.is_open()) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if matches!(error.code, Some(Code::MonsterCorrupt | Code::FrameCorrupt)) {
+                    let _ = self.commands.try_send(Command::Fatal(error.clone()));
+                }
+                Err(error)
+            }
+        }
     }
     pub fn wait_stopped(&self) -> impl Future<Output = Error> + use<> {
         let view = self.view.clone();
@@ -451,7 +442,20 @@ impl Gate {
             return false;
         }
         drop(view);
-        match self.clock.borrow_mut().now(true) {
+        let mono_ns = match self.clock_start.get() {
+            Some(start) => match Instant::now().checked_duration_since(start) {
+                Some(elapsed) => u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+                None => {
+                    let _ = self.commands.try_send(Command::Fatal(Error::new(
+                        Code::MonsterIllegal,
+                        "Gate monotonic clock regressed",
+                    )));
+                    return false;
+                }
+            },
+            None => 0,
+        };
+        match self.clock.borrow_mut().now(mono_ns, true) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(error) => {
@@ -604,8 +608,7 @@ pub struct GateRunner {
     local_send: SendFrame,
     options: GateOptions,
     view: Rc<RefCell<View>>,
-    clock: Rc<RefCell<RunClock>>,
-    next_clock_probe: Option<Instant>,
+    clock: Rc<RefCell<GateClock>>,
     commands: mpsc::Receiver<Command>,
     incoming: mpsc::Receiver<GateMessage>,
     warnings: Listeners<ErrorListener>,
@@ -614,7 +617,7 @@ pub struct GateRunner {
     append_timeout: Duration,
     stage: Stage,
     hello_done: BTreeSet<String>,
-    hello_settings: BTreeMap<String, (u64, Option<RepairSettings>)>,
+    hello_settings: BTreeMap<String, (u64, u64, Option<RepairSettings>)>,
     phase_wait: BTreeSet<String>,
     installation: Option<Installation>,
     requests: BTreeMap<(Component, u64), Pending>,
@@ -625,7 +628,7 @@ pub struct GateRunner {
     next_client_id: u64,
     tick_count: i64,
     timems: u64,
-    clock_start: Option<Instant>,
+    clock_start: Rc<Cell<Option<Instant>>>,
     tick_queued: bool,
     next_tick: Option<Instant>,
     open_waiters: Vec<Reply<()>>,
@@ -654,7 +657,6 @@ impl GateRunner {
                 .map(|p| p.deadline)
                 .chain(self.clients.values().filter_map(|client| client.deadline))
                 .chain(self.next_tick)
-                .chain(self.next_clock_probe)
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
             let result = tokio::select! {
@@ -697,7 +699,6 @@ impl GateRunner {
             v.notify.notify_waiters();
         }
         self.next_tick = None;
-        self.next_clock_probe = None;
         self.clock.borrow_mut().reset();
         self.installation = None;
         self.requests.clear();
@@ -871,6 +872,16 @@ impl GateRunner {
                 );
                 self.enqueue(Input::Append { client_id, items })?;
             }
+            Command::Sample(data) => {
+                if !self.view.borrow().open || !self.clock.borrow().has_lease() {
+                    return Ok(());
+                }
+                if self.queue.len() >= self.max_inbox {
+                    self.warning(Error::application("sample queue full; dropped sample"))?;
+                    return Ok(());
+                }
+                self.enqueue(Input::Sample { data })?;
+            }
             Command::Wait(kind, condition, reply) => {
                 if kind != EventKind::Close && !self.view.borrow().open {
                     let _ = reply.send(Err(self.error()));
@@ -931,11 +942,6 @@ impl GateRunner {
                     self.leader_waiters.push(reply);
                 }
             }
-            Command::Warn(error) => {
-                if self.view.borrow().open && !self.stopped() {
-                    self.warning(error)?;
-                }
-            }
             Command::Fatal(error) => return Err(error),
         }
         Ok(())
@@ -944,7 +950,7 @@ impl GateRunner {
         if let Some(index) = self
             .queue
             .iter()
-            .position(|entry| matches!(entry, Input::ClusterMessage { .. }))
+            .position(|entry| matches!(entry, Input::ClusterMessage { .. } | Input::Sample { .. }))
         {
             self.queue.remove(index);
             return true;
@@ -963,6 +969,10 @@ impl GateRunner {
     fn enqueue(&mut self, input: Input) -> Result<()> {
         if self.queue.len() >= self.max_inbox {
             if matches!(input, Input::ClusterMessage { .. }) {
+                return Ok(());
+            }
+            if matches!(input, Input::Sample { .. }) {
+                self.warning(Error::application("sample queue full; dropped sample"))?;
                 return Ok(());
             }
             if matches!(input, Input::Tick) {
@@ -1190,26 +1200,13 @@ impl GateRunner {
             }
             self.next_tick = Some(now + self.options.tick_interval);
         }
-        if self
-            .next_clock_probe
-            .is_some_and(|deadline| deadline <= now)
-            && !self.stopped()
-        {
-            let probe = self.clock.borrow_mut().probe()?;
-            if let Some((outbound, delay)) = probe {
-                self.next_clock_probe = Some(now + delay);
-                self.send_cluster(&outbound.to, outbound.frame)?;
-            } else {
-                self.next_clock_probe = None;
-            }
-        }
         Ok(())
     }
-    fn next_timems(&mut self) -> Result<u64> {
-        self.next_timems_at(Instant::now())
+    fn next_mono(&mut self) -> Result<(u64, u64)> {
+        self.next_mono_at(Instant::now())
     }
-    fn next_timems_at(&mut self, now_instant: Instant) -> Result<u64> {
-        let clock_start = match self.clock_start {
+    fn next_mono_at(&mut self, now_instant: Instant) -> Result<(u64, u64)> {
+        let clock_start = match self.clock_start.get() {
             Some(start) => start,
             None => {
                 if self.tick_count != 1 {
@@ -1218,17 +1215,18 @@ impl GateRunner {
                         "Gate monotonic clock start is missing",
                     ));
                 }
-                self.clock_start = Some(now_instant);
+                self.clock_start.set(Some(now_instant));
                 now_instant
             }
         };
         let elapsed = now_instant
             .checked_duration_since(clock_start)
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Gate monotonic clock regressed"))?;
-        let now = u64::try_from(elapsed.as_millis())
+        let mono_ns = u64::try_from(elapsed.as_nanos())
             .ok()
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
+        let now = mono_ns / 1_000_000;
         if now < self.timems {
             return Err(Error::new(
                 Code::MonsterIllegal,
@@ -1245,7 +1243,7 @@ impl GateRunner {
             ));
         }
         self.timems = now;
-        Ok(now)
+        Ok((now, mono_ns))
     }
     fn pump(&mut self) -> Result<()> {
         if self.stopped() || !self.view.borrow().open || self.current.is_some() {
@@ -1261,11 +1259,12 @@ impl GateRunner {
             .tick_count
             .checked_add(1)
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "tick count exhausted"))?;
-        let timems = self.next_timems()?;
+        let (timems, mono_ns) = self.next_mono()?;
         let input = OrderedInput {
             cid: self.next_local_cid(),
             tick_count: self.tick_count,
             timems,
+            mono_ns,
             input,
         };
         let frame = wire::encode_frame(&input)?;
@@ -1295,15 +1294,12 @@ impl GateRunner {
             Err(error) => return self.warning(error.context("cluster frame: ")),
         };
         if crate::peer::is_gate_peer(payload) {
-            let action = self.clock.borrow_mut().on_receive(payload)?;
-            if let Some(error) = action.warning {
+            let warning = self
+                .clock
+                .borrow_mut()
+                .push_frame(frame.clone(), payload, false);
+            if let Some(error) = warning {
                 self.warning(error)?;
-            }
-            if let Some(outbound) = action.outbound {
-                self.send_cluster(&outbound.to, outbound.frame)?;
-            }
-            if let Some(ready_run) = action.ready_run {
-                self.emit_clock(ready_run)?;
             }
             return Ok(());
         }
@@ -1422,6 +1418,7 @@ impl GateRunner {
                 tick_count,
                 outputs,
                 append_timeout,
+                clock_sync_interval,
                 repair,
                 module_hash,
                 ram_hash,
@@ -1432,7 +1429,11 @@ impl GateRunner {
                         let timeout = append_timeout.filter(|v| *v > 0).ok_or_else(|| {
                             Error::new(Code::RpcIllegal, "Proc hello appendTimeout missing")
                         })?;
-                        self.hello_settings.insert(from.clone(), (timeout, repair));
+                        let sync_interval = clock_sync_interval.ok_or_else(|| {
+                            Error::new(Code::RpcIllegal, "Proc hello clockSyncInterval missing")
+                        })?;
+                        self.hello_settings
+                            .insert(from.clone(), (timeout, sync_interval, repair));
                     }
                     self.hello_done.insert(from);
                     if self.hello_done.len() == COMPONENTS.len() {
@@ -1444,6 +1445,7 @@ impl GateRunner {
                             ));
                         }
                         self.append_timeout = Duration::from_millis(settings.0);
+                        self.clock.borrow_mut().set_enabled(settings.1 > 0);
                         self.options
                             .apply_timeout
                             .get_or_insert(self.append_timeout.saturating_mul(2));
@@ -1622,6 +1624,24 @@ impl GateRunner {
         }
     }
     fn release(&mut self, payload: Bytes, hash: Bytes) -> Result<()> {
+        if crate::peer::is_gate_peer(&payload) {
+            let envelope = crate::peer::decode_gate_peer(&payload)?;
+            let frame = wire::frame_payload(&payload, &hash)?;
+            if envelope.to == self.id {
+                let warning = self.clock.borrow_mut().push_frame(frame, &payload, true);
+                if let Some(error) = warning {
+                    self.warning(error)?;
+                }
+                return Ok(());
+            }
+            if !self.nodes.iter().any(|node| node == &envelope.to) {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "output has invalid destination",
+                ));
+            }
+            return self.send_cluster(&envelope.to, frame);
+        }
         if let Some(to) = crate::peer::destination(&payload)? {
             if to == self.id || !self.nodes.iter().any(|node| node == to) {
                 return Err(Error::new(
@@ -1661,8 +1681,22 @@ impl GateRunner {
             if kind == "repair_install" {
                 self.begin_install(envelope.message)
             } else if kind == "fence" {
-                let GateNotice::Fence { code } = local::decode_value(envelope.message)?;
+                let GateNotice::Fence { code } = local::decode_value(envelope.message)? else {
+                    return Err(Error::new(Code::RpcIllegal, "fence notice is illegal"));
+                };
                 Err(Error::new(code, "member requires restart"))
+            } else if kind == "clock_lease" {
+                let GateNotice::ClockLease(lease) = local::decode_value(envelope.message)? else {
+                    return Err(Error::new(Code::RpcIllegal, "clock lease is illegal"));
+                };
+                let ready_run = self.clock.borrow_mut().apply_lease(lease)?;
+                if let Some(ready_run) = ready_run {
+                    self.emit_clock(ready_run)?;
+                }
+                Ok(())
+            } else if kind == "clock_clear" {
+                self.clock.borrow_mut().clear_lease();
+                Ok(())
             } else if kind == "ack" || kind == "err" {
                 self.client_result(envelope.message)
             } else {
@@ -1670,7 +1704,7 @@ impl GateRunner {
                 event.validate(&self.nodes, &self.id)?;
                 let status = event.status().clone();
                 self.view.borrow_mut().status = status.clone();
-                let clock_action = self.clock.borrow_mut().on_status(&status)?;
+                self.clock.borrow_mut().on_status(&status);
                 let event = match event {
                     Event::Change { status } => GateEvent::Change(status),
                     Event::Commit { seq, .. } => GateEvent::Commit(seq),
@@ -1696,20 +1730,6 @@ impl GateRunner {
                 };
                 let is_change = matches!(event, GateEvent::Change(_));
                 self.emit(event)?;
-                if !self.stopped() {
-                    match clock_action {
-                        StatusAction::Unchanged => {}
-                        StatusAction::Cleared => self.next_clock_probe = None,
-                        StatusAction::LeaderReady(ready_run) => {
-                            self.next_clock_probe = None;
-                            self.emit_clock(ready_run)?;
-                        }
-                        StatusAction::Probe { outbound, delay } => {
-                            self.next_clock_probe = Some(Instant::now() + delay);
-                            self.send_cluster(&outbound.to, outbound.frame)?;
-                        }
-                    }
-                }
                 if !is_change {
                     return Ok(());
                 }
@@ -1829,7 +1849,19 @@ impl GateRunner {
             };
             run
         };
-        match self.clock.borrow_mut().now(true) {
+        let mono_ns = match self.clock_start.get() {
+            Some(start) => match Instant::now().checked_duration_since(start) {
+                Some(elapsed) => u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+                None => {
+                    return Err(Error::new(
+                        Code::MonsterIllegal,
+                        "Gate monotonic clock regressed",
+                    ));
+                }
+            },
+            None => 0,
+        };
+        match self.clock.borrow_mut().now(mono_ns, true) {
             Ok(Some(_)) => Ok(Some(run)),
             Ok(None) => Ok(None),
             Err(error) if error.code == Some(Code::MonsterIllegal) => Err(error),
@@ -1905,36 +1937,38 @@ mod tests {
         runner.append_timeout = Duration::from_millis(100);
         let start = Instant::now();
         runner.tick_count = 1;
-        assert_eq!(runner.next_timems_at(start).unwrap(), 0);
+        assert_eq!(runner.next_mono_at(start).unwrap(), (0, 0));
         runner.tick_count = 2;
         assert_eq!(
             runner
-                .next_timems_at(start + Duration::from_millis(50))
+                .next_mono_at(start + Duration::from_millis(50))
                 .unwrap(),
-            50
+            (50, 50_000_000)
         );
 
         // Upper-bit SEU in timems must fail immediately on the next input rather than sticking.
         runner.timems |= 1u64 << 40;
         runner.tick_count = 3;
         let err = runner
-            .next_timems_at(start + Duration::from_millis(60))
+            .next_mono_at(start + Duration::from_millis(60))
             .unwrap_err();
         assert_eq!(err.code, Some(Code::MonsterIllegal));
 
         // Corrupt clock_start ahead of now must fail via checked_duration_since.
         runner.timems = 50;
-        runner.clock_start = Some(start + Duration::from_millis(100));
+        runner
+            .clock_start
+            .set(Some(start + Duration::from_millis(100)));
         runner.tick_count = 4;
-        let err = runner.next_timems_at(start).unwrap_err();
+        let err = runner.next_mono_at(start).unwrap_err();
         assert_eq!(err.code, Some(Code::MonsterIllegal));
 
         // Oversized forward step (> max(10 * append_timeout, 2 * local_timeout) = 1000ms) fails.
-        runner.clock_start = Some(start);
+        runner.clock_start.set(Some(start));
         runner.timems = 50;
         runner.tick_count = 5;
         let err = runner
-            .next_timems_at(start + Duration::from_millis(1051))
+            .next_mono_at(start + Duration::from_millis(1051))
             .unwrap_err();
         assert_eq!(err.code, Some(Code::MonsterIllegal));
     }

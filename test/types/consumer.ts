@@ -9,12 +9,12 @@ import type {
 } from 'monsterxt'
 
 const send: Send = (_to, _frame) => Promise.resolve()
-const options: GateOptions = { localTimeout: 100, applyTimeout: 200, maxSamples: 64, clockSyncInterval: 250 }
+const options: GateOptions = { localTimeout: 100, applyTimeout: 200, maxSamples: 64 }
 const gate = new Gate('a', ['a', 'b', 'c'], send, send, options)
 const nowNs: bigint | null = gate.now()
-const sampledNs: bigint | null = gate.sample(Buffer.alloc(0))
-const drained: [string, Array<[string, bigint, Buffer]>] | null = gate.samples()
-void nowNs; void sampledNs; void drained
+const sampled: void = gate.sample(Buffer.alloc(0))
+const drained: [string, Array<[string, bigint, Buffer, Buffer]>] | null = gate.samples()
+void nowNs; void sampled; void drained
 const single = gate.append(Buffer.alloc(0))
 single.then(result => {
   const [run, seq, value]: [string, bigint, Buffer] = result
@@ -54,7 +54,7 @@ gate.on('clock', run => { const value: string = run; void value })
 void gate.awaitLeader()
 void gate.drainCmd()
 void gate.close()
-const procOptions: ProcOptions = { keepTarget: 1000, keepTrigger: 1200, repairPages: 4, repairTimeout: 1000 }
+const procOptions: ProcOptions = { keepTarget: 1000, keepTrigger: 1200, repairPages: 4, repairTimeout: 1000, clockSyncInterval: 250 }
 const proc = new MonsterProc('procA', 'a', ['a', 'b', 'c'], send, procOptions)
 proc.onReceive(Buffer.alloc(0), 'gate')
 proc.close()
@@ -118,5 +118,10 @@ new Gate('a', ['a', 'b', 'c'], send, send, { applyTimeout: '100' })
 gate.sample('sensor')
 // @ts-expect-error Sample limits are numeric.
 new Gate('a', ['a', 'b', 'c'], send, send, { maxSamples: '10' })
+// @ts-expect-error clockSyncInterval moved to ProcOptions.
+new Gate('a', ['a', 'b', 'c'], send, send, { clockSyncInterval: 250 })
+// @ts-expect-error sample() is fire-and-forget void.
+const invalidSampleReturn: bigint | null = gate.sample(Buffer.alloc(0))
+void invalidSampleReturn
 // @ts-expect-error iterStepSize has been removed from ProcOptions.
 new MonsterProc('procA', 'a', ['a', 'b', 'c'], send, { iterStepSize: 128 })

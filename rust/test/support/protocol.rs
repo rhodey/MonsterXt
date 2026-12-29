@@ -59,6 +59,7 @@ pub struct Protocol {
     pub nodes: Vec<String>,
     pub id: String,
     sent: Rc<RefCell<Vec<(ProcRole, LocalReply)>>>,
+    fake_mono: Rc<std::cell::Cell<u64>>,
 }
 impl Protocol {
     pub fn new(ids: &[&str], opts: engine::Options) -> Self {
@@ -66,9 +67,11 @@ impl Protocol {
         let nodes: Vec<String> = ids.iter().map(|i| (*i).into()).collect();
         let sent = Rc::new(RefCell::new(Vec::new()));
         let mut procs = Vec::new();
+        let fake_mono = Rc::new(std::cell::Cell::new(0u64));
         for role in [ProcRole::A, ProcRole::B] {
             let captured = Rc::clone(&sent);
-            let mut p = Proc::new(
+            let m = Rc::clone(&fake_mono);
+            let mut p = Proc::with_mono(
                 role,
                 id.clone(),
                 nodes.clone(),
@@ -80,6 +83,7 @@ impl Protocol {
                     protocol: opts.clone(),
                     ..Default::default()
                 },
+                Rc::new(move || m.get()),
             )
             .unwrap();
             for req in [
@@ -102,6 +106,7 @@ impl Protocol {
             tick: 0,
             status: None,
             sent,
+            fake_mono,
         };
         let mut open = LocalReply::ack(nonce("open"));
         if let LocalReply::Ack {
@@ -121,10 +126,13 @@ impl Protocol {
     pub fn input(&mut self, input: Input) -> Outputs {
         self.sent.borrow_mut().clear();
         self.tick += 1;
+        let mono_ns = self.now.saturating_mul(1_000_000);
+        self.fake_mono.set(mono_ns);
         let frame = wire::encode_frame(&OrderedInput {
             cid: nonce(&format!("step{}", self.tick)),
             tick_count: self.tick,
             timems: self.now,
+            mono_ns,
             input,
         })
         .unwrap();

@@ -129,13 +129,13 @@ test('append schema enforces data/replCancelled exclusivity, tickCount caps at i
   const cid = 1n
   const goodFrame = wire.encodeFrame({ type: 'ack', cid, tickCount: 1n })
   const parsed = utilm.parseProcRequest({
-    type: 'apply_result', cid, tickCount: 2n, timems: 10, frame: goodFrame,
+    type: 'apply_result', cid, tickCount: 2n, timems: 10, monoNs: 10_000_000n, frame: goodFrame,
   }, 'a', nodes)
   t.equal(parsed.applyReply.type, 'ack')
   const corruptFrame = Buffer.from(goodFrame)
   corruptFrame[corruptFrame.length - 1] ^= 0xff
   t.throws(() => utilm.parseProcRequest({
-    type: 'apply_result', cid, tickCount: 2n, timems: 10, frame: corruptFrame,
+    type: 'apply_result', cid, tickCount: 2n, timems: 10, monoNs: 10_000_000n, frame: corruptFrame,
   }, 'a', nodes), (err) => err.code === Err.FRAME_CORRUPT)
   t.end()
 })

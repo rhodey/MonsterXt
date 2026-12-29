@@ -56,6 +56,7 @@ Sizing notes for a 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `
 | `repair.timeout` | `10,000` ms | Total wall-clock budget per repair attempt. |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
 | `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |
+| `clock_sync_interval` | `100` ms | Steady-state follower 2-Proc clock sync interval (`0` disables clock and sampling; `Gate` inherits via `hello`). |
 
 #### `proc::Options`
 
@@ -71,9 +72,8 @@ Sizing notes for a 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `
 | `tick_interval` | `5` ms | Protocol clock cadence. Drives timers. Not throughput. |
 | `local_timeout` | `500` ms | Handshake/local RPC deadline to workers (`procA`/`B`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
-| `max_samples` | `1,024` | Maximum buffered leader clock samples (`0` with `clock_sync_interval = 0` disables clock sampling). |
-| `max_sample_bytes` | `16 MiB` | Maximum total buffered sample payload bytes at the leader. |
-| `clock_sync_interval` | `100` ms | Steady-state follower clock sync interval (`0` with `max_samples = 0` disables clock sampling). |
+| `max_samples` | `1,024` | Maximum buffered leader clock samples (`>= 1`). |
+| `max_sample_bytes` | `16 MiB` | Maximum total buffered sample payload bytes at the leader (`>= 1`). |
 
 #### `net::tcpcluster::TcpOptions`
 
@@ -143,7 +143,7 @@ Environment variables cover defaults kept out of the main option structs.
 
 ## 4. Final Notes
 
-- **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your WASM `step()` verify the input checksum and add a checksum to return values too. This library protects commands once appended, but what happens before `Gate`, and on return values handed back to your caller, is outside our control.
+- **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your WASM `step()` verify the input checksum and add a checksum to return values too. This library protects commands once appended, but what happens before `Gate`, and on return values handed back to your caller, is outside our control. For `sample()` / `samples()`, pass each returned raw `frame` into `append()` and verify it inside `step()` (see [wasm/sample.h](wasm/sample.h) and [example3/](example3/)).
 - **Idle integrity pump:** MonsterXt hashes 100% of WASM linear memory on every command batch and has no separate background scrubber. For workloads that can sit idle with zero commands, run an internal **pump** — any node in the cluster (the leader locally, or any follower via `gate.append(...)`) appends a lightweight no-op command on a schedule whenever no real traffic has executed (recommended: **`1 s`** pump for 3-node clusters; **`1–60 s`** for 5-node clusters) so latent WASM RAM bit-flips are caught and cold `DB1` logs continue rotating. See [MODEL.md](MODEL.md) for the exact pump sensitivity numbers.
 - **3-physical-core CPU pinning (Linux):** To isolate `procA`, `procB`, and `Gate` against deterministic single-core CPU ("mercurial core") defects, pin each of those three processes to a distinct physical core (never SMT/Hyper-Threading siblings of the same core), deploy `procA` and `procB` as distinct binary copies on disk (ideally statically linked with `musl`), and keep the Hardened User Contract's output-CRC consumer off `Gate`'s core (on a remote client, sharing a `Proc` core, or on a separate core). See [MODEL.md](MODEL.md) for details.
 - **Allocator (`mimalloc`):** On Linux the `monsterxt` library stays allocator-agnostic. We've found that production binaries benefit with `mimalloc`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.

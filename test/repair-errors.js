@@ -196,3 +196,57 @@ test('RepairTarget.onInstalled rejects mismatched moduleHash or checkpointDigest
   } finally { f.close() }
   t.end()
 })
+
+test('repairRetired caps at 128 per peer (FIFO) and ramReads caps at 4 concurrent', t => {
+  const f = engines()
+  try {
+    f.input('a', engine => engine.voteSelf())
+    f.flush()
+    const leader = f.nodes.get('a').engine
+    const nonces = Array.from({ length: 129 }, (_, i) => (i + 1).toString(16).padStart(16, '0'))
+    for (const nonce of nonces) {
+      leader.repair = {
+        target: 'c', repairNonce: nonce, phase: 'queued', seq: null, image: null, reports: new Map(), timer: null,
+      }
+      leader.endRepair(false)
+    }
+    const retired = leader.repairRetired.get('c')
+    t.equal(retired.size, 128, 'repairRetired caps at 128 entries per peer')
+    t.notOk(retired.has(nonces[0]), 'oldest repairNonce evicted FIFO')
+    t.ok(retired.has(nonces[1]) && retired.has(nonces[128]), 'most recent 128 nonces remain retired')
+
+    // Verify ramReads caps at 4 concurrent reads and accepts again after one completes.
+    const activeNonce = 'f'.repeat(16)
+    const run = leader.run
+    leader.repair = {
+      target: 'c', repairNonce: activeNonce, phase: 'copy', seq: 2n, image: null, reports: new Map(), timer: null,
+    }
+    const warnings = []
+    leader.warn = err => warnings.push(err)
+    const sendRamRead = (cid) => {
+      f.queue.length = 0
+      f.input('a', engine => engine.receiveControl('c', {
+        type: 'repair_read', cid, seq: 2n, source: 'ram', start: 0, count: 4, repairNonce: activeNonce,
+      }))
+    }
+    for (let i = 1; i <= 4; i++) {
+      sendRamRead(BigInt(i))
+      t.equal(leader.ramReads.size, i, `ramReads accepts concurrent read ${i}`)
+    }
+    sendRamRead(5n)
+    t.equal(leader.ramReads.size, 4, '5th concurrent RAM read is rejected')
+    t.equal(warnings.at(-1)?.code, Err.REPAIR_BUSY, '5th concurrent RAM read fails with REPAIR_BUSY')
+    const errReply = f.queue.find(item => item.from === 'a' && item.message.type === 'err')
+    t.equal(errReply?.message.code, Err.REPAIR_BUSY, 'peer receives REPAIR_BUSY error reply')
+    t.equal(leader.fatalError, null, 'ramReads cap rejection does not stop donor')
+
+    const [doneCid] = leader.ramReads.keys()
+    f.input('a', engine => engine.receiveRepairRamReadResult({
+      cid: doneCid, type: 'ack', run, seq: 2n, offset: 0, data: Buffer.alloc(4),
+    }))
+    t.equal(leader.ramReads.size, 3, 'completing one RAM read frees a slot')
+    sendRamRead(6n)
+    t.equal(leader.ramReads.size, 4, 'next RAM read is accepted once slot is freed')
+  } finally { f.close() }
+  t.end()
+})

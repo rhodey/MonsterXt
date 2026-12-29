@@ -57,6 +57,10 @@ pub enum Input {
         frame: Bytes,
     },
     Tick,
+    Sample {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        data: Bytes,
+    },
     ClusterMessage {
         #[serde(deserialize_with = "crate::binary::bytes")]
         frame: Bytes,
@@ -84,12 +88,19 @@ pub struct OrderedInput {
     pub cid: u64,
     pub tick_count: i64,
     pub timems: u64,
+    #[serde(rename = "monoNs")]
+    pub mono_ns: u64,
     #[serde(flatten)]
     pub input: Input,
 }
 impl OrderedInput {
     pub fn validate(&self) -> Result<()> {
-        if self.cid < 1 || self.tick_count < 0 || self.timems > i64::MAX as u64 {
+        if self.cid < 1
+            || self.tick_count < 0
+            || self.timems > i64::MAX as u64
+            || self.mono_ns > i64::MAX as u64
+            || self.mono_ns / 1_000_000 != self.timems
+        {
             return Err(Error::new(
                 Code::RpcIllegal,
                 "Proc input fields are illegal",
@@ -153,6 +164,12 @@ pub enum LocalReply {
             skip_serializing_if = "Option::is_none"
         )]
         append_timeout: Option<u64>,
+        #[serde(
+            rename = "clockSyncInterval",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        clock_sync_interval: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repair: Option<RepairSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +222,7 @@ impl LocalReply {
             receipt: None,
             outcomes: None,
             append_timeout: None,
+            clock_sync_interval: None,
             repair: None,
             run: None,
             seq: None,

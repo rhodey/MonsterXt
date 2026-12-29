@@ -19,9 +19,15 @@ fn cid(value: &str) -> u64 {
 }
 type Replies = Rc<RefCell<Vec<LocalReply>>>;
 fn owner(role: ProcRole) -> (Proc, Replies) {
+    let fake_mono = Rc::new(std::cell::Cell::new(0u64));
+    let m = fake_mono.clone();
+    let (proc, replies) = owner_with_mono(role, Rc::new(move || m.get()));
+    (proc, replies)
+}
+fn owner_with_mono(role: ProcRole, mono: monsterxt::clock::MonoClock) -> (Proc, Replies) {
     let replies = Rc::new(RefCell::new(Vec::new()));
     let sent = replies.clone();
-    let mut proc = Proc::new(
+    let mut proc = Proc::with_mono(
         role,
         "a",
         vec!["a".into(), "b".into(), "c".into()],
@@ -31,6 +37,7 @@ fn owner(role: ProcRole) -> (Proc, Replies) {
             Ok(())
         }),
         Options::default(),
+        mono,
     )
     .unwrap();
     for request in [
@@ -51,6 +58,7 @@ fn input(proc: &mut Proc, tick: i64, time: u64, input: Input) {
             cid: cid(&format!("input-{tick}")),
             tick_count: tick,
             timems: time,
+            mono_ns: time.saturating_mul(1_000_000),
             input,
         })
         .unwrap(),
@@ -91,13 +99,18 @@ fn outputs(reply: &LocalReply) -> &[Bytes] {
 
 #[test]
 fn proc_b_checksums_match_proc_a_payloads() {
-    let (mut a, ar) = owner(ProcRole::A);
-    let (mut b, br) = owner(ProcRole::B);
+    let mono = Rc::new(std::cell::Cell::new(1_000_000u64));
+    let ma = mono.clone();
+    let mb = mono.clone();
+    let (mut a, ar) = owner_with_mono(ProcRole::A, Rc::new(move || ma.get()));
+    let (mut b, br) = owner_with_mono(ProcRole::B, Rc::new(move || mb.get()));
     start(&mut a);
     start(&mut b);
     for tick in 2..5 {
-        input(&mut a, tick, 500 * tick as u64, Input::Tick);
-        input(&mut b, tick, 500 * tick as u64, Input::Tick);
+        let time = 500 * tick as u64;
+        mono.set(time * 1_000_000);
+        input(&mut a, tick, time, Input::Tick);
+        input(&mut b, tick, time, Input::Tick);
     }
     assert!(!a.is_stopped());
     assert!(!b.is_stopped());
@@ -140,6 +153,7 @@ fn checksum_failure_is_local_and_terminal() {
         cid: cid("bad"),
         tick_count: 2,
         timems: 2,
+        mono_ns: 2_000_000,
         input: Input::Tick,
     })
     .unwrap()
@@ -326,12 +340,16 @@ fn best_effort_err_send_failure_does_not_mask_original_fatal_error() {
 
 #[test]
 fn proc_enforces_bounded_clock_steps_after_start() {
-    let (mut proc, _replies) = owner(ProcRole::A);
+    let mono = Rc::new(std::cell::Cell::new(1_000_000u64));
+    let m = mono.clone();
+    let (mut proc, _replies) = owner_with_mono(ProcRole::A, Rc::new(move || m.get()));
     // Default Options: election_timeout = 100, local_timeout = 500 -> max_time_step = 1_000.
     // start() delivers tick_count = 1, timems = 1.
     start(&mut proc);
+    mono.set(1_001 * 1_000_000);
     input(&mut proc, 2, 1_001, Input::Tick);
     assert!(proc.is_open(), "{:?}", proc.fatal_error());
+    mono.set(2_002 * 1_000_000);
     input(&mut proc, 3, 2_002, Input::Tick);
     assert!(proc.is_stopped());
     assert_eq!(proc.fatal_error().unwrap().code, Some(Code::MonsterIllegal));

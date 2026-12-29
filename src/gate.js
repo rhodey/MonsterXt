@@ -6,7 +6,7 @@ import * as wirePeer from './wire-peer.js'
 import * as utilm from './utilm.js'
 import { oneShot, envPositiveInt, MAX_UINT64 } from './util.js'
 import { FOLLOWER, LEADER } from './raft.js'
-import { RunClock, normalizeClockOptions } from './clock.js'
+import { GateClock, normalizeSampleOptions } from './clock.js'
 
 const PROCS = ['procA', 'procB']
 const COMPONENTS = [...PROCS, 'apply']
@@ -54,10 +54,9 @@ class Gate extends EventEmitter {
         throw illegal(`${name} must be a positive safe integer`)
       }
     }
-    const clock = normalizeClockOptions(opts)
-    this.maxSamples = clock.maxSamples
-    this.maxSampleBytes = clock.maxSampleBytes
-    this.clockSyncInterval = clock.clockSyncInterval
+    const sampleOpts = normalizeSampleOptions(opts)
+    this.maxSamples = sampleOpts.maxSamples
+    this.maxSampleBytes = sampleOpts.maxSampleBytes
     this.tickCount = 0n
     this.timems = 0
     this._clockStart = null
@@ -93,13 +92,11 @@ class Gate extends EventEmitter {
     this._installWork = null
     this._nextCid = 1n
     this._nextClient = 1n
-    this._clock = new RunClock({
+    this._clock = new GateClock({
       id: this.id,
       nodes: this.nodes,
       maxSamples: this.maxSamples,
       maxSampleBytes: this.maxSampleBytes,
-      clockSyncInterval: this.clockSyncInterval,
-      send: (to, frame) => this._sendCluster(to, frame),
       warn: (err) => this._emitSafe('warn', err),
     })
   }
@@ -130,10 +127,18 @@ class Gate extends EventEmitter {
     } catch (err) { this._sendFailure(err) }
   }
 
+  _currentMonoNs() {
+    const nowNs = process.hrtime.bigint()
+    if (this._clockStart === null) { return 0n }
+    const elapsedNs = nowNs - this._clockStart
+    if (elapsedNs < 0n) { throw monsterIllegal('Gate monotonic clock regressed') }
+    return elapsedNs
+  }
+
   _emitClock(run) {
     if (!this.isOpen || run === null || this.run !== run || this.leader === null) { return }
     try {
-      if (this._clock.now(true) === null) { return }
+      if (this._clock.now(this._currentMonoNs(), true) === null) { return }
     } catch (err) {
       if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err); return }
       throw err
@@ -147,7 +152,7 @@ class Gate extends EventEmitter {
     for (const key of ['state', 'leader', 'term', 'seq', 'commitSeq', 'followers', 'run']) {
       this[key] = status[key]
     }
-    const { readyRun, shouldProbe } = this._clock.onStatus(status)
+    this._clock.onStatus(status)
     if (message.type === 'change') {
       this._emitSafe('change', status)
     } else if (message.type === 'commit') {
@@ -158,8 +163,6 @@ class Gate extends EventEmitter {
     } else {
       this._emitSafe(message.type, message)
     }
-    if (shouldProbe && this.isOpen) { this._clock.startProbe() }
-    if (readyRun !== null) { this._emitClock(readyRun) }
   }
 
   _clientResult(message) {
@@ -180,9 +183,10 @@ class Gate extends EventEmitter {
   }
 
   _evictDroppable() {
-    const clusterIndex = this._queue.findIndex((entry) => entry.input.type === 'cluster_message')
-    if (clusterIndex !== -1) {
-      this._queue.splice(clusterIndex, 1)
+    const index = this._queue.findIndex((entry) =>
+      entry.input.type === 'cluster_message' || entry.input.type === 'sample')
+    if (index !== -1) {
+      this._queue.splice(index, 1)
       return true
     }
     const tickIndex = this._queue.findIndex((entry) => entry.input.type === 'tick')
@@ -198,6 +202,10 @@ class Gate extends EventEmitter {
     if (this._stopped) { return }
     if (this._queue.length >= this.maxInbox) {
       if (input.type === 'cluster_message') { return }
+      if (input.type === 'sample') {
+        this._emitSafe('warn', new Err.ErrorWithCode('sample queue full; dropped sample'))
+        return
+      }
       if (input.type === 'tick') { this._tickQueued = false; return }
       if (!this._evictDroppable()) {
         this._fatal(new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR))
@@ -277,7 +285,7 @@ class Gate extends EventEmitter {
 
   now() {
     try {
-      return this._clock.now(this.isOpen)
+      return this._clock.now(this._currentMonoNs(), this.isOpen)
     } catch (err) {
       if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err) }
       throw err
@@ -285,16 +293,25 @@ class Gate extends EventEmitter {
   }
 
   sample(data) {
-    try {
-      return this._clock.sample(data, this.isOpen)
-    } catch (err) {
-      if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err) }
-      throw err
+    if (!this._clock.enabled) {
+      throw illegal('clock and sampling are disabled')
     }
+    if (!Buffer.isBuffer(data)) {
+      throw illegal('sample must be buffer')
+    }
+    if (!this.isOpen || !this._clock.hasLease) { return }
+    this._enqueue({ type: 'sample', data })
   }
 
   samples() {
-    return this._clock.samples(this.isOpen)
+    try {
+      return this._clock.samples(this.isOpen)
+    } catch (err) {
+      if (err?.code === Err.MONSTER_CORRUPT || err?.code === Err.FRAME_CORRUPT) {
+        this._fatal(err)
+      }
+      throw err
+    }
   }
 
   awaitEvent(type, matches = () => true) {
@@ -326,6 +343,9 @@ class Gate extends EventEmitter {
       this.on(type, listener)
       if (isClose && this._closed) { listener() }
       else if (isClose && this._closeWork !== null) { this._closeWork.catch(fail) }
+      else if (type === 'clock' && this._clock.hasLease && this.run !== null && this.leader !== null && this.now() !== null) {
+        listener(this.run)
+      }
     } catch (err) {
       waiters.delete(fail)
       wait.reject(err)
@@ -468,6 +488,17 @@ class Gate extends EventEmitter {
   }
 
   _release(payload, hash) {
+    if (wirePeer.isGatePeer(payload)) {
+      const { to } = wirePeer.decodeGatePeer(payload)
+      const frame = wire.framePayload(payload, hash)
+      if (to === this.id) {
+        this._clock.pushFrame(frame, payload, { local: true })
+        return
+      }
+      if (!this.nodes.includes(to)) throw rpcIllegal('output has invalid destination')
+      this._sendCluster(to, frame)
+      return
+    }
     const peer = wirePeer.peerDestination(payload)
     if (peer !== null) {
       if (!this.nodes.includes(peer) || peer === this.id) throw rpcIllegal('output has invalid destination')
@@ -489,6 +520,11 @@ class Gate extends EventEmitter {
         this._installWork.catch((err) => this._fatal(err))
       } else if (message.type === 'fence') {
         throw new Err.ErrorWithCode('member requires restart', message.code)
+      } else if (message.type === 'clock_lease') {
+        const readyRun = this._clock.applyLease(message)
+        if (readyRun !== null) { this._emitClock(readyRun) }
+      } else if (message.type === 'clock_clear') {
+        this._clock.clearLease()
       } else if (message.type === 'ack' || message.type === 'err') {
         this._clientResult(message)
       } else { this._emitEvent(message) }
@@ -545,25 +581,25 @@ class Gate extends EventEmitter {
     }
   }
 
-  _nextTimems() {
+  _nextMono() {
     const nowNs = process.hrtime.bigint()
     if (this._clockStart === null) {
       if (this.tickCount !== 1n) { throw monsterIllegal('Gate monotonic clock start is missing') }
       this._clockStart = nowNs
     }
-    const elapsedNs = nowNs - this._clockStart
-    if (elapsedNs < 0n) { throw monsterIllegal('Gate monotonic clock regressed') }
-    const now = Number(elapsedNs / 1_000_000n)
+    const monoNs = nowNs - this._clockStart
+    if (monoNs < 0n) { throw monsterIllegal('Gate monotonic clock regressed') }
+    const timems = Number(monoNs / 1_000_000n)
     if (!Number.isSafeInteger(this.timems) || this.timems < 0 ||
-        !Number.isSafeInteger(now) || now < this.timems) {
+        !Number.isSafeInteger(timems) || timems < this.timems) {
       throw monsterIllegal('Gate monotonic clock regressed')
     }
     const maxStep = Math.max(10 * this._appendTimeout, 2 * this.localTimeout)
-    if (this.tickCount > 1n && !(now - this.timems <= maxStep)) {
+    if (this.tickCount > 1n && !(timems - this.timems <= maxStep)) {
       throw monsterIllegal('Gate clock step exceeded bound')
     }
-    this.timems = now
-    return now
+    this.timems = timems
+    return { timems, monoNs }
   }
 
   _schedulePump() {
@@ -578,9 +614,9 @@ class Gate extends EventEmitter {
       this._current = work
       if (work.input.type === 'tick') { this._tickQueued = false }
       this.tickCount += 1n
-      let timems
+      let clock
       try {
-        timems = this._nextTimems()
+        clock = this._nextMono()
       } catch (err) {
         work.reject(err)
         this._current = null
@@ -589,7 +625,7 @@ class Gate extends EventEmitter {
       }
       const input = {
         cid: this._nextLocalCid(), tickCount: this.tickCount,
-        timems, ...work.input,
+        timems: clock.timems, monoNs: clock.monoNs, ...work.input,
       }
       this._runInput(input).then(() => {
         work.resolve()
@@ -615,14 +651,7 @@ class Gate extends EventEmitter {
       return
     }
     if (wirePeer.isGatePeer(payload)) {
-      let readyRun
-      try {
-        readyRun = this._clock.onReceive(payload)
-      } catch (err) {
-        if (err?.code === Err.MONSTER_ILLEGAL) { this._fatal(err); return }
-        throw err
-      }
-      if (readyRun !== null) { this._emitClock(readyRun) }
+      this._clock.pushFrame(frame, payload, { local: false })
       return
     }
     this._enqueue({ type: 'cluster_message', frame })
@@ -667,12 +696,14 @@ class Gate extends EventEmitter {
     this._openWork = (async () => {
       const hellos = await Promise.all(COMPONENTS.map((to) => this._hello(to)))
       const settings = hellos.slice(0, PROCS.length)
-      const encoded = settings.map(({ appendTimeout, repair }) => wire.encodePayload({ appendTimeout, repair }))
+      const encoded = settings.map(({ appendTimeout, repair, clockSyncInterval }) =>
+        wire.encodePayload({ appendTimeout, repair, clockSyncInterval }))
       if (!encoded.every((value) => value.equals(encoded[0]))) {
         throw new Err.ErrorWithCode('local startup settings disagree', Err.LOCAL_DISAGREE)
       }
       this._appendTimeout = settings[0].appendTimeout
       this.applyTimeout ??= 2 * this._appendTimeout
+      this._clock.setEnabled(settings[0].clockSyncInterval > 0)
       await this._startupRequest('open')
       const wasmIdFrame = await this._request('apply', { type: 'open' })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }

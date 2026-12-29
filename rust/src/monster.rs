@@ -16,6 +16,27 @@ const REPAIR_NO_QUORUM: i64 = Code::RepairNoQuorum.number();
 const REPAIR_OUTSIDE: i64 = Code::RepairOutside.number();
 
 impl Engine {
+    pub(crate) fn apply_clock_actions(
+        &mut self,
+        ctx: &mut Context<'_>,
+        actions: Vec<crate::clock::ClockAction>,
+    ) {
+        use crate::clock::ClockAction;
+        for action in actions {
+            match action {
+                ClockAction::Send(to, rpc) => self.send(ctx, to, rpc),
+                ClockAction::Lease(lease) => ctx.outputs.push(Output {
+                    to: "gate".into(),
+                    message: OutputMessage::Notice(crate::rpc::GateNotice::ClockLease(lease)),
+                }),
+                ClockAction::Clear => ctx.outputs.push(Output {
+                    to: "gate".into(),
+                    message: OutputMessage::Notice(crate::rpc::GateNotice::ClockClear),
+                }),
+                ClockAction::Fatal(error) => self.fatal(ctx, error),
+            }
+        }
+    }
     fn repair_error(&self, state: Option<i64>) -> Error {
         Error::new(
             Code::from_number(state.unwrap_or(self.repair_state)),

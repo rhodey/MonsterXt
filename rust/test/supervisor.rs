@@ -146,11 +146,13 @@ fn setup(
         } else if kind == "hello" && to != "apply" {
             if let LocalReply::Ack {
                 append_timeout,
+                clock_sync_interval,
                 repair,
                 ..
             } = &mut reply
             {
                 *append_timeout = Some(500);
+                *clock_sync_interval = Some(100);
                 *repair = Some(RepairSettings {
                     repair_pages: 256,
                     repair_timeout: 10_000,

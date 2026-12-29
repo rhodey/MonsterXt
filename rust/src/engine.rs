@@ -2,6 +2,7 @@
 //! executor, transaction, and output buffers for one ordered input.
 use crate::wire::Digest;
 use crate::{
+    clock::{DEFAULT_CLOCK_SYNC_INTERVAL, ProcClock},
     error::{Code, Error, Result},
     executor::{Executor, TimerId},
     log::LogRow,
@@ -44,6 +45,7 @@ pub struct Options {
     pub quorum: Option<usize>,
     pub keep: Option<Retention>,
     pub repair: RepairOptions,
+    pub clock_sync_interval: Duration,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Retention {
@@ -71,6 +73,7 @@ impl Default for Options {
             quorum: None,
             keep: Some(Retention::default()),
             repair: RepairOptions::default(),
+            clock_sync_interval: DEFAULT_CLOCK_SYNC_INTERVAL,
         }
     }
 }
@@ -84,10 +87,16 @@ impl Options {
     pub(crate) fn repair_timeout_ms(&self) -> u64 {
         to_ms(self.repair.timeout)
     }
+    pub(crate) fn clock_sync_interval_ms(&self) -> u64 {
+        to_ms(self.clock_sync_interval)
+    }
     pub fn validate(&self) -> Result<()> {
         self.repair.validate()?;
         duration_ms(self.election_timeout, 10, "electionTimeout is illegal")?;
         duration_ms(self.append_timeout, 1, "appendTimeout is illegal")?;
+        if !self.clock_sync_interval.is_zero() {
+            duration_ms(self.clock_sync_interval, 1, "clockSyncInterval is illegal")?;
+        }
         if self.rpc_max == 0 || self.rpc_max > i64::MAX as usize {
             return Err(Error::new(Code::ArgumentIllegal, "rpcMax is illegal"));
         }
@@ -114,6 +123,7 @@ pub struct Context<'a> {
     pub outputs: &'a mut Vec<Output>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
     pub tick_count: i64,
+    pub mono_ns: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +133,10 @@ pub enum Task {
         ram_hash: Hash,
     },
     Tick,
+    Sample {
+        data: Bytes,
+    },
+    ClockProbe,
     Receive {
         from: String,
         message: crate::Value,
@@ -333,6 +347,7 @@ pub struct Engine {
     pub(crate) max_commands: usize,
     pub(crate) max_requests: usize,
     pub(crate) repair: RepairState,
+    pub(crate) clock: ProcClock,
 }
 
 impl Engine {
@@ -349,6 +364,12 @@ impl Engine {
         opts.keep = opts.keep.filter(|keep| keep.target != 0);
 
         let (nodes, quorum) = protocol::membership(&id, nodes, opts.quorum)?;
+        let clock = ProcClock::new(
+            id.clone(),
+            quorum,
+            opts.election_timeout_ms(),
+            opts.clock_sync_interval_ms(),
+        );
         let meta = store.load()?;
         let commit_seq = meta.applied_seq;
         let pending_command = meta.pending_cmd_seq.map(|seq| PendingCommand {
@@ -407,6 +428,7 @@ impl Engine {
             max_commands,
             max_requests,
             repair: RepairState::default(),
+            clock,
         })
     }
     pub fn fatal_error(&self) -> Option<&Error> {
@@ -421,6 +443,7 @@ impl Engine {
         self.append_waiters.clear();
         self.replication.clear();
         self.repair = RepairState::default();
+        self.clock.clear_on_stop();
     }
     pub(crate) fn next_rpc_cid(&mut self) -> u64 {
         let cid = self.next_cid;
@@ -488,7 +511,13 @@ impl Engine {
                     status: status.clone(),
                 }),
             });
-            self.last_change = Some(status);
+            self.last_change = Some(status.clone());
+            if !self.stopped && self.fatal_error.is_none() {
+                let actions =
+                    self.clock
+                        .on_status(&status, ctx.mono_ns, ctx.executor, Task::ClockProbe)?;
+                self.apply_clock_actions(ctx, actions);
+            }
         }
         Ok(())
     }
@@ -588,6 +617,24 @@ impl Engine {
                 ram_hash,
             } => self.start(ctx, module_hash, ram_hash),
             Task::Tick => Ok(()),
+            Task::Sample { data } => {
+                if let Some(envelope) = self.clock.stamp_sample(data, ctx.mono_ns)? {
+                    ctx.outputs.push(Output {
+                        to: envelope.to.clone(),
+                        message: OutputMessage::Sample(envelope),
+                    });
+                }
+                Ok(())
+            }
+            Task::ClockProbe => {
+                if let Some(action) =
+                    self.clock
+                        .probe(ctx.mono_ns, ctx.executor, Task::ClockProbe)?
+                {
+                    self.apply_clock_actions(ctx, vec![action]);
+                }
+                Ok(())
+            }
             Task::Receive { from, message } => {
                 if from == self.id
                     || !self.nodes.contains(&from)

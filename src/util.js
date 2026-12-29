@@ -43,6 +43,7 @@ const schemas = {
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
   tickCount: z.bigint().min(0n).max(MAX_INT),
   timems: z.number().int().min(0),
+  monoNs: z.bigint().min(0n).max(MAX_INT),
   buffer: z.custom(Buffer.isBuffer),
   bytes: z.custom((value) => value instanceof Uint8Array),
   digest: z.custom((value) => value instanceof Uint8Array && value.length === CMD_CHK_BYTES),
@@ -110,11 +111,15 @@ function normalizeRaftOptions(opts = {}) {
     appendTimeout: opts.appendTimeout === undefined ? 300 : opts.appendTimeout,
     rpcMax: opts.rpcMax === undefined ? DEFAULT_RPL_MAX : opts.rpcMax,
     rpcMaxBytes: opts.rpcMaxBytes === undefined ? DEFAULT_RPL_MAX_BYTES : opts.rpcMaxBytes,
+    clockSyncInterval: opts.clockSyncInterval === undefined ? 500 : opts.clockSyncInterval,
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {
       throw new Err.ErrorWithCode(`${name} is illegal`, Err.ARGUMENT_ILLEGAL)
     }
+  }
+  if (!Number.isSafeInteger(options.clockSyncInterval) || options.clockSyncInterval < 0) {
+    throw new Err.ErrorWithCode('clockSyncInterval must be a non-negative safe integer', Err.ARGUMENT_ILLEGAL)
   }
   return options
 }

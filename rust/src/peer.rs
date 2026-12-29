@@ -18,7 +18,7 @@ use proto::peer::Body;
 
 pub const GATE_PEER_PREFIX: u8 = 0x01;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GateEnvelope {
     pub to: String,
     pub from: String,
@@ -26,10 +26,8 @@ pub struct GateEnvelope {
     pub body: GateRpc,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum GateRpc {
-    ClockReq { t1: u64 },
-    ClockRes { t1: u64, t2: u64, t3: u64 },
     Sample { timestamp: u64, data: Bytes },
 }
 
@@ -42,14 +40,6 @@ pub fn encode_gate_peer(envelope: &GateEnvelope) -> Result<Bytes> {
         return Err(illegal("gate envelope"));
     }
     let body = match &envelope.body {
-        GateRpc::ClockReq { t1 } => {
-            proto::gate_peer::Body::ClockReq(proto::ClockReq { t1: Some(*t1) })
-        }
-        GateRpc::ClockRes { t1, t2, t3 } => proto::gate_peer::Body::ClockRes(proto::ClockRes {
-            t1: Some(*t1),
-            t2: Some(*t2),
-            t3: Some(*t3),
-        }),
         GateRpc::Sample { timestamp, data } => proto::gate_peer::Body::Sample(proto::Sample {
             timestamp: Some(*timestamp),
             data: data.clone(),
@@ -83,14 +73,6 @@ pub fn decode_gate_peer(payload: &[u8]) -> Result<GateEnvelope> {
     }
     let run = format_nonce64(peer.run)?;
     let body = match required(peer.body, "gate body")? {
-        proto::gate_peer::Body::ClockReq(v) => GateRpc::ClockReq {
-            t1: required(v.t1, "clock_req t1")?,
-        },
-        proto::gate_peer::Body::ClockRes(v) => GateRpc::ClockRes {
-            t1: required(v.t1, "clock_res t1")?,
-            t2: required(v.t2, "clock_res t2")?,
-            t3: required(v.t3, "clock_res t3")?,
-        },
         proto::gate_peer::Body::Sample(v) => GateRpc::Sample {
             timestamp: required(v.timestamp, "sample timestamp")?,
             data: v.data,
@@ -316,6 +298,15 @@ fn body(rpc: Rpc) -> Result<Body> {
             seq: Some(seq),
             checkpoint_digest: binary_digest(checkpoint_digest),
         }),
+        Rpc::ClockReq { t1, dissent } => Body::ClockReq(proto::ClockReq {
+            t1: Some(t1),
+            dissent: (dissent != 0).then_some(i32::from(dissent)),
+        }),
+        Rpc::ClockRes { t1, t2, t3 } => Body::ClockRes(proto::ClockRes {
+            t1: Some(t1),
+            t2: Some(t2),
+            t3: Some(t3),
+        }),
     })
 }
 
@@ -375,6 +366,7 @@ pub(crate) enum Kind {
     Forward,
     Repair,
     Outcome,
+    Clock,
 }
 impl Kind {
     fn named(s: &str) -> Self {
@@ -386,6 +378,7 @@ impl Kind {
             "vote" => Self::Vote,
             "err" => Self::Err,
             "fwd_cmd" => Self::Forward,
+            "clock_req" | "clock_res" => Self::Clock,
             n if n.starts_with("repair_") => Self::Repair,
             _ => Self::Outcome,
         }
@@ -398,6 +391,7 @@ impl Kind {
             Body::Vote(_) => Self::Vote,
             Body::Err(_) => Self::Err,
             Body::FwdCmd(_) => Self::Forward,
+            Body::ClockReq(_) | Body::ClockRes(_) => Self::Clock,
             Body::RepairRequest(_)
             | Body::RepairStatus(_)
             | Body::RepairRead(_)
@@ -621,6 +615,20 @@ fn into_rpc(cid: Option<u64>, body: Body) -> Result<Rpc> {
             cid: req_cid(cid)?,
             seq: req_seq(v.seq)?,
             checkpoint_digest: digest(v.checkpoint_digest)?,
+        },
+        Body::ClockReq(v) => Rpc::ClockReq {
+            t1: required(v.t1, "clock_req t1")?,
+            dissent: match v.dissent.unwrap_or(0) {
+                -1 => -1,
+                0 => 0,
+                1 => 1,
+                _ => return Err(illegal("clock_req dissent")),
+            },
+        },
+        Body::ClockRes(v) => Rpc::ClockRes {
+            t1: required(v.t1, "clock_res t1")?,
+            t2: required(v.t2, "clock_res t2")?,
+            t3: required(v.t3, "clock_res t3")?,
         },
         Body::Ack(v) => ack(v.term, ReplyFields::default())?,
         Body::AppendAck(v) => ack(

@@ -123,6 +123,13 @@ impl Harness {
                 && let LocalReply::Ack { append_timeout, .. } = &mut reply
             {
                 *append_timeout = Some(self.append_timeout);
+                if let LocalReply::Ack {
+                    clock_sync_interval,
+                    ..
+                } = &mut reply
+                {
+                    *clock_sync_interval = Some(100);
+                }
             }
             self.gate
                 .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
@@ -189,12 +196,14 @@ fn startup_reply(kind: &str, cid: u64) -> LocalReply {
         module_hash,
         ram_hash,
         append_timeout,
+        clock_sync_interval,
         repair,
         ..
     } = &mut reply
     {
         if kind == "hello" {
             *append_timeout = Some(500);
+            *clock_sync_interval = Some(100);
             *repair = Some(monsterxt::repair::types::RepairSettings {
                 repair_pages: 256,
                 repair_timeout: 10_000,

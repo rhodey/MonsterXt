@@ -525,3 +525,149 @@ fn target_warns_and_retries_on_negative_and_mismatched_repair_seq() {
         "mismatched seq schedules bounded status retry"
     );
 }
+
+#[test]
+fn repair_retired_caps_at_128_fifo_and_ram_reads_cap_at_4() {
+    let mut p = donor(&["a", "b", "c"]);
+    // Keep one uncommitted command in flight so each RepairRequest stays in PHASE_QUEUED (seq=None).
+    p.append("hold");
+    let mut nonces = Vec::new();
+    for i in 1u64..=129 {
+        let nonce = format!("{i:016x}");
+        let req = p.send(
+            "c",
+            Rpc::RepairRequest {
+                cid: 1_000 + i,
+                repair_nonce: nonce.clone(),
+            },
+        );
+        assert!(
+            rpc(&req, "c", "ack").cid().is_some(),
+            "request {i} admitted"
+        );
+        p.send(
+            "c",
+            Rpc::RepairCancel {
+                seq: None,
+                repair_nonce: nonce.clone(),
+            },
+        );
+        nonces.push(nonce);
+    }
+    let oldest = p.send(
+        "c",
+        Rpc::RepairRequest {
+            cid: 2_000,
+            repair_nonce: nonces[0].clone(),
+        },
+    );
+    assert!(
+        rpc(&oldest, "c", "ack").cid().is_some(),
+        "oldest nonce evicted after 128 newer retirements"
+    );
+    p.send(
+        "c",
+        Rpc::RepairCancel {
+            seq: None,
+            repair_nonce: nonces[0].clone(),
+        },
+    );
+    // Retiring nonces[0] again evicts nonces[1]; nonces[2] and nonces[128] remain retired.
+    let still_retired = p.send(
+        "c",
+        Rpc::RepairRequest {
+            cid: 2_001,
+            repair_nonce: nonces[128].clone(),
+        },
+    );
+    assert!(
+        matches!(rpc(&still_retired, "c", "err"), Rpc::Err { error, .. } if error.code == Some(Code::RepairFailed)),
+        "recent nonce stays retired"
+    );
+    let evicted_second = p.send(
+        "c",
+        Rpc::RepairRequest {
+            cid: 2_002,
+            repair_nonce: nonces[1].clone(),
+        },
+    );
+    assert!(
+        rpc(&evicted_second, "c", "ack").cid().is_some(),
+        "second oldest nonce evicted on 129th active retirement"
+    );
+    p.send(
+        "c",
+        Rpc::RepairCancel {
+            seq: None,
+            repair_nonce: nonces[1].clone(),
+        },
+    );
+
+    // Concurrent RAM read cap of 4 during PHASE_COPY.
+    let mut p = donor(&["a", "b", "c"]);
+    let plan = marker(&mut p, "c");
+    capture(&mut p, &plan);
+    report(&mut p, "b", RAM);
+    assert!(ready(&mut p, "c"));
+
+    let mut read_cids = Vec::new();
+    for i in 1u64..=4 {
+        let out = p.send(
+            "c",
+            Rpc::RepairRead {
+                cid: 3_000 + i,
+                seq: 3,
+                source: monsterxt::rpc::RepairSource::Ram,
+                start: 0,
+                count: 4,
+                repair_nonce: run_id("c"),
+            },
+        );
+        let req = named(&out, "repair_ram_read").expect("ram read forwarded to apply");
+        read_cids.push(field(&req, "cid").unwrap().clone());
+    }
+    let fifth = p.send(
+        "c",
+        Rpc::RepairRead {
+            cid: 3_005,
+            seq: 3,
+            source: monsterxt::rpc::RepairSource::Ram,
+            start: 0,
+            count: 4,
+            repair_nonce: run_id("c"),
+        },
+    );
+    assert!(
+        matches!(rpc(&fifth, "c", "err"), Rpc::Err { error, .. } if error.code == Some(Code::RepairBusy)),
+        "5th concurrent RAM read rejected with REPAIR_BUSY"
+    );
+    assert!(p.procs.iter().all(|proc| proc.fatal_error().is_none()));
+
+    let run = p.status.as_ref().unwrap().run.clone().unwrap();
+    let reply = Value::Map(vec![
+        ("type".into(), "ack".into()),
+        ("cid".into(), read_cids.pop().unwrap()),
+        ("run".into(), run.into()),
+        ("seq".into(), 3.into()),
+        ("offset".into(), 0.into()),
+        ("data".into(), Value::Binary(vec![0; 4])),
+    ]);
+    p.input(Input::Repair(RepairInput::RepairRamReadResult {
+        frame: monsterxt::wire::encode_frame(&reply).unwrap(),
+    }));
+    let sixth = p.send(
+        "c",
+        Rpc::RepairRead {
+            cid: 3_006,
+            seq: 3,
+            source: monsterxt::rpc::RepairSource::Ram,
+            start: 0,
+            count: 4,
+            repair_nonce: run_id("c"),
+        },
+    );
+    assert!(
+        named(&sixth, "repair_ram_read").is_some(),
+        "RAM read accepted again after one completes"
+    );
+}

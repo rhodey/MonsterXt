@@ -95,15 +95,14 @@ fn proc_options() -> Result<monsterxt::proc::Options> {
     {
         keep.trigger = v as i64;
     }
+    if env::var("MONSTERXT_CLOCK").as_deref() == Ok("0") {
+        opts.protocol.clock_sync_interval = Duration::ZERO;
+    }
     Ok(opts)
 }
 
 fn gate_options() -> Result<GateOptions> {
     let mut opts = GateOptions::default();
-    if env::var("MONSTERXT_CLOCK").as_deref() == Ok("0") {
-        opts.max_samples = 0;
-        opts.clock_sync_interval = Duration::ZERO;
-    }
     if let Some(v) = env_u64("MONSTERXT_LOCAL_TIMEOUT")? {
         opts.local_timeout = Duration::from_millis(v);
     }

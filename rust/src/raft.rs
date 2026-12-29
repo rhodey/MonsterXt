@@ -1162,6 +1162,30 @@ impl Engine {
                     )?;
                 }
             }
+            Rpc::ClockReq { t1, dissent } => {
+                if let Some(action) = self.clock.on_clock_req(
+                    &from,
+                    t1,
+                    dissent,
+                    ctx.mono_ns,
+                    ctx.executor.timems(),
+                )? {
+                    self.apply_clock_actions(ctx, vec![action]);
+                }
+            }
+            Rpc::ClockRes { t1, t2, t3 } => {
+                if let Some(action) = self.clock.on_clock_res(
+                    &from,
+                    t1,
+                    t2,
+                    t3,
+                    ctx.mono_ns,
+                    ctx.executor,
+                    Task::ClockProbe,
+                )? {
+                    self.apply_clock_actions(ctx, vec![action]);
+                }
+            }
             other => self.receive_monster(ctx, from, other)?,
         }
         Ok(())

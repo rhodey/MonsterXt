@@ -14,6 +14,7 @@ output=${1:-"$dir/target/step.wasm"}
 mkdir -p "$(dirname -- "$output")"
 
 exec "$WASI_SDK_PATH/bin/clang" --target=wasm32-wasip1 -std=c11 -O2 -Wall -Wextra \
+    -I"$dir/../../wasm" \
     -mexec-model=reactor -Wl,--export=input_buffer,--export=output_buffer,--export=step,--export-memory \
     -Wl,-z,stack-size=32768,--initial-memory=65536,--max-memory=65536 \
     "$dir/step.c" -lm -o "$output"

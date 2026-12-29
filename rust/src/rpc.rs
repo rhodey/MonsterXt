@@ -169,6 +169,16 @@ pub enum Rpc {
         #[serde(rename = "checkpointDigest")]
         checkpoint_digest: Digest,
     },
+    ClockReq {
+        t1: u64,
+        #[serde(default)]
+        dissent: i8,
+    },
+    ClockRes {
+        t1: u64,
+        t2: u64,
+        t3: u64,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -238,6 +248,8 @@ impl Rpc {
                     seq, repair_nonce, ..
                 } => *seq >= 0 && is_run(repair_nonce),
                 Self::RepairReport { seq, .. } => *seq >= 0,
+                Self::ClockReq { dissent, .. } => matches!(*dissent, -1..=1),
+                Self::ClockRes { .. } => true,
                 _ => true,
             };
         if valid {
@@ -263,7 +275,9 @@ impl Rpc {
             | Self::MonsterOutcome { .. }
             | Self::MonsterOutcomeRequest { .. }
             | Self::MonsterTrap { .. }
-            | Self::RepairCancel { .. } => None,
+            | Self::RepairCancel { .. }
+            | Self::ClockReq { .. }
+            | Self::ClockRes { .. } => None,
         }
     }
     pub fn term(&self) -> Option<i64> {
@@ -345,11 +359,14 @@ pub enum ApplyRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GateNotice {
     Fence { code: Code },
+    ClockLease(crate::clock::ClockLease),
+    ClockClear,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum OutputMessage {
     Cluster(RpcEnvelope),
+    Sample(crate::peer::GateEnvelope),
     Apply(ApplyRequest),
     Event(Event),
     Client(ClientReply),

@@ -44,6 +44,10 @@ class MonsterProc extends EventEmitter {
     this._localSend = localSend
     this._startup = new ProcStartup(this, opts)
     this._maxTimeStep = Math.max(10 * this._startup.opts.electionTimeout, 2 * this.localTimeout)
+    this._mono = opts._mono ?? (() => process.hrtime.bigint())
+    this._monoOrigin = null
+    this._lastMonoNs = null
+    this._monoTolNs = BigInt(Math.max(100, this.localTimeout)) * 1_000_000n
     this._outputs = null
     this._localEvents = null
     this._watchdog = null
@@ -127,6 +131,18 @@ class MonsterProc extends EventEmitter {
     }
   }
 
+  outputSample(to, message) {
+    if (this._outputs === null || !this.executor.running || !this.db?.isTransaction) {
+      throw new Err.ErrorWithCode('Proc output is outside its input', Err.MONSTER_ILLEGAL)
+    }
+    const payload = wirePeer.encodeGatePeer({ to, message })
+    if (this.role === 'procA') {
+      this._outputs.push(payload)
+    } else {
+      this._outputs.push(wire.checksum(payload))
+    }
+  }
+
   close() { this._close() }
 
   _close(error = null) {
@@ -166,8 +182,26 @@ class MonsterProc extends EventEmitter {
     if (this.tickCount >= 1n && !(message.timems - this.executor.timems <= this._maxTimeStep)) {
       throw new Err.ErrorWithCode('Proc clock step exceeded bound', Err.MONSTER_ILLEGAL)
     }
+    if (message.monoNs / 1_000_000n !== BigInt(message.timems)) {
+      throw new Err.ErrorWithCode('Proc monotonic timestamp mismatch', Err.MONSTER_ILLEGAL)
+    }
+    if (this._lastMonoNs !== null && message.monoNs < this._lastMonoNs) {
+      throw new Err.ErrorWithCode('Proc monotonic clock regressed', Err.MONSTER_ILLEGAL)
+    }
+    const localMono = this._mono()
+    if (this._monoOrigin === null) {
+      this._monoOrigin = localMono - message.monoNs
+    } else {
+      const localElapsed = localMono - this._monoOrigin
+      const diff = localElapsed > message.monoNs ? localElapsed - message.monoNs : message.monoNs - localElapsed
+      if (diff > this._monoTolNs) {
+        throw new Err.ErrorWithCode('Gate monotonic clock diverged from Proc clock', Err.MONSTER_ILLEGAL)
+      }
+    }
+    this._lastMonoNs = message.monoNs
     this.tickCount = message.tickCount
     this.engine.tickCount = message.tickCount
+    this.engine.monoNs = message.monoNs
     this._outputs = []
     this._localEvents = []
     this.db.exec('BEGIN IMMEDIATE')
@@ -180,6 +214,7 @@ class MonsterProc extends EventEmitter {
           else { this.engine.receive(parsed.clusterMessage.from, parsed.clusterMessage) }
           break
         case 'append': this.engine.submit(message.clientId, message.items); break
+        case 'sample': this.engine.submitSample(message.data); break
         case 'drain': this.engine.drain(message.clientId); break
         case 'apply_result': this.engine.receiveApply(parsed.applyReply); break
         case 'repair_install_result': this.engine.repairTarget.onInstalled(parsed.repairReply); break

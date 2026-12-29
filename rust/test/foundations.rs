@@ -430,6 +430,7 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         cid: 1,
         tick_count: 1,
         timems: 10,
+        mono_ns: 10_000_000,
         input: Input::ApplyResult { frame: raw.clone() },
     };
     apply_input.validate().unwrap();

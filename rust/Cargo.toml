@@ -1,6 +1,6 @@
 [package]
 name = "monsterxt"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -156,6 +156,22 @@ path = "example2/procB.rs"
 [[example]]
 name = "example2-apply"
 path = "example2/apply.rs"
+
+[[example]]
+name = "example3-entry"
+path = "example3/entry.rs"
+
+[[example]]
+name = "example3-procA"
+path = "example3/procA.rs"
+
+[[example]]
+name = "example3-procB"
+path = "example3/procB.rs"
+
+[[example]]
+name = "example3-apply"
+path = "example3/apply.rs"
 
 [[example]]
 name = "monsterxt-bench"

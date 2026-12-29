@@ -946,3 +946,100 @@ fn mode_dive_unloads_pitch_when_steeply_banked_or_inverted() {
         out_up.pitch
     );
 }
+
+fn make_sample_frame(from: &str, run: &str, timestamp: u64, data: Vec<u8>) -> bytes::Bytes {
+    let payload = monsterxt::peer::encode_gate_peer(&monsterxt::peer::GateEnvelope {
+        to: "1".into(),
+        from: from.into(),
+        run: run.into(),
+        body: monsterxt::peer::GateRpc::Sample {
+            timestamp,
+            data: bytes::Bytes::from(data),
+        },
+    })
+    .unwrap();
+    let checksum = monsterxt::wire::checksum(&payload);
+    monsterxt::wire::frame_payload(&payload, &checksum).unwrap()
+}
+
+#[test]
+fn wasm_verifies_raw_xxh3_sample_frames_rejects_tampering_and_duplicate_senders() {
+    use monsterxt_demo_cluster::{
+        autopilot::{encode_command_frames, encode_sensor_frames},
+        protocol::{encode_imu_sample, encode_rf_cmd_sample},
+    };
+
+    const RUN1: &str = "1111111111111111";
+    let mut ap = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+
+    let mut good = ImuSample {
+        roll_deg: 15.0,
+        pitch_deg: 1.5,
+        heading_deg: 180.0,
+        ias_kt: 350.0,
+        alt_ft: 9000.0,
+        ..Default::default()
+    };
+    good.crc32 = imu_sample_crc32(&good);
+    let mut bad = ImuSample {
+        roll_deg: 90.0,
+        roll_rate_dps: 120.0,
+        ..good
+    };
+    bad.crc32 = imu_sample_crc32(&bad);
+
+    let f1 = make_sample_frame("1", RUN1, 100, encode_imu_sample(1, 0.05, &good).to_vec());
+    let f2 = make_sample_frame("2", RUN1, 101, encode_imu_sample(1, 0.05, &bad).to_vec());
+    let f3 = make_sample_frame("3", RUN1, 102, encode_imu_sample(1, 0.05, &good).to_vec());
+
+    let out = ap
+        .step_raw(&encode_sensor_frames(0.05, &[f1, f2, f3]))
+        .expect("raw sensor frames");
+    assert_eq!(out.mode, MODE_ORBIT);
+    assert!(out.roll.abs() < 0.05, "got roll={}", out.roll);
+    assert!(verify_control_output_crc(&out));
+
+    // A 1-bit tampered RF frame is rejected without changing mode or mission_seq.
+    let loop_cmd = encode_command_input(MODE_LOOP, 1, 0.0, 0.0, 1.0);
+    let rf_good = make_sample_frame("1", RUN1, 200, encode_rf_cmd_sample(&loop_cmd).to_vec());
+    let mut rf_bad = rf_good.to_vec();
+    let last = rf_bad.len() - 1;
+    rf_bad[last] ^= 0x01;
+    let rf_bad = bytes::Bytes::from(rf_bad);
+
+    let rejected = ap
+        .step_raw(&encode_command_frames(&[rf_bad]))
+        .expect("tampered rf frame does not trap");
+    assert_eq!(rejected.mode, MODE_ORBIT);
+    assert_eq!(rejected.mission_seq, 0);
+    assert!(verify_control_output_crc(&rejected));
+
+    // Valid RF frame triggers MODE_LOOP.
+    let accepted = ap
+        .step_raw(&encode_command_frames(&[rf_good]))
+        .expect("valid rf frame");
+    assert_eq!(accepted.mode, MODE_LOOP);
+    assert_eq!(accepted.mission_seq, 1);
+    assert!(verify_control_output_crc(&accepted));
+
+    // Duplicate sender frames in one batch cannot outvote a distinct valid sender.
+    let dup_imu_bad1 = make_sample_frame("2", RUN1, 302, encode_imu_sample(2, 0.05, &bad).to_vec());
+    let dup_imu_bad2 = make_sample_frame("2", RUN1, 303, encode_imu_sample(2, 0.05, &bad).to_vec());
+    let dup_imu_good =
+        make_sample_frame("1", RUN1, 304, encode_imu_sample(2, 0.05, &good).to_vec());
+    let mut ap2 = AutopilotWasm::load(&wasm_path()).expect("load step.wasm");
+    let out_dup = ap2
+        .step_raw(&encode_sensor_frames(
+            0.05,
+            &[dup_imu_bad1, dup_imu_bad2, dup_imu_good],
+        ))
+        .expect("deduplicated sensor frames");
+    // Only 1 copy of `bad` (from "2") + 1 copy of `good` (from "1") are accepted;
+    // their average roll (52.5 deg) is strictly smaller than 2-to-1 majority (90 deg).
+    assert!(
+        out_dup.roll.abs() < 0.15,
+        "duplicate sender should not win 2-to-1 vote, got roll={}",
+        out_dup.roll
+    );
+    assert!(verify_control_output_crc(&out_dup));
+}

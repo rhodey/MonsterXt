@@ -33,6 +33,8 @@ message Peer {
     RepairRamAck repair_ram_ack = 24;
     RepairInstalledAck repair_installed_ack = 25;
     Commit commit = 26;
+    ClockReq clock_req = 27;
+    ClockRes clock_res = 28;
   }
 }
 
@@ -155,20 +157,20 @@ message RepairRamAck {
 
 // Gate-only cluster message. Prefixed with a single 0x01 byte on the wire
 // (under the transport checksum) so it never collides with a Peer protobuf tag.
+// Emitted by the sender's 2-Proc engine and buffered raw at the leader's Gate.
 message GatePeer {
   string to = 1;
   string from = 2;
   fixed64 run = 3;
 
   oneof body {
-    ClockReq clock_req = 4;
-    ClockRes clock_res = 5;
-    Sample sample = 6;
+    Sample sample = 4;
   }
 }
 
 message ClockReq {
   optional uint64 t1 = 1;
+  optional sint32 dissent = 2;
 }
 message ClockRes {
   optional uint64 t1 = 1;
