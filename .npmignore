@@ -13,6 +13,7 @@ rust/
 demo/
 /target/
 log.txt
+error.txt
 AGENTS.md
 PLAN.md
 REPORT*.md
