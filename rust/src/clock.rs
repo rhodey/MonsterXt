@@ -37,7 +37,7 @@ pub const DISSENT_CONFIRM_PROBES: usize = 3;
 pub const FOLLOWER_SELF_FENCE_PROBES: usize = 6;
 
 pub type MonoClock = Rc<dyn Fn() -> u64>;
-pub type SampleEntry = (String, u64, Bytes);
+pub type SampleEntry = (String, u64, Bytes, Bytes);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -954,7 +954,7 @@ impl GateClock {
                 continue;
             }
             let GateRpc::Sample { timestamp, data } = envelope.body;
-            entries.push((envelope.from, timestamp, data));
+            entries.push((envelope.from, timestamp, data, frame));
         }
         entries.sort_by_key(|entry| entry.1);
         Ok(Some((run, entries)))

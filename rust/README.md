@@ -17,6 +17,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ./example1/entry.sh
 ./example2/entry.sh
+./example3/entry.sh
 python3 test/supervised_fault_smoke.py --no-build
 ```
 

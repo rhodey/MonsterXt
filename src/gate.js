@@ -343,6 +343,9 @@ class Gate extends EventEmitter {
       this.on(type, listener)
       if (isClose && this._closed) { listener() }
       else if (isClose && this._closeWork !== null) { this._closeWork.catch(fail) }
+      else if (type === 'clock' && this._clock.hasLease && this.run !== null && this.leader !== null && this.now() !== null) {
+        listener(this.run)
+      }
     } catch (err) {
       waiters.delete(fail)
       wait.reject(err)

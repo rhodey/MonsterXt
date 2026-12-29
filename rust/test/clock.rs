@@ -162,13 +162,37 @@ fn gate_clock_sorts_enforces_limits_and_detects_raw_frame_bitflips() {
 
     let (run, entries) = clock.samples(true).unwrap().unwrap();
     assert_eq!(run, RUN1);
+    let summary: Vec<_> = entries
+        .iter()
+        .map(|(from, ts, data, _)| (from.as_str(), *ts, data.clone()))
+        .collect();
     assert_eq!(
-        entries,
+        summary,
         vec![
-            ("b".into(), 10, Bytes::from_static(b"f1")),
-            ("a".into(), 40, Bytes::from_static(b"l2")),
-            ("a".into(), 50, Bytes::from_static(b"l3")),
+            ("b", 10, Bytes::from_static(b"f1")),
+            ("a", 40, Bytes::from_static(b"l2")),
+            ("a", 50, Bytes::from_static(b"l3")),
         ]
+    );
+    for (from, ts, data, frame) in &entries {
+        let payload = wire::verify_frame(frame).unwrap();
+        let decoded = peer::decode_gate_peer(payload).unwrap();
+        assert_eq!(decoded.to, "a");
+        assert_eq!(&decoded.from, from);
+        assert_eq!(decoded.run, RUN1);
+        let GateRpc::Sample {
+            timestamp,
+            data: decoded_data,
+        } = decoded.body;
+        assert_eq!(timestamp, *ts);
+        assert_eq!(&decoded_data, data);
+    }
+    let mut tampered = entries[0].3.to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert_eq!(
+        wire::verify_frame(&tampered).unwrap_err().code,
+        Some(Code::FrameCorrupt)
     );
 
     // Byte cap enforcement.
@@ -177,7 +201,7 @@ fn gate_clock_sorts_enforces_limits_and_detects_raw_frame_bitflips() {
     assert!(push(&mut clock, "a", 80, &[3; 5], true).is_some());
     assert!(push(&mut clock, "a", 90, &[4; 11], true).is_some());
     let (_, sized) = clock.samples(true).unwrap().unwrap();
-    let lengths: Vec<usize> = sized.into_iter().map(|(_, _, b)| b.len()).collect();
+    let lengths: Vec<usize> = sized.into_iter().map(|(_, _, b, _)| b.len()).collect();
     assert_eq!(lengths, vec![4, 5]);
     // Raw-frame XXH3 bitflip detection on drain is covered by unit test in rust/src/clock.rs.
 }
@@ -353,17 +377,33 @@ async fn cluster_clock_sync_samples_bypass_leader_procs_and_commit_via_append() 
             }
             let by_from: std::collections::BTreeMap<_, _> = collected
                 .iter()
-                .map(|(from, _, data)| (from.clone(), data.clone()))
+                .map(|(from, ts, data, frame)| (from.clone(), (*ts, data.clone(), frame.clone())))
                 .collect();
             assert_eq!(
-                by_from.get(&followers[0]),
+                by_from.get(&followers[0]).map(|v| &v.1),
                 Some(&Bytes::from_static(b"sensor-0"))
             );
             assert_eq!(
-                by_from.get(&leader_id),
+                by_from.get(&leader_id).map(|v| &v.1),
                 Some(&Bytes::from_static(b"sensor-leader"))
             );
-            assert_eq!(by_from.get(&followers[1]), Some(&Bytes::new()));
+            assert_eq!(
+                by_from.get(&followers[1]).map(|v| &v.1),
+                Some(&Bytes::new())
+            );
+            for (from, (ts, data, frame)) in &by_from {
+                let payload = wire::verify_frame(frame).unwrap();
+                let decoded = peer::decode_gate_peer(payload).unwrap();
+                assert_eq!(decoded.to, leader_id);
+                assert_eq!(&decoded.from, from);
+                assert_eq!(decoded.run, run);
+                let GateRpc::Sample {
+                    timestamp,
+                    data: decoded_data,
+                } = decoded.body;
+                assert_eq!(timestamp, *ts);
+                assert_eq!(&decoded_data, data);
+            }
 
             let (append_run, _, value) = c.append(&leader_id, collected.len() as u64).await;
             assert_eq!(append_run, run);

@@ -13,7 +13,7 @@ const options: GateOptions = { localTimeout: 100, applyTimeout: 200, maxSamples:
 const gate = new Gate('a', ['a', 'b', 'c'], send, send, options)
 const nowNs: bigint | null = gate.now()
 const sampled: void = gate.sample(Buffer.alloc(0))
-const drained: [string, Array<[string, bigint, Buffer]>] | null = gate.samples()
+const drained: [string, Array<[string, bigint, Buffer, Buffer]>] | null = gate.samples()
 void nowNs; void sampled; void drained
 const single = gate.append(Buffer.alloc(0))
 single.then(result => {

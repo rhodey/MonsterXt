@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -8,6 +9,8 @@ use std::{
 pub const INPUT_KIND_SENSOR: u32 = 1;
 pub const INPUT_KIND_COMMAND: u32 = 2;
 pub const INPUT_KIND_COMMAND_BATCH: u32 = 3;
+pub const INPUT_KIND_SENSOR_FRAMES: u32 = 4;
+pub const INPUT_KIND_COMMAND_FRAMES: u32 = 5;
 
 pub const MODE_ORBIT: u32 = 0;
 pub const MODE_AILERON_ROLL: u32 = 1;
@@ -142,6 +145,35 @@ pub fn encode_command_batch(cmds: &[[u8; COMMAND_INPUT_SIZE]]) -> [u8; COMMAND_B
     for (i, cmd) in cmds.iter().enumerate() {
         let base = 8 + i * COMMAND_INPUT_SIZE;
         buf[base..base + COMMAND_INPUT_SIZE].copy_from_slice(cmd);
+    }
+    buf
+}
+
+pub fn encode_sensor_frames(dt_s: f32, frames: &[Bytes]) -> Vec<u8> {
+    assert!(!frames.is_empty() && frames.len() <= 3);
+    let total = 12 + frames.iter().map(|f| 2 + f.len()).sum::<usize>();
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(&INPUT_KIND_SENSOR_FRAMES.to_le_bytes());
+    buf.extend_from_slice(&dt_s.to_le_bytes());
+    buf.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for frame in frames {
+        let len = u16::try_from(frame.len()).expect("sample frame fits in u16");
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(frame);
+    }
+    buf
+}
+
+pub fn encode_command_frames(frames: &[Bytes]) -> Vec<u8> {
+    assert!(!frames.is_empty() && frames.len() <= 3);
+    let total = 8 + frames.iter().map(|f| 2 + f.len()).sum::<usize>();
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(&INPUT_KIND_COMMAND_FRAMES.to_le_bytes());
+    buf.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for frame in frames {
+        let len = u16::try_from(frame.len()).expect("sample frame fits in u16");
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(frame);
     }
     buf
 }
@@ -349,4 +381,70 @@ pub fn select_imu_batch(
     let dt_s = (median_dt * delta_ticks).clamp(0.005, 0.25);
     *last_stepped_tick = newest_tick;
     Some((dt_s, samples))
+}
+
+pub fn select_imu_frame_batch(
+    fresh_imu: &mut BTreeMap<String, (Instant, u64, f32, ImuSample, Bytes)>,
+    now: Instant,
+    last_stepped_tick: &mut u64,
+) -> Option<(f32, Vec<Bytes>)> {
+    let freshness = imu_freshness_window();
+    fresh_imu.retain(|_, (at, _, _, _, _)| now.duration_since(*at) <= freshness);
+    if fresh_imu.is_empty() {
+        return None;
+    }
+
+    let anchor_tick = fresh_imu
+        .values()
+        .max_by_key(|(at, tick, _, _, _)| (*at, *tick))
+        .map(|(_, tick, _, _, _)| *tick)?;
+    fresh_imu.retain(|_, (_, tick, _, _, _)| *tick <= anchor_tick.saturating_add(5));
+
+    let mut newest_tick: u64 = 0;
+    for (_, tick, _, _, _) in fresh_imu.values() {
+        if *tick >= newest_tick {
+            newest_tick = *tick;
+        }
+    }
+    if newest_tick == 0 {
+        return None;
+    }
+    if newest_tick.saturating_add(5) < *last_stepped_tick {
+        *last_stepped_tick = 0;
+    }
+    if newest_tick <= *last_stepped_tick {
+        return None;
+    }
+
+    let mut dts: Vec<f32> = Vec::with_capacity(3);
+    let mut frames = Vec::with_capacity(3);
+    for (_, tick, dt, _, frame) in fresh_imu.values() {
+        if tick.saturating_add(1) >= newest_tick {
+            dts.push(dt.clamp(0.005, 0.25));
+            frames.push(frame.clone());
+            if frames.len() == 3 {
+                break;
+            }
+        }
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let median_dt = match dts.len() {
+        1 => dts[0],
+        2 => 0.5 * (dts[0] + dts[1]),
+        _ => {
+            dts.sort_by(|a, b| a.total_cmp(b));
+            dts[1]
+        }
+    };
+    let prev_tick = *last_stepped_tick;
+    let delta_ticks = if prev_tick > 0 && newest_tick > prev_tick && newest_tick - prev_tick <= 5 {
+        (newest_tick - prev_tick) as f32
+    } else {
+        1.0
+    };
+    let dt_s = (median_dt * delta_ticks).clamp(0.005, 0.25);
+    *last_stepped_tick = newest_tick;
+    Some((dt_s, frames))
 }

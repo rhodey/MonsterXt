@@ -94,8 +94,8 @@ export class Gate extends EventEmitter<GateEvents> {
   now(): bigint | null
   /** Enqueue a sample for 2-Proc timestamping and delivery to the leader. */
   sample(data: Buffer): void
-  /** Drain leader-buffered XXH3-verified samples sorted by timestamp, or null when not leader. */
-  samples(): [run: string, entries: Array<[from: string, timestamp: bigint, data: Buffer]>] | null
+  /** Drain leader-buffered XXH3-verified samples and raw frames sorted by timestamp, or null when not leader. */
+  samples(): [run: string, entries: Array<[from: string, timestamp: bigint, data: Buffer, frame: Buffer]>] | null
   /** Wait until this member is the leader or knows a leader. */
   awaitLeader(): Promise<void>
   awaitEvent<K extends keyof GateEvents>(

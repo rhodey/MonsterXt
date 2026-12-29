@@ -293,6 +293,18 @@ test('GateClock enforces maxSamples/maxSampleBytes, sorts by timestamp, and dete
     ['a', 40n, 'l2'],
     ['a', 50n, 'l3'],
   ])
+  for (const [from, ts, buf, frame] of entries) {
+    const decoded = wirePeer.decodeGatePeer(wire.verifyFrame(frame))
+    t.equal(decoded.to, 'a')
+    t.equal(decoded.message.from, from)
+    t.equal(decoded.message.run, RUN1)
+    t.equal(decoded.message.timestamp, ts)
+    t.deepEqual(decoded.message.data, buf)
+  }
+  const tampered = Buffer.from(entries[0][3])
+  tampered[tampered.length - 1] ^= 0x01
+  t.throws(() => wire.verifyFrame(tampered), (err) => err.code === Err.FRAME_CORRUPT,
+    '1-bit flip in returned raw sample frame fails wire verification')
 
   // Enforce maxSampleBytes.
   pushSample('a', 60n, Buffer.alloc(4, 1), true)
@@ -380,10 +392,18 @@ test('cluster end-to-end: 2-Proc clock sync, 2-Proc-framed samples, failover car
     }, 'all 3 samples received by leader')
 
     t.equal(collected[0], leader.run)
-    const byFrom = new Map(collected[1].map(([from, ts, buf]) => [from, { ts, buf }]))
+    const byFrom = new Map(collected[1].map(([from, ts, buf, frame]) => [from, { ts, buf, frame }]))
     t.deepEqual(byFrom.get(followers[0].id).buf, Buffer.from('sensor-0'))
     t.deepEqual(byFrom.get(leader.id).buf, Buffer.from('sensor-leader'))
     t.deepEqual(byFrom.get(followers[1].id).buf, Buffer.alloc(0))
+    for (const [from, { ts, buf, frame }] of byFrom) {
+      const decoded = wirePeer.decodeGatePeer(wire.verifyFrame(frame))
+      t.equal(decoded.to, leader.id)
+      t.equal(decoded.message.from, from)
+      t.equal(decoded.message.run, leader.run)
+      t.equal(decoded.message.timestamp, ts)
+      t.deepEqual(decoded.message.data, buf)
+    }
     t.equal(leaderProcSawSample, false, 'incoming remote Sample frames never wake leader ProcA/ProcB')
     t.equal(c.errors.length, 0)
 

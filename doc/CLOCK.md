@@ -137,10 +137,9 @@ no findings
 
 ## `GateClock.samples`
 
-Re-verifies and drains the leader's buffered samples sorted by timestamp.
+Re-verifies and drains the leader's buffered samples and raw frames sorted by
+timestamp.
 
 ### findings
 
-- **Deferred:** WASM `step()` does not yet verify raw `XXH3` sample frames
-  directly; high-assurance callers should still include application-level
-  checksums in critical sample payloads.
+no findings

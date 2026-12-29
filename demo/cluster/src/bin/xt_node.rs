@@ -17,9 +17,9 @@ use monsterxt::{
 };
 use monsterxt_demo_cluster::{
     autopilot::{
-        COMMAND_INPUT_SIZE, command_mission_seq, decode_control_output, encode_command_batch,
-        encode_command_input_with_crc, encode_sensor_input, imu_sample_crc32, imu_sample_is_valid,
-        select_imu_batch, verify_command_crc,
+        COMMAND_INPUT_SIZE, command_mission_seq, decode_control_output, encode_command_frames,
+        encode_command_input_with_crc, encode_sensor_frames, imu_sample_crc32, imu_sample_is_valid,
+        select_imu_frame_batch, verify_command_crc,
     },
     node_runtime::{
         self, ActiveIpc, ActiveIpcSlot, CleanupInFlightGuard, CloseOutcome, EmergencyCleanup,
@@ -1296,8 +1296,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
         let mut last_leader_term: Option<i64> = None;
         let mut last_append_seq: u64 = 0;
         let mut last_stepped_tick: u64 = 0;
-        let mut rf_pending: BTreeMap<u64, BTreeMap<String, [u8; COMMAND_INPUT_SIZE]>> =
-            BTreeMap::new();
+        let mut rf_pending: BTreeMap<u64, BTreeMap<String, Bytes>> = BTreeMap::new();
         let mut fresh_imu: BTreeMap<
             String,
             (
@@ -1305,6 +1304,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                 u64,
                 f32,
                 monsterxt_demo_cluster::autopilot::ImuSample,
+                Bytes,
             ),
         > = BTreeMap::new();
 
@@ -1355,7 +1355,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
             }
 
             let now = Instant::now();
-            for (from, _ts_ns, data) in entries {
+            for (from, _ts_ns, data, frame) in entries {
                 match decode_sample_wire(&data) {
                     Some(SamplePayload::Imu(tick, dt, sample)) => {
                         if !dt.is_finite() || !imu_sample_is_valid(&sample) {
@@ -1370,13 +1370,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                             continue;
                         }
                         let should_update = match fresh_imu.get(&from) {
-                            Some((_, prev_tick, _, _)) => {
+                            Some((_, prev_tick, _, _, _)) => {
                                 tick >= *prev_tick || tick.saturating_add(5) < *prev_tick
                             }
                             None => true,
                         };
                         if should_update {
-                            fresh_imu.insert(from, (now, tick, dt, sample));
+                            fresh_imu.insert(from, (now, tick, dt, sample, frame));
                         }
                     }
                     Some(SamplePayload::RfCmd(cmd)) => {
@@ -1397,7 +1397,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                                     }
                                 }
                             }
-                            rf_pending.entry(mseq).or_default().insert(from, cmd);
+                            rf_pending.entry(mseq).or_default().insert(from, frame);
                         }
                     }
                     None => {}
@@ -1412,14 +1412,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                     continue;
                 }
                 if let Some(per_node) = rf_pending.get(&mseq) {
-                    let copies: Vec<[u8; COMMAND_INPUT_SIZE]> =
-                        per_node.values().take(3).copied().collect();
-                    if copies.is_empty() {
+                    let frames: Vec<Bytes> = per_node.values().take(3).cloned().collect();
+                    if frames.is_empty() {
                         rf_pending.remove(&mseq);
                         continue;
                     }
-                    let batch = encode_command_batch(&copies);
-                    if gate.append(Bytes::copy_from_slice(&batch)).await.is_ok() {
+                    let batch = encode_command_frames(&frames);
+                    if gate.append(Bytes::from(batch)).await.is_ok() {
                         last_append_seq = mseq;
                         rf_pending.remove(&mseq);
                     } else {
@@ -1432,13 +1431,13 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                 continue;
             }
 
-            let Some((dt_s, samples)) =
-                select_imu_batch(&mut fresh_imu, now, &mut last_stepped_tick)
+            let Some((dt_s, frames)) =
+                select_imu_frame_batch(&mut fresh_imu, now, &mut last_stepped_tick)
             else {
                 continue;
             };
-            let sample_count = samples.len() as u32;
-            let input = encode_sensor_input(dt_s, &samples);
+            let sample_count = frames.len() as u32;
+            let input = encode_sensor_frames(dt_s, &frames);
 
             let seq_before = gate.status().seq;
             let started_at = Instant::now();
@@ -1449,7 +1448,7 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                 started_at,
                 sample_count,
             });
-            match gate.append(Bytes::copy_from_slice(&input)).await {
+            match gate.append(Bytes::from(input)).await {
                 Ok((actual_run, actual_seq, _)) => {
                     if let Some(in_flight) = loop_tick_meta.borrow_mut().as_mut() {
                         in_flight.run = actual_run;

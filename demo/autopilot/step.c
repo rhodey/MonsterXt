@@ -1,3 +1,5 @@
+#include "sample.h"
+
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -14,9 +16,15 @@
  * F-14 Tomcat flight control law (stabilized orbit + body-rate aerobatics).
  */
 
-#define INPUT_KIND_SENSOR        1u
-#define INPUT_KIND_COMMAND       2u
-#define INPUT_KIND_COMMAND_BATCH 3u
+#define INPUT_KIND_SENSOR         1u
+#define INPUT_KIND_COMMAND        2u
+#define INPUT_KIND_COMMAND_BATCH  3u
+#define INPUT_KIND_SENSOR_FRAMES  4u
+#define INPUT_KIND_COMMAND_FRAMES 5u
+
+#define SAMPLE_TAG_IMU       1u
+#define SAMPLE_TAG_RF_CMD    2u
+#define IMU_SAMPLE_WIRE_SIZE 60u
 
 #define MODE_ORBIT        0u
 #define MODE_AILERON_ROLL 1u
@@ -116,12 +124,13 @@ struct ap_state {
     float vsi_int;
     float ias_int;
 
+    uint64_t sample_run;
     uint32_t initialized;
     struct control_output last_out;
 };
 
 static struct ap_state state;
-static uint8_t input_bytes[256];
+static uint8_t input_bytes[1024];
 static uint8_t output_bytes[sizeof(struct control_output)];
 
 uint8_t *input_buffer(uint32_t len) {
@@ -924,6 +933,140 @@ static void handle_sensor(const struct sensor_input *in) {
     state.last_out.mission_seq = state.last_mission_seq;
 }
 
+static int sample_sender_seen(
+    const uint8_t *froms[MAX_SAMPLES],
+    const size_t lens[MAX_SAMPLES],
+    uint32_t count,
+    const uint8_t *from,
+    size_t len
+) {
+    for (uint32_t i = 0u; i < count; i++) {
+        if (lens[i] == len && memcmp(froms[i], from, len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int accept_sample_frame(
+    const uint8_t *frame,
+    size_t len,
+    const uint8_t *seen_from[MAX_SAMPLES],
+    size_t seen_len[MAX_SAMPLES],
+    uint32_t *seen_count,
+    struct xt_sample *out
+) {
+    if (!xt_verify_sample(frame, len, out)) {
+        return 0;
+    }
+    if (state.sample_run == 0u) {
+        state.sample_run = out->run;
+    } else if (out->run != state.sample_run) {
+        return 0;
+    }
+    if (*seen_count >= MAX_SAMPLES ||
+        sample_sender_seen(seen_from, seen_len, *seen_count, out->from, out->from_len)) {
+        return 0;
+    }
+    seen_from[*seen_count] = out->from;
+    seen_len[*seen_count] = out->from_len;
+    *seen_count += 1u;
+    return 1;
+}
+
+static void handle_sensor_frames(const uint8_t *input, uint32_t len) {
+    if (len < 12u) {
+        return;
+    }
+    float dt_s = 0.0f;
+    uint32_t frame_count = 0u;
+    memcpy(&dt_s, input + 4u, sizeof(dt_s));
+    memcpy(&frame_count, input + 8u, sizeof(frame_count));
+    if (frame_count == 0u || frame_count > MAX_SAMPLES) {
+        return;
+    }
+    struct sensor_input in;
+    memset(&in, 0, sizeof(in));
+    in.kind = INPUT_KIND_SENSOR;
+    in.dt_s = dt_s;
+
+    const uint8_t *seen_from[MAX_SAMPLES];
+    size_t seen_len[MAX_SAMPLES];
+    uint32_t seen_count = 0u;
+    size_t pos = 12u;
+    for (uint32_t i = 0u; i < frame_count; i++) {
+        if ((size_t)len - pos < 2u) {
+            return;
+        }
+        uint16_t flen = (uint16_t)input[pos] | ((uint16_t)input[pos + 1u] << 8);
+        pos += 2u;
+        if ((size_t)len - pos < flen) {
+            return;
+        }
+        const uint8_t *frame = input + pos;
+        pos += flen;
+
+        struct xt_sample xs;
+        if (!accept_sample_frame(frame, flen, seen_from, seen_len, &seen_count, &xs)) {
+            continue;
+        }
+        if (xs.data_len != 1u + IMU_SAMPLE_WIRE_SIZE || xs.data[0] != SAMPLE_TAG_IMU) {
+            continue;
+        }
+        memcpy(&in.samples[in.sample_count], xs.data + 13u, sizeof(struct imu_sample));
+        in.sample_count += 1u;
+    }
+    if (pos != len || in.sample_count == 0u) {
+        return;
+    }
+    handle_sensor(&in);
+}
+
+static void handle_command_frames(const uint8_t *input, uint32_t len) {
+    if (len < 8u) {
+        return;
+    }
+    uint32_t frame_count = 0u;
+    memcpy(&frame_count, input + 4u, sizeof(frame_count));
+    if (frame_count == 0u || frame_count > MAX_SAMPLES) {
+        return;
+    }
+    struct command_batch batch;
+    memset(&batch, 0, sizeof(batch));
+    batch.kind = INPUT_KIND_COMMAND_BATCH;
+
+    const uint8_t *seen_from[MAX_SAMPLES];
+    size_t seen_len[MAX_SAMPLES];
+    uint32_t seen_count = 0u;
+    size_t pos = 8u;
+    for (uint32_t i = 0u; i < frame_count; i++) {
+        if ((size_t)len - pos < 2u) {
+            return;
+        }
+        uint16_t flen = (uint16_t)input[pos] | ((uint16_t)input[pos + 1u] << 8);
+        pos += 2u;
+        if ((size_t)len - pos < flen) {
+            return;
+        }
+        const uint8_t *frame = input + pos;
+        pos += flen;
+
+        struct xt_sample xs;
+        if (!accept_sample_frame(frame, flen, seen_from, seen_len, &seen_count, &xs)) {
+            continue;
+        }
+        if (xs.data_len != 1u + sizeof(struct command_input) || xs.data[0] != SAMPLE_TAG_RF_CMD) {
+            continue;
+        }
+        memcpy(&batch.cmds[batch.cmd_count], xs.data + 1u, sizeof(struct command_input));
+        batch.cmd_count += 1u;
+    }
+    if (pos != len || batch.cmd_count == 0u) {
+        return;
+    }
+    handle_command_batch(&batch);
+}
+
 uint32_t step(const uint8_t *input, uint32_t len, uint64_t seq, uint32_t idx) {
     if ((seq == 1u && idx == 0u) || !state.initialized) {
         reset_state();
@@ -943,6 +1086,10 @@ uint32_t step(const uint8_t *input, uint32_t len, uint64_t seq, uint32_t idx) {
             struct command_batch batch;
             memcpy(&batch, input, sizeof(batch));
             handle_command_batch(&batch);
+        } else if (kind == INPUT_KIND_SENSOR_FRAMES) {
+            handle_sensor_frames(input, len);
+        } else if (kind == INPUT_KIND_COMMAND_FRAMES) {
+            handle_command_frames(input, len);
         } else {
             __builtin_trap();
         }

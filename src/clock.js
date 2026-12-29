@@ -664,7 +664,7 @@ class GateClock {
       }
       const { message } = wirePeer.decodeGatePeer(payload)
       if (message.run !== this.activeRun) { continue }
-      entries.push([message.from, message.timestamp, message.data])
+      entries.push([message.from, message.timestamp, message.data, frame])
     }
     entries.sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0))
     return [this.activeRun, entries]
