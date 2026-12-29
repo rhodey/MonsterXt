@@ -1,145 +1,146 @@
-# RunClock
+# Clock
 
 Function notes for [src/clock.js](../src/clock.js), in source order.
 Trivial helpers are omitted; nested callbacks are covered with their enclosing
 function.
 
-## `normalizeClockOptions`
+## `normalizeClockSyncInterval`
 
-Validates `maxSamples` and `clockSyncInterval` defaults and zero-pair disabling.
-
-### findings
-
-no findings
-
-## `RunClock.constructor`
-
-Prepares monotonic run-clock state, follower sync servo state, and the leader
-sample buffer.
+Validates the clock sync interval option and zero disabling.
 
 ### findings
 
 no findings
 
-## `RunClock.reset`
+## `normalizeSampleOptions`
 
-Cancels scheduled probes and clears run clock, servo, and buffered sample state.
-
-### findings
-
-no findings
-
-## `RunClock.onStatus`
-
-Anchors `t = 0` on fresh leader run adoption (returning `readyRun`), prepares
-burst-then-steady probing on follower run adoption (returning `shouldProbe`),
-preserves monotonic run time across role and leader transitions within the same
-run without emitting duplicate `clock` events, and resets on run exit or run
-replacement.
+Validates Gate's sample count and byte limits.
 
 ### findings
 
 no findings
 
-## `RunClock.startProbe`
+## `ProcClock.constructor`
 
-Triggers the initial follower clock probe after Gate finishes publishing the
-status event.
-
-### findings
-
-no findings
-
-## `RunClock.now`
-
-Returns strictly monotonic nanoseconds elapsed since the start of the active
-run, or `null` when closed, outside a run, or before follower initial sync.
-Rejects monotonic regressions and corrupted clock-anchor jumps (`MONSTER_ILLEGAL`).
-
-### findings
-
-- **Accepted scope:** bypasses `ProcA`/`ProcB` and reads the local monotonic
-  clock in Gate directly.
-
-## `RunClock._probe`
-
-Sends a `clock_req` carrying local monotonic `t1` to the leader (correlating replies by `t1`) and schedules the next burst or steady-state probe.
+Prepares Proc-side run-clock, servo, and divergence tracking state.
 
 ### findings
 
 no findings
 
-## `RunClock._onClockReq`
+## `ProcClock.reset`
 
-Records leader run-relative `t2` and `t3` and replies with `clock_res`.
-
-### findings
-
-no findings
-
-## `RunClock._onClockRes`
-
-Completes the four-timestamp exchange at `t4`, updates the min-RTT sliding
-window and skew estimate, and re-anchors the follower virtual clock without
-stepping backward. Returns the active `run` once when initial sync completes.
-
-### findings
-
-- **Accepted policy:** large positive phase lag may step forward; negative
-  phase error always slews smoothly so `now()` remains strictly monotonic.
-
-## `RunClock._updateSkew`
-
-Estimates oscillator frequency skew in parts per billion from separated min-RTT
-anchors, clamped to realistic crystal bounds.
+Cancels scheduled probes and clears run-clock and watchdog state.
 
 ### findings
 
 no findings
 
-## `RunClock._pushSample`
+## `ProcClock.onStatus`
 
-Appends a sample to the leader buffer, dropping the oldest entry and warning
-when `maxSamples` is reached.
-
-### findings
-
-no findings
-
-## `RunClock._onSample`
-
-Validates and buffers an incoming follower sample for the active run.
-
-### findings
-
-- **Accepted policy:** follower-stamped timestamps for the active run are
-  trusted as received; outlier filtering belongs to the application.
-
-## `RunClock.onReceive`
-
-Decodes and dispatches Gate-only `clock_req`, `clock_res`, and `sample` frames
-for the active run, ignoring them when disabled. Returns the active `run` when
-a follower completes its initial sync.
+Updates run-clock anchors, probe schedule, and Gate leases across role and run
+transitions.
 
 ### findings
 
 no findings
 
-## `RunClock.sample`
+## `ProcClock.now`
 
-Stamps a sample with `now()` and queues it locally on the leader or forwards it
-to the leader on a follower.
-
-### findings
-
-- **Accepted input-ownership policy:** leader queuing retains the caller's
-  Buffer without copying.
-
-## `RunClock.samples`
-
-Drains the leader's buffered samples for the active run sorted ascending by
-timestamp, or returns `null` when not leader.
+Returns strictly monotonic run-relative nanoseconds for the active run.
 
 ### findings
 
 no findings
+
+## `ProcClock.probe`
+
+Sends a follower `clock_req` to the leader and schedules the next probe.
+
+### findings
+
+no findings
+
+## `ProcClock.onClockReq`
+
+Replies with leader run timestamps and checks quorum divergence dissent.
+
+### findings
+
+no findings
+
+## `ProcClock.onClockRes`
+
+Updates the follower min-RTT servo, slews the clock, and evaluates divergence
+against the leader.
+
+### findings
+
+no findings
+
+## `ProcClock._updateSkew`
+
+Estimates oscillator frequency skew from separated min-RTT anchors.
+
+### findings
+
+no findings
+
+## `ProcClock.sample`
+
+Stamps and emits a `GatePeer` sample envelope for the active run.
+
+### findings
+
+no findings
+
+## `GateClock.constructor`
+
+Prepares Gate-side clock lease evaluation and leader sample buffering state.
+
+### findings
+
+no findings
+
+## `GateClock.onStatus`
+
+Tracks the active run and role and clears stale leases or buffered samples.
+
+### findings
+
+no findings
+
+## `GateClock.applyLease`
+
+Installs an agreed clock lease from the Procs.
+
+### findings
+
+no findings
+
+## `GateClock.now`
+
+Evaluates the active clock lease monotonically using Gate's local clock.
+
+### findings
+
+no findings
+
+## `GateClock.pushFrame`
+
+Validates and buffers a raw framed sample on the leader within configured
+bounds.
+
+### findings
+
+no findings
+
+## `GateClock.samples`
+
+Re-verifies and drains the leader's buffered samples sorted by timestamp.
+
+### findings
+
+- **Deferred:** WASM `step()` does not yet verify raw `XXH3` sample frames
+  directly; high-assurance callers should still include application-level
+  checksums in critical sample payloads.

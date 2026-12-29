@@ -56,6 +56,7 @@ Sizing notes for a 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `
 | `repair.timeout` | `10,000` ms | Total wall-clock budget per repair attempt. |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
 | `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |
+| `clock_sync_interval` | `100` ms | Steady-state follower 2-Proc clock sync interval (`0` disables clock and sampling; `Gate` inherits via `hello`). |
 
 #### `proc::Options`
 
@@ -71,9 +72,8 @@ Sizing notes for a 64 MiB WASM RAM cluster at 10,000 CMD/s (`100` batches/s × `
 | `tick_interval` | `5` ms | Protocol clock cadence. Drives timers. Not throughput. |
 | `local_timeout` | `500` ms | Handshake/local RPC deadline to workers (`procA`/`B`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
-| `max_samples` | `1,024` | Maximum buffered leader clock samples (`0` with `clock_sync_interval = 0` disables clock sampling). |
-| `max_sample_bytes` | `16 MiB` | Maximum total buffered sample payload bytes at the leader. |
-| `clock_sync_interval` | `100` ms | Steady-state follower clock sync interval (`0` with `max_samples = 0` disables clock sampling). |
+| `max_samples` | `1,024` | Maximum buffered leader clock samples (`>= 1`). |
+| `max_sample_bytes` | `16 MiB` | Maximum total buffered sample payload bytes at the leader (`>= 1`). |
 
 #### `net::tcpcluster::TcpOptions`
 

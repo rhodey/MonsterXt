@@ -5,6 +5,7 @@ import * as util from './util.js'
 import * as utilm from './utilm.js'
 import * as sql from './utils.js'
 import { errorFromWire, errorToWire, maxFrameBytes } from './wire.js'
+import { ProcClock } from './clock.js'
 
 const MONSTER_OUTCOME = 'monster_outcome'
 const MONSTER_OUTCOME_REQUEST = 'monster_outcome_request'
@@ -41,14 +42,29 @@ class MonsterEngine extends RaftEngine {
     this.drainRequests = []
     this.fatalError = null
     this.tickCount = 0n
+    this.monoNs = 0n
     this.maxCommands = util.envPositiveInt('XT_MAX_COMMANDS', 1_024)
     this.maxRequests = util.envPositiveInt('XT_MAX_REQUESTS', 1_024)
     this._forwarded = 0
+    this.clock = new ProcClock(this)
   }
 
   stop() {
     this._forwarded = 0
+    this.clock?.reset()
     super.stop()
+  }
+
+  change() {
+    super.change()
+    if (!this.stopped && this.fatalError === null && this.lastChange !== null) {
+      this.clock.onStatus(this.lastChange, this.monoNs)
+    }
+  }
+
+  submitSample(data) {
+    if (this.stopped || this.fatalError !== null) { return }
+    this.clock.sample(data, this.monoNs)
   }
 
   readyChanged() {
@@ -699,6 +715,10 @@ class MonsterEngine extends RaftEngine {
       ) {
         this.rememberReport(from, msg.digest)
       }
+    } else if (msg.type === 'clock_req') {
+      this.clock.onClockReq(from, msg, this.monoNs, this.now)
+    } else if (msg.type === 'clock_res') {
+      this.clock.onClockRes(from, msg, this.monoNs)
     } else {
       this.warn(failure(`unknown message type '${msg.type}' from ${from}`, Err.RPC_ILLEGAL))
     }

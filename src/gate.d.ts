@@ -9,12 +9,10 @@ export interface GateOptions {
   localTimeout?: number
   /** Local execution watchdog in milliseconds; defaults to twice Proc's appendTimeout. */
   applyTimeout?: number
-  /** Maximum buffered samples at the leader; defaults to 1,024. Set both to 0 to disable. */
+  /** Maximum buffered samples at the leader; defaults to 1,024. */
   maxSamples?: number
   /** Maximum total buffered sample payload bytes at the leader; defaults to 16 MiB. */
   maxSampleBytes?: number
-  /** Steady-state follower clock sync interval in milliseconds; defaults to 500. Set both to 0 to disable. */
-  clockSyncInterval?: number
 
 }
 
@@ -72,7 +70,6 @@ export class Gate extends EventEmitter<GateEvents> {
   applyTimeout: number | null
   maxSamples: number
   maxSampleBytes: number
-  clockSyncInterval: number
   tickCount: bigint
   timems: number
   state: ChangeEvent['state']
@@ -95,9 +92,9 @@ export class Gate extends EventEmitter<GateEvents> {
   appendBatch(items: readonly Buffer[]): Promise<[run: string, seq: bigint, values: Buffer[]]>
   /** Run-relative monotonic time in nanoseconds, or null until synced to an active run. */
   now(): bigint | null
-  /** Timestamp a sample and queue locally (leader) or forward to the leader (follower). */
-  sample(data: Buffer): bigint | null
-  /** Drain leader-buffered samples sorted by timestamp, or null when not leader. */
+  /** Enqueue a sample for 2-Proc timestamping and delivery to the leader. */
+  sample(data: Buffer): void
+  /** Drain leader-buffered XXH3-verified samples sorted by timestamp, or null when not leader. */
   samples(): [run: string, entries: Array<[from: string, timestamp: bigint, data: Buffer]>] | null
   /** Wait until this member is the leader or knows a leader. */
   awaitLeader(): Promise<void>

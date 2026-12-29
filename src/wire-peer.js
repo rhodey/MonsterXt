@@ -67,6 +67,15 @@ function encodePeer({ to, message }) {
     value = { ...message, results: message.results.map(([, bytes]) => bytes) }
   } else if (REPAIR_NONCE_TYPES.has(name) && message.repairNonce != null) {
     value = { ...message, repairNonce: nonce64ToBigInt(message.repairNonce) }
+  } else if (name === 'clock_req') {
+    if (typeof message.t1 !== 'bigint') illegal('clock_req t1 is illegal')
+    const dissent = message.dissent ?? 0
+    if (dissent !== -1 && dissent !== 0 && dissent !== 1) illegal('clock_req dissent is illegal')
+    value = dissent === 0 ? { t1: message.t1 } : { t1: message.t1, dissent }
+  } else if (name === 'clock_res') {
+    if (typeof message.t1 !== 'bigint' || typeof message.t2 !== 'bigint' || typeof message.t3 !== 'bigint') {
+      illegal('clock_res timestamps are illegal')
+    }
   }
 
   const peer = create(PeerSchema, {
@@ -130,14 +139,11 @@ function decodeGatePeer(payload) {
   const type = GatePeerSchema.field[body.case].name
   const message = { type, from, run: bigIntToNonce64(peer.run) }
   const { $typeName, ...fields } = body.value
-  if (type === 'clock_req' && typeof fields.t1 !== 'bigint') {
-    illegal('clock_req t1 is illegal')
-  } else if (type === 'clock_res' &&
-      (typeof fields.t1 !== 'bigint' || typeof fields.t2 !== 'bigint' || typeof fields.t3 !== 'bigint')) {
-    illegal('clock_res timestamps are illegal')
-  } else if (type === 'sample') {
+  if (type === 'sample') {
     if (typeof fields.timestamp !== 'bigint') illegal('sample timestamp is illegal')
     fields.data = asBuffer(fields.data)
+  } else {
+    illegal('unknown gate peer RPC')
   }
   return { to, message: Object.assign(message, fields) }
 }
@@ -194,6 +200,17 @@ function decodePeer(payload) {
   if (type === 'err') {
     fields.code ??= null
     fields.sqlCode ??= null
+  }
+  if (name === 'clock_req') {
+    if (typeof fields.t1 !== 'bigint') illegal('clock_req t1 is illegal')
+    fields.dissent ??= 0
+    if (fields.dissent !== -1 && fields.dissent !== 0 && fields.dissent !== 1) {
+      illegal('clock_req dissent is illegal')
+    }
+  } else if (name === 'clock_res') {
+    if (typeof fields.t1 !== 'bigint' || typeof fields.t2 !== 'bigint' || typeof fields.t3 !== 'bigint') {
+      illegal('clock_res timestamps are illegal')
+    }
   }
   return { to, message: Object.assign(message, fields) }
 }

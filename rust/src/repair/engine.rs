@@ -14,7 +14,33 @@ use crate::{
     rpc::{ApplyRequest, Output, OutputMessage, RepairSource, ReplyFields, Rpc},
     storage::ProtocolStore,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAX_REPAIR_RETIRED: usize = 128;
+const MAX_RAM_READS: usize = 4;
+
+#[derive(Default)]
+struct RetiredNonces {
+    order: VecDeque<String>,
+    set: BTreeSet<String>,
+}
+impl RetiredNonces {
+    fn contains(&self, nonce: &str) -> bool {
+        self.set.contains(nonce)
+    }
+    fn insert(&mut self, nonce: String) {
+        if self.set.contains(&nonce) {
+            return;
+        }
+        while self.order.len() >= MAX_REPAIR_RETIRED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.set.insert(nonce.clone());
+        self.order.push_back(nonce);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DonorPhase {
@@ -54,7 +80,7 @@ pub(crate) struct RepairState {
     pub report: Option<Report>,
     pub ram_pin: Option<(u64, i64)>,
     capture: Option<(String, i64)>,
-    retired: BTreeMap<String, BTreeSet<String>>,
+    retired: BTreeMap<String, RetiredNonces>,
     completed: BTreeMap<String, (String, i64)>,
     reads: BTreeMap<u64, RamRead>,
 }
@@ -492,6 +518,12 @@ impl Engine {
                             return Err(Error::new(
                                 Code::RpcIllegal,
                                 "RAM repair group is too large",
+                            ));
+                        }
+                        if self.repair.reads.len() >= MAX_RAM_READS {
+                            return Err(Error::new(
+                                Code::RepairBusy,
+                                "too many concurrent RAM reads",
                             ));
                         }
                         let cid = self.next_local_cid();

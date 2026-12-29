@@ -121,7 +121,7 @@ Retires the attempt, releases donation state, and resumes replication after inst
 
 ### findings
 
-- **Accepted:** `repairRetired` is append-only for the lifetime of the Proc and never evicts older `repairNonce` entries.
+no findings
 
 ## `receiveRepairRamReadResult`
 
@@ -137,4 +137,4 @@ Handles repair admission, voting, transfer, one-way cancellation, and installed 
 
 ### findings
 
-- **Accepted:** concurrent per-session `ramReads` tracking entries are not independently capped beyond the active repair session lifetime.
+no findings

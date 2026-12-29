@@ -15,10 +15,13 @@ const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
 const clientAckErrSchema = z.looseObject({ type: z.enum(['ack', 'err']), clientId: schemas.cid })
 const completionSchema = z.looseObject({ tickCount: schemas.tickCount })
 const applyReplySchema = ackErrSchema.extend({ tickCount: schemas.tickCount })
-const inputSchema = requestSchema.extend({ tickCount: schemas.tickCount, timems: schemas.timems })
+const inputSchema = requestSchema.extend({
+  tickCount: schemas.tickCount, timems: schemas.timems, monoNs: schemas.monoNs,
+})
 const inputSchemas = {
   start: inputSchema.extend({ frame: schemas.buffer }),
   tick: inputSchema,
+  sample: inputSchema.extend({ data: schemas.buffer }),
   cluster_message: inputSchema.extend({ frame: schemas.buffer }),
   append: inputSchema.extend({ clientId: schemas.cid, items: z.array(schemas.buffer).min(1) }),
   drain: inputSchema.extend({ clientId: schemas.cid }),

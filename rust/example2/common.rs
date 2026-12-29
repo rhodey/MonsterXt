@@ -89,6 +89,9 @@ pub fn proc_options() -> Result<monsterxt::proc::Options> {
             .map_err(|_| Error::new(Code::ArgumentIllegal, "invalid MONSTERXT_APPEND_TIMEOUT"))?;
         options.protocol.append_timeout = std::time::Duration::from_millis(ms);
     }
+    if std::env::var("MONSTERXT_CLOCK").as_deref() == Ok("0") {
+        options.protocol.clock_sync_interval = std::time::Duration::ZERO;
+    }
     Ok(options)
 }
 

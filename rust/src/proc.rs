@@ -40,8 +40,12 @@ pub struct Proc {
     pub tick_count: i64,
     pub store: ProtocolStore,
     pub diagnostics: Diagnostics,
-    options: Options,
+    pub options: Options,
     max_time_step: u64,
+    mono: crate::clock::MonoClock,
+    mono_origin: Option<i128>,
+    last_mono_ns: Option<u64>,
+    mono_tol_ns: i128,
     local_send: SendFrame,
     startup: Option<Startup>,
     engine: Option<Engine>,
@@ -62,6 +66,7 @@ struct InputContext<'a> {
     outputs: &'a mut Vec<Output>,
     diagnostics: &'a mut Vec<Diagnostic>,
     tick_count: i64,
+    mono_ns: u64,
 }
 
 impl Proc {
@@ -71,6 +76,24 @@ impl Proc {
         nodes: Vec<String>,
         local_send: SendFrame,
         options: Options,
+    ) -> Result<Self> {
+        Self::with_mono(
+            role,
+            id,
+            nodes,
+            local_send,
+            options,
+            crate::clock::default_mono_clock(),
+        )
+    }
+
+    pub fn with_mono(
+        role: ProcRole,
+        id: impl Into<String>,
+        nodes: Vec<String>,
+        local_send: SendFrame,
+        options: Options,
+        mono: crate::clock::MonoClock,
     ) -> Result<Self> {
         crate::wire::validate_widths()?;
         let id = id.into();
@@ -89,6 +112,7 @@ impl Proc {
             .election_timeout_ms()
             .saturating_mul(10)
             .max(local_ms.saturating_mul(2));
+        let mono_tol_ns = i128::from(local_ms.max(100)).saturating_mul(1_000_000);
         Ok(Self {
             role,
             id,
@@ -98,6 +122,10 @@ impl Proc {
             diagnostics: Diagnostics::default(),
             options,
             max_time_step,
+            mono,
+            mono_origin: None,
+            last_mono_ns: None,
+            mono_tol_ns,
             local_send,
             startup: Some(startup),
             engine: None,
@@ -231,15 +259,18 @@ impl Proc {
             StartupAction::Ack => (),
             StartupAction::Hello {
                 append_timeout,
+                clock_sync_interval,
                 repair,
             } => {
                 if let LocalReply::Ack {
                     append_timeout: timeout,
+                    clock_sync_interval: sync_interval,
                     repair: settings,
                     ..
                 } = &mut reply
                 {
                     *timeout = Some(append_timeout);
+                    *sync_interval = Some(clock_sync_interval);
                     *settings = Some(repair);
                 }
             }
@@ -259,6 +290,7 @@ impl Proc {
                 }
             }
             Input::Tick => Task::Tick,
+            Input::Sample { data } => Task::Sample { data: data.clone() },
             Input::Append { client_id, items } => Task::Submit {
                 client_id: *client_id,
                 items: items.clone(),
@@ -390,6 +422,29 @@ impl Proc {
                 "Proc clock step exceeded bound",
             ));
         }
+        if let Some(last_mono) = self.last_mono_ns
+            && input.mono_ns < last_mono
+        {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Proc monotonic clock regressed",
+            ));
+        }
+        let local_mono = i128::from((self.mono)());
+        let gate_mono = i128::from(input.mono_ns);
+        match self.mono_origin {
+            None => self.mono_origin = Some(local_mono - gate_mono),
+            Some(origin) => {
+                let local_elapsed = local_mono - origin;
+                if (local_elapsed - gate_mono).abs() > self.mono_tol_ns {
+                    return Err(Error::new(
+                        Code::MonsterIllegal,
+                        "Gate monotonic clock diverged from Proc clock",
+                    ));
+                }
+            }
+        }
+        self.last_mono_ns = Some(input.mono_ns);
         if starting {
             let startup = self.startup.as_ref().unwrap();
             self.engine = Some(Engine::new(
@@ -421,6 +476,7 @@ impl Proc {
             outputs: &mut outputs,
             diagnostics: &mut diagnostics,
             tick_count: input.tick_count,
+            mono_ns: input.mono_ns,
         };
         self.executor.run(
             input.timems,
@@ -436,6 +492,7 @@ impl Proc {
                         outputs: context.outputs,
                         diagnostics: context.diagnostics,
                         tick_count: context.tick_count,
+                        mono_ns: context.mono_ns,
                     },
                 )
             },
@@ -447,6 +504,7 @@ impl Proc {
                     outputs: context.outputs,
                     diagnostics: context.diagnostics,
                     tick_count: context.tick_count,
+                    mono_ns: context.mono_ns,
                 })
             },
         )?;
@@ -465,6 +523,9 @@ impl Proc {
             .map(|output| {
                 let payload = match output.message {
                     OutputMessage::Cluster(message) => crate::peer::encode(&output.to, message)?,
+                    OutputMessage::Sample(envelope) => {
+                        crate::peer::encode_gate_peer(&envelope)?.to_vec()
+                    }
                     _ => wire::encode_payload(&output)?,
                 };
                 Ok(match self.role {

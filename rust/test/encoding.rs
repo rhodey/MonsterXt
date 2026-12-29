@@ -133,6 +133,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
         cid: cid(),
         tick_count: 2,
         timems: 9,
+        mono_ns: 9_000_000,
         input: Input::ApplyResult {
             frame: wire::encode_frame(&local)?,
         },
@@ -144,6 +145,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
         cid: cid(),
         tick_count: 2,
         timems: 10,
+        mono_ns: 10_000_000,
         input: Input::Repair(RepairInput::RepairRamPinResult {
             frame: pin_frame.clone(),
         }),
@@ -198,6 +200,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
         cid: cid(),
         tick_count: 0,
         timems: 0,
+        mono_ns: 0,
         input: Input::Start {
             frame: open_frame.clone(),
         },
@@ -210,6 +213,7 @@ fn local_apply_and_repair_completions_roundtrip() -> Result<()> {
             cid: cid(),
             tick_count: 0,
             timems: 0,
+            mono_ns: 0,
             input: Input::Start {
                 frame: bad_open.into(),
             },

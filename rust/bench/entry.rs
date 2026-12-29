@@ -115,14 +115,7 @@ async fn member() -> Result<()> {
             wasm.display()
         )));
     }
-    let gate_options = match env::var("MONSTERXT_CLOCK").as_deref() {
-        Ok("0") => GateOptions {
-            max_samples: 0,
-            clock_sync_interval: Duration::ZERO,
-            ..Default::default()
-        },
-        _ => GateOptions::default(),
-    };
+    let gate_options = GateOptions::default();
     let mut terminate = signal(SignalKind::terminate())?;
     let (supervisor, driver) = Supervisor::new(
         move || {

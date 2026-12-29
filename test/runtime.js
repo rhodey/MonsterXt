@@ -253,6 +253,7 @@ test('fenced MonsterProc still sends its fence ACK when stop cleanup throws', (t
       cid: rpcId('start'),
       tickCount: 1n,
       timems: 1,
+      monoNs: 1_000_000n,
       frame: encodeFrame({
         type: 'ack',
         cid: rpcId('open'),
@@ -270,7 +271,7 @@ test('fenced MonsterProc still sends its fence ACK when stop cleanup throws', (t
     const fenceErr = new Err.ErrorWithCode('no repair quorum', Err.REPAIR_NO_QUORUM)
     proc.engine.fatalError = fenceErr
     const before = replies.length
-    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('fence-tick'), tickCount: 2n, timems: 2 }), 'gate')
+    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('fence-tick'), tickCount: 2n, timems: 2, monoNs: 2_000_000n }), 'gate')
     t.equal(proc._fenced, true, 'proc records fenced state')
     t.equal(proc._stopped, false, 'fenced proc stays alive for supervisor cleanup')
     t.equal(replies.length, before + 1, 'fence ACK is still sent despite stop cleanup error')
@@ -293,10 +294,11 @@ test('fenced MonsterProc still sends its fence ACK when stop cleanup throws', (t
 test('MonsterProc enforces bounded clock steps after start', (t) => {
   const replies = []
   const errors = []
+  let fakeMono = 50_000_000_000n
   const proc = new MonsterProc('procA', 'a', ['a', 'b', 'c'], (to, frame) => {
     t.equal(to, 'gate')
     replies.push(decodeFrame(frame))
-  }, { electionTimeout: 100, localTimeout: 200 })
+  }, { electionTimeout: 100, localTimeout: 200, _mono: () => fakeMono })
   proc.on('error', (err) => errors.push(err))
   try {
     proc.onReceive(encodeFrame({ type: 'hello', cid: rpcId('hello'), seed: Buffer.alloc(16, 1) }), 'gate')
@@ -306,6 +308,7 @@ test('MonsterProc enforces bounded clock steps after start', (t) => {
       cid: rpcId('start'),
       tickCount: 1n,
       timems: 50_000,
+      monoNs: 50_000_000_000n,
       frame: encodeFrame({
         type: 'ack',
         cid: rpcId('open'),
@@ -314,9 +317,11 @@ test('MonsterProc enforces bounded clock steps after start', (t) => {
       }),
     }), 'gate')
     t.equal(replies.at(-1).type, 'ack', 'start with arbitrary initial timestamp succeeds')
-    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('ok'), tickCount: 2n, timems: 51_000 }), 'gate')
+    fakeMono = 51_000_000_000n
+    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('ok'), tickCount: 2n, timems: 51_000, monoNs: 51_000_000_000n }), 'gate')
     t.equal(replies.at(-1).type, 'ack', 'step at max(10*electionTimeout, 2*localTimeout) succeeds')
-    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('jump'), tickCount: 3n, timems: 52_001 }), 'gate')
+    fakeMono = 52_001_000_000n
+    proc.onReceive(encodeFrame({ type: 'tick', cid: rpcId('jump'), tickCount: 3n, timems: 52_001, monoNs: 52_001_000_000n }), 'gate')
     t.equal(replies.at(-1).type, 'err')
     t.equal(replies.at(-1).code, Err.MONSTER_ILLEGAL, 'oversized clock step fails fatally')
     t.equal(errors[0].code, Err.MONSTER_ILLEGAL)
@@ -347,7 +352,7 @@ test('wire rejects truncated containers, trailing bytes, and detaches large slab
 test('Proc verifies raw Apply frames on start and repair replies', async (t) => {
   const { parseProcRequest } = await import('../src/utilm.js')
   const nodes = ['a', 'b', 'c']
-  const base = (type, frame) => ({ type, cid: rpcId(type), tickCount: 1n, timems: 1, frame })
+  const base = (type, frame) => ({ type, cid: rpcId(type), tickCount: 1n, timems: 1, monoNs: 1_000_000n, frame })
   const goodFrames = [
     ['start', encodeFrame({
       type: 'ack', cid: rpcId('open'), moduleHash: Buffer.alloc(16, 2), ramHash: Buffer.alloc(16, 3),

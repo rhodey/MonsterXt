@@ -23,6 +23,8 @@ export interface ProcOptions {
   repairPages?: number
   /** Total milliseconds per repair attempt; defaults to 10,000. Retries do not extend this deadline. */
   repairTimeout?: number
+  /** Steady-state follower clock sync interval in milliseconds; defaults to 500. Set to 0 to disable clock and sampling. */
+  clockSyncInterval?: number
 }
 
 export class MonsterProc extends EventEmitter<DiagnosticEvents> {

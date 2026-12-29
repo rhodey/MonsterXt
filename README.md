@@ -96,7 +96,7 @@ buffer and batchValues is an array of output buffers.
 
 ```js
 const nowNs = gate.now() // run-relative nanoseconds
-const tsNs = gate.sample(buffer) // auto stamp with now() and send to leader
+gate.sample(buffer) // auto stamp with now() and send to leader
 const [run, entries] = gate.samples() ?? [] // leader: [run, [[from, tsNs, buffer], ...]]
 ```
 

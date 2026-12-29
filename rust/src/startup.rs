@@ -11,6 +11,7 @@ pub(crate) enum StartupAction {
     Ack,
     Hello {
         append_timeout: u64,
+        clock_sync_interval: u64,
         repair: RepairSettings,
     },
 }
@@ -48,6 +49,7 @@ impl Startup {
                 self.seed = Some(*seed);
                 Ok(StartupAction::Hello {
                     append_timeout: self.options.append_timeout_ms(),
+                    clock_sync_interval: self.options.clock_sync_interval_ms(),
                     repair: RepairSettings {
                         repair_pages: self.options.repair.pages,
                         repair_timeout: self.options.repair_timeout_ms(),

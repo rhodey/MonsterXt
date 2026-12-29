@@ -72,8 +72,8 @@ Submits a command batch and returns its run, sequence, and ordered output Buffer
 
 ## `now`, `sample`, `samples`
 
-Expose run-relative monotonic time and leader-collected timestamped samples via
-[RunClock](CLOCK.md) without routing through `ProcA`/`ProcB`.
+Expose run-relative monotonic time, sample submission, and leader-collected
+timestamped samples via [Clock](CLOCK.md).
 
 ### findings
 

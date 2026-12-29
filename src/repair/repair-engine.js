@@ -11,6 +11,8 @@ import { errorFromWire } from '../wire.js'
 const PHASE_QUEUED = 'queued'
 const PHASE_VOTE = 'vote'
 const PHASE_COPY = 'copy'
+const MAX_REPAIR_RETIRED = 128
+const MAX_RAM_READS = 4
 const failure = (message, code = Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
 
 class RepairEngine extends MonsterEngine {
@@ -49,6 +51,7 @@ class RepairEngine extends MonsterEngine {
     this.repairTarget.close()
     this.proc._repair1.close()
     this.ramReads.clear()
+    this.repairRetired.clear()
     super.stop()
   }
 
@@ -300,7 +303,12 @@ class RepairEngine extends MonsterEngine {
       retired = new Set()
       this.repairRetired.set(repair.target, retired)
     }
-    retired.add(repair.repairNonce)
+    if (!retired.has(repair.repairNonce)) {
+      while (retired.size >= MAX_REPAIR_RETIRED) {
+        retired.delete(retired.values().next().value)
+      }
+      retired.add(repair.repairNonce)
+    }
     this.executor.cancel(repair.timer)
     if (repair.seq !== null) {
       this.proc._repair1.release(this.run, repair.seq)
@@ -413,6 +421,9 @@ class RepairEngine extends MonsterEngine {
           } else {
             if (msg.count > this.repairOptions.repairPages * 4096)
               throw failure('RAM repair group is too large', Err.RPC_ILLEGAL)
+            if (this.ramReads.size >= MAX_RAM_READS) {
+              throw failure('too many concurrent RAM reads', Err.REPAIR_BUSY)
+            }
             const cid = this.nextLocalCid()
             this.ramReads.set(cid, { from, cid: msg.cid, seq: msg.seq, start: msg.start, count: msg.count })
             this.output('apply', {

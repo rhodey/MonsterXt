@@ -13,7 +13,7 @@ pub struct Peer {
     pub cid: ::core::option::Option<u64>,
     #[prost(fixed64, optional, tag="4")]
     pub run: ::core::option::Option<u64>,
-    #[prost(oneof="peer::Body", tags="5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26")]
+    #[prost(oneof="peer::Body", tags="5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28")]
     pub body: ::core::option::Option<peer::Body>,
 }
 /// Nested message and enum types in `Peer`.
@@ -64,6 +64,10 @@ pub mod peer {
         RepairInstalledAck(super::RepairInstalledAck),
         #[prost(message, tag="26")]
         Commit(super::Commit),
+        #[prost(message, tag="27")]
+        ClockReq(super::ClockReq),
+        #[prost(message, tag="28")]
+        ClockRes(super::ClockRes),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -281,6 +285,7 @@ pub struct RepairRamAck {
 }
 /// Gate-only cluster message. Prefixed with a single 0x01 byte on the wire
 /// (under the transport checksum) so it never collides with a Peer protobuf tag.
+/// Emitted by the sender's 2-Proc engine and buffered raw at the leader's Gate.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GatePeer {
     #[prost(string, tag="1")]
@@ -289,7 +294,7 @@ pub struct GatePeer {
     pub from: ::prost::alloc::string::String,
     #[prost(fixed64, tag="3")]
     pub run: u64,
-    #[prost(oneof="gate_peer::Body", tags="4, 5, 6")]
+    #[prost(oneof="gate_peer::Body", tags="4")]
     pub body: ::core::option::Option<gate_peer::Body>,
 }
 /// Nested message and enum types in `GatePeer`.
@@ -297,10 +302,6 @@ pub mod gate_peer {
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Body {
         #[prost(message, tag="4")]
-        ClockReq(super::ClockReq),
-        #[prost(message, tag="5")]
-        ClockRes(super::ClockRes),
-        #[prost(message, tag="6")]
         Sample(super::Sample),
     }
 }
@@ -308,6 +309,8 @@ pub mod gate_peer {
 pub struct ClockReq {
     #[prost(uint64, optional, tag="1")]
     pub t1: ::core::option::Option<u64>,
+    #[prost(sint32, optional, tag="2")]
+    pub dissent: ::core::option::Option<i32>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ClockRes {

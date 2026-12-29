@@ -10,7 +10,9 @@ const ONE_WAY_TYPES = new Set([
   'monster_outcome',
   'monster_outcome_request',
   'monster_trap',
-  'repair_cancel'
+  'repair_cancel',
+  'clock_req',
+  'clock_res',
 ])
 
 const min = (a, b) => (a < b ? a : b)

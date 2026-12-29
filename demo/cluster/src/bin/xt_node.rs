@@ -1262,20 +1262,22 @@ async fn run_parent(args: ParentArgs) -> (Result<()>, u8, EmergencyCleanup) {
                 }
             }
             while let Some((cmd, queued_at)) = pending_rf_retry.pop_front() {
-                let wire = encode_rf_cmd_sample(&cmd);
-                if !matches!(gate.sample(Bytes::copy_from_slice(&wire)), Ok(Some(_))) {
+                if gate.now().ok().flatten().is_none() {
                     // Clock not synced or election in progress: keep at front and retry next tick.
                     pending_rf_retry.push_front((cmd, queued_at));
                     break;
                 }
+                let wire = encode_rf_cmd_sample(&cmd);
+                let _ = gate.sample(Bytes::copy_from_slice(&wire));
             }
             if let Some(imu) = reply.imu
                 && last_tick != Some(imu.tick)
                 && imu.dt_s.is_finite()
                 && imu_sample_is_valid(&imu.sample)
+                && gate.now().ok().flatten().is_some()
             {
                 let wire = encode_imu_sample(imu.tick, imu.dt_s, &imu.sample);
-                if matches!(gate.sample(Bytes::copy_from_slice(&wire)), Ok(Some(_))) {
+                if gate.sample(Bytes::copy_from_slice(&wire)).is_ok() {
                     last_tick = Some(imu.tick);
                 }
             }

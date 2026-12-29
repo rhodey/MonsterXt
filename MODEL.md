@@ -36,9 +36,9 @@ Library defaults: `keep = 1_000 / 1_500`, `repair.pages = 256` (`1 MiB`/chunk), 
 ```mermaid
 flowchart LR
     Client["Client / Sensors / Internal Pump\n(Input & Output CRC + requestId + Sensor ID)"]
-    Gate["Gate (Core 2)\nOrders inputs, verifies ProcA vs ProcB\n(XT_CHK_FRAME = 8 B XXH3),\nforwards raw Apply frames unmodified,\nGatePeer RunClock (SEU-checked) & sample buffer"]
-    PA["ProcA (Core 0, :memory: DB1a)\nEmits Payload"]
-    PB["ProcB (Core 1, :memory: DB1b)\nEmits XXH3[0..7]"]
+    Gate["Gate (Core 2)\nOrders inputs (single monoNs read),\nverifies ProcA vs ProcB (XT_CHK_FRAME = 8 B XXH3),\nforwards raw Apply frames unmodified,\nevaluates agreed ClockLease & buffers raw XXH3 samples"]
+    PA["ProcA (Core 0, :memory: DB1a)\nEmits Payload, ProcClock + watchdog,\nchecks monoNs vs local Instant::now()"]
+    PB["ProcB (Core 1, :memory: DB1b)\nEmits XXH3[0..7], ProcClock + watchdog,\nchecks monoNs vs local Instant::now()"]
     Apply["Apply (WASM)\nChecks Input CRC, runs step(),\nhashes 100% WASM RAM (XXH3-128)\n+ moduleHash + outcomes (XT_CHK_CMD = 16 B)"]
     Peers["Remote Cluster Nodes\n8-byte checksummed TCP header,\nverify XXH3 frame checksum,\nquorum SYNC + syncAgrees self-check"]
 
@@ -52,7 +52,7 @@ flowchart LR
 
 High-assurance callers enforce these application-level checks:
 
-1. **Authenticated command inputs, idempotency, & sensor samples:** Include a checksum (≥ 64-bit, e.g., XXH3-64 / BLAKE3) and caller-generated `requestId` in every command; WASM `step()` verifies the checksum and deduplicates retried `requestId`s before mutating linear memory (closing `Gate` ingress corruption and duplicate `fwd_cmd`/retry execution; [doc/MONSTER.md](doc/MONSTER.md)). `GatePeer` messages run in `Gate` outside `procA`/`procB` DMR ([doc/CLOCK.md](doc/CLOCK.md)); checksum sensor payloads **including originating sensor/node ID** at source before `sample()` and validate timestamps inside `step()`. For strict `1e-8` integrity on timestamped sensor inputs, stamp timestamps at the sensor source and cover them with the source CRC rather than relying solely on `Gate`'s `RunClock` (or disable clock sampling with `max_samples = 0, clock_sync_interval = 0`).
+1. **Authenticated command inputs, idempotency, & sensor samples:** Include a checksum (≥ 64-bit, e.g., XXH3-64 / BLAKE3) and caller-generated `requestId` in every command; WASM `step()` verifies the checksum and deduplicates retried `requestId`s before mutating linear memory (closing `Gate` ingress corruption and duplicate `fwd_cmd`/retry execution). Similarly, checksum safety-critical sensor payloads at source before `sample()` and validate them inside `step()` (or disable clock sampling with `clock_sync_interval = 0`).
 2. **Authenticated command outputs:** Embed a checksum bound to `(requestId, cmdSeq)` in `step()` return values; callers verify it before trusting `append()` / `appendBatch()` results. Keep the output-CRC verifier off `Gate`'s core (Core 2) for strict single-core isolation (§5).
 3. **Internal cluster integrity pump (recommended: `1 s` when idle):** MonsterXt hashes 100% of WASM linear memory on every command batch with no separate background scrubber. During quiet intervals, have any cluster node append a lightweight no-op command whenever no real commands have executed for **`1 s`** so latent bit-flips are caught and cold `DB1` logs continue rotating (§3.4).
 4. **Deterministic WASM reactor hygiene:** Keep all mutable state in statically sized, exported linear memory (no post-init `memory.grow`), use import-free reactors, return encoded error bytes instead of trapping, and keep `quorum` identical across all nodes.
